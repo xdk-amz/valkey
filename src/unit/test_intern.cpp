@@ -10,7 +10,6 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <strings.h>
 
 extern "C" {
@@ -37,10 +36,16 @@ static testInternHdr *testHdrOf(const_sds s) {
 class InternTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        /* internInit() is idempotent for the fields the tests read: it rebuilds
-         * the index and probation tables and installs the release hook. */
-        intern_state.config_enabled = 1;
-        internInit();
+        if (!intern_state.active) {
+            intern_state.config_enabled = 1;
+            internInit();
+        } else {
+            internSetEnabled(1);
+        }
+    }
+
+    void TearDown() override {
+        internSetEnabled(0);
     }
 
     /* Produces an indexed shared string equal to `val` with refcount 2.
@@ -213,7 +218,7 @@ static sds loadValue(char *buf, int i) {
  * the rest findable. */
 TEST_F(InternTest, LoadSharesAcrossTheWholeLoad) {
     const int n = 50000;
-    char buf[96];
+    char buf[96] = {};
     sds *first = (sds *)zmalloc(sizeof(sds) * n);
     internLoadBegin();
     for (int i = 0; i < n; i++) {
@@ -315,26 +320,30 @@ TEST_F(InternTest, DisablingKeepsSharedStrings) {
 
 /* internIOShares() compares words; check it against a plain case-insensitive
  * lookup for every case variant of each name and every one-byte change. */
+static const char *const share_names[] = {"set", "setex", "psetex", "setnx", "getset", "mset",
+                                          "msetnx", "hset", "hsetnx", "hmset", "sadd"};
+
+static int referenceShareName(const char *s, size_t len) {
+    for (size_t i = 0; i < sizeof(share_names) / sizeof(share_names[0]); i++) {
+        if (strlen(share_names[i]) == len && strncasecmp(share_names[i], s, len) == 0) return 1;
+    }
+    return 0;
+}
+
 TEST(InternIOSharesTest, MatchesCaseInsensitiveNames) {
-    static const char *names[] = {"set", "setex", "psetex", "setnx", "getset", "mset",
-                                  "msetnx", "hset", "hsetnx", "hmset", "sadd"};
-    auto reference = [](const char *s, size_t len) {
-        for (const char *n : names)
-            if (strlen(n) == len && strncasecmp(n, s, len) == 0) return 1;
-        return 0;
-    };
-    for (const char *n : names) {
+    for (size_t j = 0; j < sizeof(share_names) / sizeof(share_names[0]); j++) {
+        const char *n = share_names[j];
         size_t len = strlen(n);
         char buf[8];
         for (unsigned mask = 0; mask < (1u << len); mask++) {
             for (size_t i = 0; i < len; i++) buf[i] = (mask >> i) & 1 ? (char)toupper(n[i]) : n[i];
-            ASSERT_EQ(1, internIOShares(buf, len)) << std::string(buf, len);
+            ASSERT_EQ(1, internIOShares(buf, len)) << n << " " << mask;
         }
         for (size_t i = 0; i < len; i++) {
             for (int c = 0; c < 256; c++) {
                 memcpy(buf, n, len);
                 buf[i] = (char)c;
-                ASSERT_EQ(reference(buf, len), internIOShares(buf, len)) << i << " " << c << " " << n;
+                ASSERT_EQ(referenceShareName(buf, len), internIOShares(buf, len)) << i << " " << c << " " << n;
             }
         }
     }
