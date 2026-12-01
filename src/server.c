@@ -4961,13 +4961,20 @@ void prepareCommandQueue(client *c) {
 }
 
 /* Main: commands were taken out of the command table and freed, so every command looked up before now
- * has to be looked up again before it runs. Only main changes the table, and only while no other
- * thread can be looking a command up: moduleUnregisterCommands() drains the IO thread queue first, and
- * the staged fast path runs main's commands between phases, with the IO threads at the barrier. That
- * is what orders this store against the lookups, so the counter itself needs no ordering; it is
- * accessed atomically to keep the concurrent read in prepareCommandGeneric() well defined. */
+ * has to be looked up again before it runs.
+ *
+ * The store is a release, paired with the acquire load in commandsGeneration(): a lookup that reads
+ * the new generation cannot then resolve against the pre-deletion table, and one that reads the old
+ * generation stamps it and goes stale. That pairing is the counter's own ordering, and it is what a
+ * reader main did not exclude relies on.
+ *
+ * Exclusion is separate and partial, so the two are both needed. Of the threads that look commands
+ * up, a staged worker is at the phase barrier while main runs commands between phases, and a job-
+ * based read is counted by drainIOThreadsQueue(); but a partitioned client's read runs from its own
+ * IO thread's epoll set and no counter sees it, so the unload path brackets its deletions in
+ * partitionedReadsPause() to keep such a read out of the table while it is being mutated. */
 void commandTableEntriesRemoved(void) {
-    __atomic_store_n(&server.commands_gen, commandsGeneration() + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&server.commands_gen, commandsGeneration() + 1, __ATOMIC_RELEASE);
 }
 
 /* Undo prepareCommand(), to allow prepareCommand() again after applying command filters. */

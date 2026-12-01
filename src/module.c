@@ -13895,9 +13895,39 @@ int moduleFreeCommand(struct ValkeyModule *module, struct serverCommand *cmd) {
     return C_OK;
 }
 
+/* True for a command this module registered, which is one moduleFreeCommand() frees. */
+static int moduleOwnsCommand(struct serverCommand *cmd, struct ValkeyModule *module) {
+    return cmd && cmd->proc == ValkeyModuleCommandDispatcher && cmd->module_cmd &&
+           cmd->module_cmd->module == module;
+}
+
+/* Main, before this module's commands are freed: drop the pointers to them that clients keep outside
+ * a prepared command. A prepared command and a command queued in a transaction carry the generation
+ * they were looked up at and are looked up again before they run, but c->cmd, c->lastcmd and
+ * c->realcmd are plain pointers that outlive the call -- CLIENT LIST reports lastcmd->fullname, and
+ * the deferred-reply paths log it -- so they are cleared here and read as a client that has run no
+ * command yet (cmd=NULL). A client blocked in one of this module's own commands cannot be here: the
+ * unload is refused while the module holds blocked clients. */
+static void moduleForgetClientCommandPointers(struct ValkeyModule *module) {
+    listIter li;
+    listNode *ln;
+    listRewind(server.clients, &li);
+    while ((ln = listNext(&li))) {
+        client *c = listNodeValue(ln);
+        if (moduleOwnsCommand(c->cmd, module)) c->cmd = NULL;
+        if (moduleOwnsCommand(c->lastcmd, module)) c->lastcmd = NULL;
+        if (moduleOwnsCommand(c->realcmd, module)) c->realcmd = NULL;
+    }
+}
+
 void moduleUnregisterCommands(struct ValkeyModule *module) {
     /* Drain IO queue before modifying commands dictionary to prevent concurrent access while modifying it. */
     drainIOThreadsQueue();
+    /* The drain retires the reads main counted, but a partitioned client's read runs from its own IO
+     * thread's epoll set: stop those for as long as the table is inconsistent, so no lookup can run
+     * against it while entries are deleted and freed. */
+    partitionedReadsPause();
+    moduleForgetClientCommandPointers(module);
     /* Unregister all the commands registered by this module. */
     hashtableIterator iter;
     void *next;
@@ -13915,9 +13945,12 @@ void moduleUnregisterCommands(struct ValkeyModule *module) {
         removed++;
     }
     hashtableCleanupIterator(&iter);
-    /* Commands this call freed can still be named by a client's parsed command or by one in its
-     * queue, looked up by an IO thread before this ran and run by main afterwards. */
+    /* Commands this call freed can still be named by a client's parsed command, by one in its queue
+     * or by one a transaction queued, looked up before this ran and run by main afterwards. The bump
+     * is published before the reads start again, so the next lookup either sees the new generation or
+     * stamps the old one and is caught. */
     if (removed) commandTableEntriesRemoved();
+    partitionedReadsResume();
     /* Invalidate COMMAND response cache since we removed commands */
     invalidateCommandCache();
 }

@@ -1024,6 +1024,7 @@ typedef struct multiCmd {
     int argv_len;
     int argc;
     struct serverCommand *cmd;
+    uint64_t cmd_gen; /* commandsGeneration() when cmd was looked up. Only valid while cmd != NULL. */
     int slot;
 } multiCmd;
 
@@ -3271,9 +3272,14 @@ static inline bool onServerMainThread(void) {
 
 /* The command table's generation, read by every thread that looks a command up for later execution.
  * Main bumps it (commandTableEntriesRemoved()) whenever a command is taken out of the table, so a
- * prepared serverCommand pointer whose generation no longer matches must not be used. */
+ * prepared serverCommand pointer whose generation no longer matches must not be used.
+ *
+ * The load is an acquire: a reader that observes the new generation synchronizes with the release
+ * store main made after the deletions, so the lookup it is about to do cannot resolve against the
+ * table as it was before them. A reader that observes the old generation stamps the old generation
+ * and is caught as stale. */
 static inline uint64_t commandsGeneration(void) {
-    return __atomic_load_n(&server.commands_gen, __ATOMIC_RELAXED);
+    return __atomic_load_n(&server.commands_gen, __ATOMIC_ACQUIRE);
 }
 
 /* True for a command looked up before the command table last changed: its serverCommand may have been

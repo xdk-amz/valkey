@@ -4889,8 +4889,8 @@ static void prefetchCommandQueueKeys(client *c) {
     for (int i = queue->off; i < queue->len; i++) {
         if (num_keys >= max_keys) break;
         parsedCommand *p = &queue->cmds[i];
-        p->read_flags |= READ_FLAGS_PREFETCHED;
         if (parsedCommandStale(p->cmd, p->cmd_gen)) continue; /* looked up before the table changed */
+        p->read_flags |= READ_FLAGS_PREFETCHED;
         if (p->cmd == NULL || p->read_flags & READ_FLAGS_BAD_ARITY) {
             /* Command is already found to be incomplete, non-existing, etc. */
             debugServerAssert(!(p->read_flags & READ_FLAGS_PARSING_COMPLETED) ||

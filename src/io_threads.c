@@ -653,6 +653,46 @@ void unpartitionAllClients(void) {
     for (int tid = 1; tid < io_worker_hwm; tid++) unpartitionWorkerClients(tid);
 }
 
+/* Main: the clients whose reads partitionedReadsPause() took, so partitionedReadsResume() releases
+ * those and no hold main took elsewhere. Main is single-threaded here and the bracket runs no
+ * command, so one array is enough. */
+static client **partition_paused;
+static size_t partition_paused_num;
+
+/* Main: no partitioned read runs, and none can start, until partitionedReadsResume(). A partitioned
+ * client's IO thread reads and parses from its own epoll set, which no job counter sees, so
+ * drainIOThreadsQueue() alone does not keep such a read out of state main is about to change: the
+ * command table. Taking each armed client's read stops the next one from starting, and waiting out
+ * every thread's epoll pass retires the ones already running. */
+void partitionedReadsPause(void) {
+    serverAssert(inMainThread() && partition_paused == NULL);
+    if (partitioned_clients == 0) return;
+    partition_paused = zmalloc(sizeof(client *) * partitioned_clients);
+    size_t cap = partitioned_clients;
+    for (int tid = 1; tid < io_worker_hwm; tid++) {
+        list *l = io_partition_clients[tid];
+        if (!l) continue;
+        listIter li;
+        listNode *ln;
+        listRewind(l, &li);
+        while ((ln = listNext(&li)) && partition_paused_num < cap) {
+            client *c = listNodeValue(ln);
+            if (partitionedClientHoldReads(c)) partition_paused[partition_paused_num++] = c;
+        }
+    }
+    /* A pass can still be inside a read of a client main did not hold: one whose read had already
+     * completed, so the hold was not ours to take. */
+    for (int tid = 1; tid < io_worker_hwm; tid++) waitPartitionPass(tid);
+}
+
+void partitionedReadsResume(void) {
+    serverAssert(inMainThread());
+    for (size_t i = 0; i < partition_paused_num; i++) partitionedClientRelease(partition_paused[i]);
+    zfree(partition_paused);
+    partition_paused = NULL;
+    partition_paused_num = 0;
+}
+
 /* A re-arm still staged for the IO thread lands before main tries to hold the socket. */
 void partitionedClientWaitArm(client *c) {
     if (!c->flag.partitioned || c->io_read_state != CLIENT_ARMING_IO) return;
@@ -827,20 +867,23 @@ static size_t ringAddChunkToPrefetch(uintptr_t *ents, size_t from, size_t to, ge
         robj **argv;
         int argc, slot, flags;
         uint64_t gen;
+        parsedCommand *queued = NULL;
         if (c->argc > 0 && k == 0) {
             cmd = c->parsed_cmd, argv = c->argv, argc = c->argc, slot = c->slot, flags = c->read_flags;
             gen = c->parsed_cmd_gen;
         } else {
             int idx = c->cmd_queue.off + k - (c->argc > 0 ? 1 : 0);
             if (idx >= c->cmd_queue.len) continue;
-            parsedCommand *p = &c->cmd_queue.cmds[idx];
-            cmd = p->cmd, argv = p->argv, argc = p->argc, slot = p->slot, flags = p->read_flags;
-            gen = p->cmd_gen;
-            p->read_flags |= READ_FLAGS_PREFETCHED;
+            queued = &c->cmd_queue.cmds[idx];
+            cmd = queued->cmd, argv = queued->argv, argc = queued->argc, slot = queued->slot,
+            flags = queued->read_flags;
+            gen = queued->cmd_gen;
         }
         if (!cmd || (flags & READ_FLAGS_BAD_ARITY)) continue;
-        /* Looked up before the command table lost commands: processCommand() looks it up again. */
+        /* Looked up before the command table lost commands: skipped before it counts as prefetched,
+         * and processCommand() looks it up again before it runs. */
         if (parsedCommandStale(cmd, gen)) continue;
+        if (queued) queued->read_flags |= READ_FLAGS_PREFETCHED;
         *room = prefetchBatchAddCommand(cmd, argv, argc, c->db, slot, result);
     }
     return to;
@@ -996,6 +1039,11 @@ void drainIOThreadsQueue(void) {
         ioThreadsWakeAll(); /* the job may wait in the shared inbox for a sleeping thread */
         atomic_thread_fence(memory_order_acquire);
     }
+    /* A partitioned client's read is not a job: its thread starts it from its own epoll set, so no
+     * counter above covers it. Wait out each thread's current pass, so a caller that drains before
+     * touching state a read job reads finds no read of either kind in flight. New reads can still
+     * start: a caller that also needs that stopped brackets the change in partitionedReadsPause(). */
+    for (int tid = 1; tid < io_worker_hwm; tid++) waitPartitionPass(tid);
 }
 
 /* Lazy writes reconcile only when main next depends on their state. */

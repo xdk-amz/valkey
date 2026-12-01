@@ -66,6 +66,10 @@ void ioThreadQueueReadCompletion(client *c);
 void reconcileLazyWrite(client *c);
 void partitionedClientRelease(client *c);
 int partitionedClientHoldReads(client *c);
+/* Main: stop every partitioned read, and let them start again. Brackets a change to state that a
+ * read job reads on an IO thread, such as the command table. */
+void partitionedReadsPause(void);
+void partitionedReadsResume(void);
 int partitionedClientClaimRead(client *c);
 int tryOffloadFreeObjToIOThreads(robj *o);
 int tryOffloadFreeArgvToIOThreads(client *c, int argc, robj **argv);

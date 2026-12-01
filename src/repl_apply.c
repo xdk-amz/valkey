@@ -493,7 +493,11 @@ static int rpObservedInRange(client *c, int from, int to) {
             gen = p->cmd_gen;
         }
         /* Looked up before the command table lost commands: its keys cannot be read any more, so the
-         * range goes to main, where processCommand() looks the command up again. */
+         * range goes to main, where processCommand() looks the command up again. This is not what
+         * keeps a stale entry off the lanes -- the early return above skips this whole walk whenever
+         * nothing is watched and nothing is blocked. What does is rpClassify: a lane entry needs
+         * cmd->write_lane, which only the static lane list sets, so no module command and nothing a
+         * running server frees can reach a lane. */
         if (parsedCommandStale(cmd, gen)) return 1;
         getKeysResult result;
         initGetKeysResult(&result);
