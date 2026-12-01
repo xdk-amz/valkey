@@ -185,7 +185,9 @@ typedef enum {
 size_t getStringObjectSdsUsedMemory(robj *o) {
     serverAssertWithInfo(NULL, o, o->type == OBJ_STRING);
     if (objectGetEncoding(o) != OBJ_ENCODING_INT) {
-        return sdsAllocSize(objectGetVal(o));
+        sds value = objectGetVal(o);
+        if (unlikely(sdsIsShared(value))) return internSharedAllocSize(value);
+        return sdsAllocSize(value);
     }
     return 0;
 }

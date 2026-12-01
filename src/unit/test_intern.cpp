@@ -155,7 +155,9 @@ TEST_F(InternTest, DupOfSingletonIsIndexed) {
     EXPECT_EQ(internSharedRefcount(a), 3u);
     sdsfree(a);
     sdsfree(d);
-    sdsfree(b);
+    robj *o = createObject(OBJ_STRING, b);
+    EXPECT_EQ(getStringObjectSdsUsedMemory(o), internSharedAllocSize(b));
+    decrRefCount(o);
 }
 
 static void resizeValue(char *buf, size_t size, int i) {
