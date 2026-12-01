@@ -500,7 +500,7 @@ void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr) {
     }
 
     /* Allocate our target according to the uncompressed size. */
-    intern = (flags & RDB_LOAD_INTERN) && intern_load_ready && !plain && internLoadWants(len, sds);
+    intern = intern_load_ready && (flags & RDB_LOAD_INTERN) && !plain && internLoadWants(len, sds);
     if (plain) {
         val = ztrymalloc(len);
     } else if (intern) {
@@ -641,7 +641,7 @@ void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) {
         }
     }
 
-    if ((flags & RDB_LOAD_INTERN) && intern_load_ready && !plain && internLoadWants(len, sds))
+    if (intern_load_ready && (flags & RDB_LOAD_INTERN) && !plain && internLoadWants(len, sds))
         return internLoadString(rdb, len, sds, lenptr);
 
     if (plain || sds) {
@@ -2246,7 +2246,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         for (i = 0; i < len; i++) {
             long long llval;
             sds sdsele;
-            int eflags = RDB_LOAD_SDS | (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE ? RDB_LOAD_INTERN : 0);
+            int eflags = RDB_LOAD_SDS;
+            if (unlikely(intern_load_ready) && objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) eflags |= RDB_LOAD_INTERN;
 
             if ((sdsele = rdbGenericLoadStringObject(rdb, eflags, NULL)) == NULL) {
                 decrRefCount(o);

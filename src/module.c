@@ -3176,7 +3176,7 @@ static ValkeyModuleString *moduleAssertUnsharedString(ValkeyModuleString *str) {
         /* Convert the string from integer to raw encoding. */
         objectSetVal(str, sdsfromlonglong((long)objectGetVal(str)));
         str->encoding = OBJ_ENCODING_RAW;
-    } else if (str->encoding == OBJ_ENCODING_RAW) {
+    } else if (str->encoding == OBJ_ENCODING_RAW && unlikely(sdsIsShared(objectGetVal(str)))) {
         /* A shared string is immutable; modify a private copy. */
         internUnshareStringObject(str);
     }

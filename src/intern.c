@@ -1629,13 +1629,8 @@ int internApplyConfig(const char **err) {
     return 1;
 }
 
-__attribute__((noinline, cold)) int internObjectIsShared(const robj *o) {
-    return o->encoding == OBJ_ENCODING_RAW && sdsIsShared(objectGetVal(o));
-}
-
 void internUnshareStringObject(robj *o) {
     sds s = objectGetVal(o);
-    if (!sdsIsShared(s)) return;
     objectSetVal(o, sdsdup(s));
     sdsfree(s);
 }
@@ -1648,8 +1643,7 @@ uint32_t internSharedRefcount(const_sds s) {
     return internHdrOf(s)->refcount;
 }
 
-size_t internSdsMemUsage(const_sds s) {
-    if (!sdsIsShared(s)) return sdsAllocSize(s);
+size_t internSharedMemUsage(const_sds s) {
     internHdr *h = internHdrOf(s);
     return zmalloc_size(h) / (h->refcount ? h->refcount : 1);
 }

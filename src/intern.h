@@ -298,9 +298,6 @@ INTERN_COLD int internDrainPending(void);
  * updates the holder. */
 INTERN_COLD sds internDefragShared(sds s, void *(*defragfn)(void *));
 
-/* True if `o` is a raw-encoded string object that points at a shared string. */
-INTERN_COLD int internObjectIsShared(const struct serverObject *o);
-
 /* Gives a raw-encoded string object that points at a shared string a private
  * copy instead, so it can be modified in place. */
 void internUnshareStringObject(struct serverObject *o);
@@ -311,7 +308,11 @@ uint32_t internSharedRefcount(const_sds s);
 
 /* Memory attributed to one holder of `s`: the full allocation for a private
  * string, an equal share of the allocation for a shared one. */
-size_t internSdsMemUsage(const_sds s);
+INTERN_COLD size_t internSharedMemUsage(const_sds s);
+static inline size_t internSdsMemUsage(const_sds s) {
+    if (unlikely(sdsIsShared(s))) return internSharedMemUsage(s);
+    return sdsAllocSize(s);
+}
 
 typedef struct internInfo {
     size_t shared;       /* strings in the index */
