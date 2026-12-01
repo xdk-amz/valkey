@@ -1457,6 +1457,7 @@ typedef struct parsedCommand {
     size_t argv_len_sum;
     unsigned long long input_bytes;
     struct serverCommand *cmd;
+    uint64_t cmd_gen; /* commandsGeneration() when cmd was looked up. Only valid while cmd != NULL. */
 } parsedCommand;
 
 /* Queue of parsed commands. */
@@ -1529,6 +1530,7 @@ typedef struct client {
     struct serverCommand *lastcmd;    /* Last command executed. */
     struct serverCommand *realcmd;    /* The original command that was executed by the client */
     struct serverCommand *parsed_cmd; /* The command that was parsed. */
+    uint64_t parsed_cmd_gen;          /* commandsGeneration() when parsed_cmd was looked up. */
     time_t last_interaction;          /* Time of the last interaction, used for timeout */
     serverDb *db;                     /* Pointer to currently SELECTed DB. */
     /* Client state structs. */
@@ -2044,6 +2046,7 @@ struct valkeyServer {
     int in_fork_child;                                /* indication that this is a fork child */
     serverDb **db;                                    /* each db created when it's first used */
     hashtable *commands;                              /* Command table */
+    uint64_t commands_gen;                            /* Command table generation: see commandsGeneration() */
     hashtable *orig_commands;                         /* Command table before command renaming. */
     sds command_response_cache[RESP_CACHE_INDEX_MAX]; /* Cached COMMAND response: [0]=RESP2, [1]=RESP3 */
     aeEventLoop *el;                                  /* Main event loop */
@@ -3266,6 +3269,19 @@ static inline bool onServerMainThread(void) {
     return pthread_equal(server.main_thread_id, pthread_self()) != 0;
 }
 
+/* The command table's generation, read by every thread that looks a command up for later execution.
+ * Main bumps it (commandTableEntriesRemoved()) whenever a command is taken out of the table, so a
+ * prepared serverCommand pointer whose generation no longer matches must not be used. */
+static inline uint64_t commandsGeneration(void) {
+    return __atomic_load_n(&server.commands_gen, __ATOMIC_RELAXED);
+}
+
+/* True for a command looked up before the command table last changed: its serverCommand may have been
+ * freed (MODULE UNLOAD), so it has to be looked up again, or skipped where the use is optional. */
+static inline int parsedCommandStale(const struct serverCommand *cmd, uint64_t gen) {
+    return cmd != NULL && gen != commandsGeneration();
+}
+
 extern struct sharedObjectsStruct shared;
 extern dictType objectKeyPointerValueDictType;
 extern hashtableType objectHashtableType;
@@ -4021,6 +4037,7 @@ int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *lev
 size_t freeMemoryGetNotCountedMemory(void);
 int overMaxmemoryAfterAlloc(size_t moremem);
 uint64_t getCommandFlags(client *c);
+void commandTableEntriesRemoved(void);
 void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
 void prepareParsedCommand(parsedCommand *p);

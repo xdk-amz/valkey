@@ -483,12 +483,18 @@ static int rpObservedInRange(client *c, int from, int to) {
         struct serverCommand *cmd;
         robj **argv;
         int argc;
+        uint64_t gen;
         if (idx == 0) {
             cmd = c->parsed_cmd, argv = c->argv, argc = c->argc;
+            gen = c->parsed_cmd_gen;
         } else {
             parsedCommand *p = &c->cmd_queue.cmds[idx - 1];
             cmd = p->cmd, argv = p->argv, argc = p->argc;
+            gen = p->cmd_gen;
         }
+        /* Looked up before the command table lost commands: its keys cannot be read any more, so the
+         * range goes to main, where processCommand() looks the command up again. */
+        if (parsedCommandStale(cmd, gen)) return 1;
         getKeysResult result;
         initGetKeysResult(&result);
         int n = getKeysFromCommand(cmd, argv, argc, &result);

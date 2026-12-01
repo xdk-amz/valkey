@@ -4899,10 +4899,18 @@ static int setIsPureExpireForm(robj **argv) {
  * processing, including looking up the command, checking arity and calculating
  * cluster slot. This should be done before calling processCommand() and can be
  * done by I/O threads to offload the main-thread. */
-static void prepareCommandGeneric(robj **argv, int argc, int *read_flags, struct serverCommand **cmd, int *slot) {
+static void prepareCommandGeneric(robj **argv,
+                                  int argc,
+                                  int *read_flags,
+                                  struct serverCommand **cmd,
+                                  int *slot,
+                                  uint64_t *cmd_gen) {
     if (!(*read_flags & READ_FLAGS_PARSING_COMPLETED) || argc == 0) return;
     /* Make sure we don't do this twice. */
     debugServerAssert(*cmd == NULL && !(*read_flags & READ_FLAGS_COMMAND_NOT_FOUND));
+    /* Taken before the lookup: a command the table loses right after it is looked up is then recorded
+     * at the older generation, and whoever runs it looks it up again. */
+    *cmd_gen = commandsGeneration();
     *cmd = lookupCommand(argv, argc);
     if (!*cmd) {
         *read_flags |= READ_FLAGS_COMMAND_NOT_FOUND;
@@ -4932,12 +4940,12 @@ static void prepareCommandGeneric(robj **argv, int argc, int *read_flags, struct
 
 /* Prepare the client's current command. See prepareCommandGeneric(). */
 void prepareCommand(client *c) {
-    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd, &c->slot);
+    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd, &c->slot, &c->parsed_cmd_gen);
 }
 
 /* Prepare one parsed command, as a queued one. See prepareCommandGeneric(). */
 void prepareParsedCommand(parsedCommand *p) {
-    prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot);
+    prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot, &p->cmd_gen);
 }
 
 /* Prepare all parsed commands in the client's queue. See prepareCommand(). */
@@ -4948,8 +4956,18 @@ void prepareCommandQueue(client *c) {
     /* Commands in client's command queue. */
     for (int i = c->cmd_queue.off; i < c->cmd_queue.len; i++) {
         parsedCommand *p = &c->cmd_queue.cmds[i];
-        prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot);
+        prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot, &p->cmd_gen);
     }
+}
+
+/* Main: commands were taken out of the command table and freed, so every command looked up before now
+ * has to be looked up again before it runs. Only main changes the table, and only while no other
+ * thread can be looking a command up: moduleUnregisterCommands() drains the IO thread queue first, and
+ * the staged fast path runs main's commands between phases, with the IO threads at the barrier. That
+ * is what orders this store against the lookups, so the counter itself needs no ordering; it is
+ * accessed atomically to keep the concurrent read in prepareCommandGeneric() well defined. */
+void commandTableEntriesRemoved(void) {
+    __atomic_store_n(&server.commands_gen, commandsGeneration() + 1, __ATOMIC_RELAXED);
 }
 
 /* Undo prepareCommand(), to allow prepareCommand() again after applying command filters. */
@@ -5007,6 +5025,14 @@ int processCommand(client *c) {
      * In case we are reprocessing a command after it was blocked,
      * we do not have to repeat the same checks */
     if (!client_reprocessing_command) {
+        /* An IO thread may have looked this command up before the command table lost commands (a
+         * MODULE UNLOAD run in between, for a client the fast path handed back or for an earlier
+         * command of this client's own queue). The serverCommand it found is freed by then: look it
+         * up again, the way a command filter rewrite does. */
+        if (parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
+            unprepareCommand(c);
+            prepareCommand(c);
+        }
         struct serverCommand *cmd = c->parsed_cmd;
         if (!cmd) {
             /* Handle possible security attacks. */

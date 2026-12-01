@@ -119,6 +119,23 @@ proc slo_check_big_reply {reply size} {
     }
 }
 
+# Loads the module fresh and refills the sorted set the module command reads.
+proc slo_reload_module {path} {
+    catch {r module unload zset}
+    r module load $path
+    r del slo:mz
+    r zadd slo:mz 0 a 0 b 0 c
+}
+
+# A socket that ran one command, with nothing said about which loop serves it.
+proc slo_client {} {
+    set fd [slo_socket]
+    puts -nonewline $fd [slo_resp set slo:probe 1]
+    flush $fd
+    assert_equal {+OK} [slo_read_reply $fd]
+    return $fd
+}
+
 start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-threads 3 enable-debug-command yes}} {
     r client setname slo-control
     r select 0
@@ -201,5 +218,133 @@ start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-
         assert {[slo_fastpath_clients] >= [llength $core]}
         foreach fd [concat $fds $core] { close $fd }
         slo_wait_fastpath_clients 0
+    }
+
+    # A module command is never run on the fast path, so an IO thread looks it up during the read
+    # phase and main runs it later. These tests put a MODULE UNLOAD in between, on one connection, so
+    # the command main runs is one the unload freed: no second client and no timing needed.
+    test {Staged handoff: a module command pipelined behind MODULE UNLOAD is looked up again} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_fp_client]
+        # One write, so the IO thread parses and looks up all three commands before main runs any of
+        # them. The handoff then runs the unload and the module command in that order.
+        puts -nonewline $fd [slo_resp module unload zset][slo_resp zset.rangebylex slo:mz - +][slo_resp get slo:probe]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_match {-ERR unknown command*} [slo_read_reply $fd]
+        assert_equal {1} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {Staged handoff: a module command pipelined behind a reload runs the new command} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_fp_client]
+        # The queued command was looked up against the entry the unload frees; the reload gives the
+        # name a new entry, which is the one it has to run.
+        puts -nonewline $fd [slo_resp module unload zset][slo_resp module load $module][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {a b c} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {Staged handoff: a module command queued behind a blocking one is looked up when it runs} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        r del slo:bl
+        set fd [slo_fp_client]
+        # BLPOP is main's too, so both commands go back to main together. BLPOP blocks and leaves the
+        # module command in the queue, promoted only once the list is pushed: by then the unload has
+        # run and the entry it was looked up against is gone.
+        puts -nonewline $fd [slo_resp blpop slo:bl 0][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        wait_for_blocked_client
+        r module unload zset
+        r lpush slo:bl v
+        assert_equal {slo:bl v} [slo_read_reply $fd]
+        assert_match {-ERR unknown command*} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {Staged handoff: a module command looked up again is checked against the ACL as it stands} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        r del slo:az
+        r zadd slo:az 0 a 0 b 0 c
+        # The rules grant by category and by key pattern, never by command name: MODULE UNLOAD
+        # refuses to run while an ACL rule names a command of the module.
+        r acl setuser slo_u on >slopw ~slo:probe ~slo:az +@all
+        set fd [slo_fp_client {slo_u slopw}]
+        # A key the user may not touch: the verdict belongs to the command as it is looked up when it
+        # runs, so it is refused on its keys rather than run under the freed entry's verdicts.
+        puts -nonewline $fd [slo_resp module unload zset][slo_resp module load $module][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_match {-NOPERM*} [slo_read_reply $fd]
+        # A key it may: the same path runs the reloaded command.
+        puts -nonewline $fd [slo_resp module unload zset][slo_resp module load $module][slo_resp zset.rangebylex slo:az - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {a b c} [slo_read_reply $fd]
+        close $fd
+        r acl deluser slo_u
+        catch {r module unload zset}
+        assert_equal {PONG} [r ping]
+    }
+}
+
+# The same hand-off between a looked-up command and the command table, with the fast path off: the
+# read job on an IO thread looks every pipelined command up, and main runs them one after another.
+start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-threads 3 io-threads-fast-path no io-threads-always-active yes}} {
+    r select 0 ;# the raw sockets below are on db 0, so the fixture keys have to be there too
+
+    test {IO threads: a module command pipelined behind MODULE UNLOAD is looked up again} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp module unload zset][slo_resp zset.rangebylex slo:mz - +][slo_resp get slo:probe]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_match {-ERR unknown command*} [slo_read_reply $fd]
+        assert_equal {1} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {IO threads: a module command pipelined behind a reload runs the new command} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp module unload zset][slo_resp module load $module][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {a b c} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {IO threads: a module command queued behind a blocking one is looked up when it runs} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        r del slo:bl
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp blpop slo:bl 0][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        wait_for_blocked_client
+        r module unload zset
+        r lpush slo:bl v
+        assert_equal {slo:bl v} [slo_read_reply $fd]
+        assert_match {-ERR unknown command*} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
     }
 }

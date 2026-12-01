@@ -446,8 +446,10 @@ int addCommandToBatchAndProcessIfFull(client *c) {
     getKeysResult result;
     initGetKeysResult(&result);
 
-    /* Client's next command */
-    if (c->parsed_cmd && !(c->read_flags & READ_FLAGS_BAD_ARITY)) {
+    /* Client's next command. One looked up before the command table lost commands is skipped:
+     * processCommand() looks it up again before it runs. */
+    if (c->parsed_cmd && !(c->read_flags & READ_FLAGS_BAD_ARITY) &&
+        !parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
         c->read_flags |= READ_FLAGS_PREFETCHED;
         addCommandToBatch(c->parsed_cmd, c->argv, c->argc, c->db, c->slot, &result);
     }
@@ -458,6 +460,7 @@ int addCommandToBatchAndProcessIfFull(client *c) {
         /* Error, incomplete command, or a command whose argc violates its arity. The latter must be
          * skipped because getKeysFromCommand() assumes the arity check has already passed. */
         if (!p->cmd || p->read_flags & READ_FLAGS_BAD_ARITY) continue;
+        if (parsedCommandStale(p->cmd, p->cmd_gen)) continue;
         p->read_flags |= READ_FLAGS_PREFETCHED;
         addCommandToBatch(p->cmd, p->argv, p->argc, c->db, p->slot, &result);
     }

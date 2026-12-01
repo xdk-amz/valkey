@@ -4798,6 +4798,7 @@ bool consumeCommandQueue(client *c) {
     c->argv_len_sum = p->argv_len_sum;
     c->net_input_bytes_curr_cmd = p->input_bytes;
     c->parsed_cmd = p->cmd;
+    c->parsed_cmd_gen = p->cmd_gen;
     c->slot = p->slot;
     c->qb_applied += p->input_bytes;
     if (queue->off == queue->len) {
@@ -4871,8 +4872,11 @@ static void prefetchCommandQueueKeys(client *c) {
 
     /* If the command is valid, add keys to incremental find batch. */
     if (c->parsed_cmd != NULL && !(c->read_flags & READ_FLAGS_BAD_ARITY)) {
-        num_keys = addKeysToIncrFindBatch(c, c->parsed_cmd, c->argv, c->argc,
-                                          key_incr_states, num_keys, max_keys);
+        /* Skip one looked up before the command table lost commands: its keys cannot be read any
+         * more, and processCommand() looks the command up again before it runs. */
+        if (!parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen))
+            num_keys = addKeysToIncrFindBatch(c, c->parsed_cmd, c->argv, c->argc,
+                                              key_incr_states, num_keys, max_keys);
     } else {
         /* Command is already found to be incomplete, non-existing, etc. */
         debugServerAssert(!(c->read_flags & READ_FLAGS_PARSING_COMPLETED) ||
@@ -4886,6 +4890,7 @@ static void prefetchCommandQueueKeys(client *c) {
         if (num_keys >= max_keys) break;
         parsedCommand *p = &queue->cmds[i];
         p->read_flags |= READ_FLAGS_PREFETCHED;
+        if (parsedCommandStale(p->cmd, p->cmd_gen)) continue; /* looked up before the table changed */
         if (p->cmd == NULL || p->read_flags & READ_FLAGS_BAD_ARITY) {
             /* Command is already found to be incomplete, non-existing, etc. */
             debugServerAssert(!(p->read_flags & READ_FLAGS_PARSING_COMPLETED) ||

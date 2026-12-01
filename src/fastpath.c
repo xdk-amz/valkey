@@ -922,6 +922,7 @@ static void fpHarvest(fpThread *t, int tid, client *c) {
             parsedCommand *p = &q->cmds[q->off++];
             c->argv = p->argv, c->argc = p->argc, c->argv_len = p->argv_len, c->argv_len_sum = p->argv_len_sum;
             c->net_input_bytes_curr_cmd = p->input_bytes, c->parsed_cmd = p->cmd, c->slot = p->slot;
+            c->parsed_cmd_gen = p->cmd_gen;
             c->read_flags |= p->read_flags;
             if (q->off == q->len) q->off = q->len = 0; /* an emptied queue reads as empty to the parser */
         }
@@ -1225,7 +1226,11 @@ static parsedCommand fpEntryToParsed(cmdEntry *e) {
                        .slot = e->slot,
                        .argv_len_sum = e->argv_len_sum,
                        .input_bytes = e->input_bytes,
-                       .cmd = e->cmd};
+                       .cmd = e->cmd,
+                       /* Batch entries hold only commands fpCommandAllowed() admits, which excludes
+                        * module commands, the only ones a running server frees. Theirs is therefore
+                        * still the current generation. */
+                       .cmd_gen = commandsGeneration()};
     e->argv = NULL; /* the queue owns it now */
     return p;
 }
@@ -1249,7 +1254,8 @@ static void fpRequeue(fpThread *t, client *c, cmdEntry *e, int n) {
                               .slot = c->slot,
                               .argv_len_sum = c->argv_len_sum,
                               .input_bytes = c->net_input_bytes_curr_cmd,
-                              .cmd = c->parsed_cmd};
+                              .cmd = c->parsed_cmd,
+                              .cmd_gen = c->parsed_cmd_gen};
     }
     parsedCommand *cmds = zmalloc(sizeof(parsedCommand) * (qheld + (n - first) + has_cur + rest));
     int k = 0;
@@ -1267,6 +1273,7 @@ static void fpRequeue(fpThread *t, client *c, cmdEntry *e, int n) {
         parsedCommand head = fpEntryToParsed(&e[0]);
         c->argv = head.argv, c->argc = head.argc, c->argv_len = head.argv_len, c->argv_len_sum = head.argv_len_sum;
         c->net_input_bytes_curr_cmd = head.input_bytes, c->parsed_cmd = head.cmd, c->slot = head.slot;
+        c->parsed_cmd_gen = head.cmd_gen;
         c->read_flags = head.read_flags;
     }
     c->fp_held += n;
@@ -1489,6 +1496,7 @@ static void fpExecute(client *ec, cmdBatch *b, cmdEntry *e) {
     ec->argv_len_sum = e->argv_len_sum;
     ec->net_input_bytes_curr_cmd = e->input_bytes;
     ec->parsed_cmd = e->cmd;
+    ec->parsed_cmd_gen = commandsGeneration(); /* an entry's command is of this generation */
     ec->slot = e->slot;
     ec->read_flags = e->read_flags;
     ec->acl_epoch_seen = e->origin.acl_epoch_seen;
@@ -2350,6 +2358,7 @@ static void fpLaneExecute(fpLane *L, cmdEntry *e) {
     ec->argv_len_sum = e->argv_len_sum;
     ec->net_input_bytes_curr_cmd = e->input_bytes;
     ec->parsed_cmd = e->cmd;
+    ec->parsed_cmd_gen = commandsGeneration();
     ec->cmd = ec->lastcmd = ec->realcmd = e->cmd;
     ec->slot = e->shard;
     ec->read_flags = e->read_flags;
@@ -2894,6 +2903,7 @@ void fastpathStreamLaneCall(int lane, serverDb *db, struct serverCommand *cmd, r
     ec->argv_len_sum = argv_len_sum;
     ec->net_input_bytes_curr_cmd = input_bytes;
     ec->parsed_cmd = cmd;
+    ec->parsed_cmd_gen = commandsGeneration();
     ec->cmd = ec->lastcmd = ec->realcmd = cmd;
     ec->slot = shard;
     ec->db = db;

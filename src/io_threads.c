@@ -826,16 +826,21 @@ static size_t ringAddChunkToPrefetch(uintptr_t *ents, size_t from, size_t to, ge
         struct serverCommand *cmd;
         robj **argv;
         int argc, slot, flags;
+        uint64_t gen;
         if (c->argc > 0 && k == 0) {
             cmd = c->parsed_cmd, argv = c->argv, argc = c->argc, slot = c->slot, flags = c->read_flags;
+            gen = c->parsed_cmd_gen;
         } else {
             int idx = c->cmd_queue.off + k - (c->argc > 0 ? 1 : 0);
             if (idx >= c->cmd_queue.len) continue;
             parsedCommand *p = &c->cmd_queue.cmds[idx];
             cmd = p->cmd, argv = p->argv, argc = p->argc, slot = p->slot, flags = p->read_flags;
+            gen = p->cmd_gen;
             p->read_flags |= READ_FLAGS_PREFETCHED;
         }
         if (!cmd || (flags & READ_FLAGS_BAD_ARITY)) continue;
+        /* Looked up before the command table lost commands: processCommand() looks it up again. */
+        if (parsedCommandStale(cmd, gen)) continue;
         *room = prefetchBatchAddCommand(cmd, argv, argc, c->db, slot, result);
     }
     return to;

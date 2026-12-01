@@ -13901,6 +13901,7 @@ void moduleUnregisterCommands(struct ValkeyModule *module) {
     /* Unregister all the commands registered by this module. */
     hashtableIterator iter;
     void *next;
+    int removed = 0;
     hashtableInitIterator(&iter, server.commands, HASHTABLE_ITER_SAFE);
     while (hashtableNext(&iter, &next)) {
         struct serverCommand *cmd = next;
@@ -13911,8 +13912,12 @@ void moduleUnregisterCommands(struct ValkeyModule *module) {
         sdsfree((sds)cmd->declared_name);
         sdsfree(cmd->fullname);
         zfree(cmd);
+        removed++;
     }
     hashtableCleanupIterator(&iter);
+    /* Commands this call freed can still be named by a client's parsed command or by one in its
+     * queue, looked up by an IO thread before this ran and run by main afterwards. */
+    if (removed) commandTableEntriesRemoved();
     /* Invalidate COMMAND response cache since we removed commands */
     invalidateCommandCache();
 }
