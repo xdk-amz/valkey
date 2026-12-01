@@ -30,6 +30,7 @@
 #include "server.h"
 #include "endianconv.h"
 #include "stream.h"
+#include "fastpath.h"
 
 /* Every stream item inside the listpack, has a flags field that is used to
  * mark the entry as deleted, or having the same field as the "primary"
@@ -912,6 +913,12 @@ static int streamParseAddOrTrimArgsOrReply(client *c, streamAddTrimArgs *args, i
     int i = 2; /* This is the first argument position where we could
                   find an option, or the ID. */
     int limit_given = 0;
+    if (xadd && c->flag.executor && fastpathTakeXaddMaxlen(c, &args->maxlen)) {
+        args->trim_strategy = TRIM_STRATEGY_MAXLEN;
+        args->approx_trim = 1;
+        args->trim_strategy_arg_idx = 4;
+        i = 5; /* Resume at '*' so the execution-time limit and all rewrites are shared. */
+    }
     for (; i < c->argc; i++) {
         int moreargs = (c->argc - 1) - i; /* Number of additional arguments. */
         char *opt = objectGetVal(c->argv[i]);

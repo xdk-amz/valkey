@@ -49,7 +49,7 @@ typedef struct fpThread {
     cmdBatch *cur; /* batch being assembled */
     cmdBatch *freelist[FP_FREELIST_MAX];
     int nfree;
-    long long reads, net_input_bytes, net_output_bytes, writes, batches, speculated;
+    long long reads, net_input_bytes, net_output_bytes, writes, batches, speculated, xadd_hints;
     long long reads_synced, writes_synced; /* main only: reads/writes already folded into server stats */
     /* Staged loop. Batches this thread published in the read phase, per nesting depth: written by the
      * thread in the read phase, executed by main in the write phase, delivered and recycled by the same
@@ -315,7 +315,8 @@ static size_t fastpath_clients = 0;      /* main thread only */
  * from it still counts it, as it rejoins once they are done. */
 static client *fp_handback_client = NULL;
 static int fp_slots = 0;                 /* main thread only: 1 + highest initialized thread */
-static long long fp_retired[6];          /* main thread only: counters of threads since retired */
+static long long fp_stat_xadd_hints_consumed, fp_stat_xadd_hints_discarded; /* main thread only */
+static long long fp_retired[7];          /* main thread only: counters of threads since retired */
 
 size_t fastpathClientCount(void) {
     return fastpath_clients;
@@ -415,6 +416,7 @@ void fastpathFreeThread(int tid) {
     fp_retired[3] += t->writes;
     fp_retired[4] += t->batches;
     fp_retired[5] += t->speculated;
+    fp_retired[6] += t->xadd_hints;
     while (fp_slots > 0 && !fp_threads[fp_slots - 1].ready) fp_slots--;
 }
 
@@ -822,6 +824,16 @@ static void fpResetLaneVectors(fpThread *t) {
     fpReleaseSplits(t);
 }
 
+/* Only parser-owned XADD arguments reach here. Leave every other spelling and any
+ * error reporting to the stream parser on main. */
+static int fpParseXaddMaxlen(robj **argv, int argc, long long *maxlen) {
+    if (argc < 8 || (argc & 1)) return 0;
+    sds option = objectGetVal(argv[2]), approx = objectGetVal(argv[3]), id = objectGetVal(argv[5]);
+    return sdslen(option) == 6 && !strncasecmp(option, "MAXLEN", 6) &&
+           sdslen(approx) == 1 && approx[0] == '~' && sdslen(id) == 1 && id[0] == '*' &&
+           getLongLongFromObject(argv[4], maxlen) == C_OK && *maxlen >= 0;
+}
+
 static void fpAppendEntry(cmdBatch *b, client *c, robj **argv, int argc, int argv_len, size_t argv_len_sum, unsigned long long input_bytes, struct serverCommand *cmd, int slot, int read_flags) {
     cmdEntry *e = &b->e[b->count++];
     e->c = c;
@@ -832,6 +844,11 @@ static void fpAppendEntry(cmdBatch *b, client *c, robj **argv, int argc, int arg
     e->argv_len_sum = argv_len_sum;
     e->input_bytes = input_bytes;
     e->cmd = cmd;
+    e->has_xadd_maxlen = cmd->proc == xaddCommand && fpParseXaddMaxlen(argv, argc, &e->xadd_maxlen);
+    if (e->has_xadd_maxlen) {
+        e->xadd_cmd_gen = commandsGeneration();
+        fp_threads[b->io_tid].xadd_hints++;
+    }
     e->slot = slot;
     /* acl-offload: the IO thread checks the command's ACL here; main trusts an ALLOW only while the
      * ACL epoch it was checked under is current. */
@@ -1421,6 +1438,19 @@ static int fpControlDetaching(ClientControl *cc) {
 
 static _Thread_local cmdEntry *fp_exec_entry = NULL; /* the entry this thread's executor is running */
 
+/* A hint belongs to this invocation alone. Filters requeue to a real client, and
+ * nested calls, including calls made by modules, parse their own arguments. */
+int fastpathTakeXaddMaxlen(client *c, long long *maxlen) {
+    cmdEntry *e = fp_exec_entry;
+    if (!e || !e->has_xadd_maxlen || e->cmd != c->cmd || e->argv != c->argv || e->argc != c->argc ||
+        e->xadd_cmd_gen != commandsGeneration() || ectx->in_call != 1 || fpDepth() != 0)
+        return 0;
+    *maxlen = e->xadd_maxlen;
+    e->has_xadd_maxlen = 0;
+    fp_stat_xadd_hints_consumed++;
+    return 1;
+}
+
 static inline laneAt fpLaneAtNow(void) {
     return (laneAt){.e = fp_exec_entry, .pos = fp_stream_pos};
 }
@@ -1478,7 +1508,7 @@ static void fpExecute(client *ec, cmdBatch *b, cmdEntry *e) {
     if (fpControlDetaching(e->control)) goto release_argv; /* no reply: the IO thread is closing it */
     if (fpMustRunOnMain()) {
         e->requeued = 1; /* handed back for the main path */
-        return;
+        goto done;
     }
 
     if (principal->flags & USER_FLAG_RETIRED) {
@@ -1563,6 +1593,11 @@ release_argv:
         if (rc == 1) continue; /* sole reference: freed by the IO thread */
         if (rc < OBJ_FIRST_SPECIAL_REFCOUNT) decrRefCount(o);
         e->argv[j] = NULL;
+    }
+done:
+    if (e->has_xadd_maxlen) {
+        e->has_xadd_maxlen = 0;
+        fp_stat_xadd_hints_discarded++;
     }
 }
 
@@ -1753,7 +1788,7 @@ void fastpathHandoffDone(client *c, int closing) {
 
 void fastpathInfo(sds *info) {
     long long reads = fp_retired[0], in = fp_retired[1], out = fp_retired[2], writes = fp_retired[3],
-              batches = fp_retired[4], speculated = fp_retired[5];
+              batches = fp_retired[4], speculated = fp_retired[5], xadd_hints = fp_retired[6];
     for (int i = 0; i < fp_slots; i++) {
         if (!fp_threads[i].ready) continue;
         reads += fp_threads[i].reads;
@@ -1762,6 +1797,7 @@ void fastpathInfo(sds *info) {
         writes += fp_threads[i].writes;
         batches += fp_threads[i].batches;
         speculated += fp_threads[i].speculated;
+        xadd_hints += fp_threads[i].xadd_hints;
     }
     *info = sdscatprintf(*info,
                          "fastpath_clients:%zu\r\n"
@@ -1777,10 +1813,14 @@ void fastpathInfo(sds *info) {
                          "fastpath_write_lane_entries:%lld\r\n"
                          "fastpath_write_barriers:%lld\r\n"
                          "fastpath_write_serial_segments:%lld\r\n"
-                         "fastpath_write_lane_prefetches:%lld\r\n",
+                         "fastpath_write_lane_prefetches:%lld\r\n"
+                         "fastpath_xadd_hints_produced:%lld\r\n"
+                         "fastpath_xadd_hints_consumed:%lld\r\n"
+                         "fastpath_xadd_hints_discarded:%lld\r\n",
                          fastpath_clients + (fp_handback_client != NULL), stagedWorkerCount(), server.keyspace_shard_bits, reads, writes, batches,
                          speculated, in, out, fp_stat_lane_phases, fp_stat_lane_entries, fp_stat_barriers,
-                         fp_stat_serial_segments, fp_stat_lane_prefetches);
+                         fp_stat_serial_segments, fp_stat_lane_prefetches, xadd_hints, fp_stat_xadd_hints_consumed,
+                         fp_stat_xadd_hints_discarded);
 }
 
 /* ---------------------------------------------------------------------------------------------

@@ -75,6 +75,31 @@ start_server {tags {"staged-loop external:skip tls:skip logreqres:skip"} overrid
         sl_wait_fastpath_clients 0
     }
 
+    test {Staged XADD uses the MAXLEN bound of each individual request} {
+        set fd [sl_socket]
+        set key sl:xadd
+        # Keep generated IDs deterministic even after trimming every entry.
+        set ms 9999999999999
+        puts -nonewline $fd [sl_resp xadd $key $ms-0 f seed]
+        flush $fd
+        assert_equal $ms-0 [sl_read_reply $fd]
+        sl_wait_fastpath_clients 1
+
+        set before [getInfoProperty [r info fastpath] fastpath_xadd_hints_consumed]
+        set payload [sl_resp xadd $key MAXLEN ~ 9223372036854775807 * f one g two]
+        append payload [sl_resp xlen $key] [sl_resp xadd $key MAXLEN ~ 0 * f three] [sl_resp xlen $key]
+        append payload [sl_resp xadd $key MAXLEN ~ 01 * f invalid]
+        append payload [sl_resp xadd $key MAXLEN ~ 7 LIMIT 0 * f limit]
+        append payload [sl_resp xadd $key maxlen ~ 18 * f last] [sl_resp xlen $key]
+        puts -nonewline $fd $payload
+        flush $fd
+        assert_equal [list $ms-1 :2 $ms-2 :0 {-ERR value is not an integer or out of range} \
+                          $ms-3 $ms-4 :2] [sl_read_replies $fd 8]
+        assert_equal [expr {$before + 3}] [getInfoProperty [r info fastpath] fastpath_xadd_hints_consumed]
+        close $fd
+        sl_wait_fastpath_clients 0
+    }
+
     test {Staged loop: many clients mixing reads and writes each see their own order} {
         set n 24
         set fds {}

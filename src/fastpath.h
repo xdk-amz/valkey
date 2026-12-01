@@ -58,6 +58,9 @@ typedef struct cmdEntry {
     uint8_t frames_wrap;   /* The frames go out inside MULTI/EXEC. */
     uint8_t part;          /* One lane's share of a split entry, not an entry of a batch. */
     uint8_t part_extra;    /* A part after the first: the command is counted once, by the first. */
+    uint8_t has_xadd_maxlen; /* This entry carries MAXLEN ~ <bound> followed by an auto ID. */
+    long long xadd_maxlen;
+    uint64_t xadd_cmd_gen;
     struct fpSplit *split; /* Keys on several lanes: the parts the lanes run, assembled at delivery. */
 } cmdEntry;
 
@@ -92,6 +95,7 @@ int fastpathDetachConsumed(client *c);
 void fastpathHandoffDone(client *c, int closing);
 size_t fastpathClientCount(void);
 void fastpathInfo(sds *info);
+int fastpathTakeXaddMaxlen(client *c, long long *maxlen);
 
 /* Allocate and initialize the connection's ClientControl once, on first crossing-capable admission; a
  * no-op if it already has one. Reclaimed only by fastpathControlReclaim at free. */
