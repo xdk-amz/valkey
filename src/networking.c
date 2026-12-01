@@ -343,6 +343,12 @@ static int shouldDeferPushMessage(client *c) {
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
     if (server.copy_avoid_mode == COPY_AVOID_MODE_OFF) return 0;
+    /* Without an object only the I/O threads threshold can make copy avoidance preferred, so skip the
+     * per-client checks below (this runs for every appended reply piece) when it can't apply. Adaptive
+     * mode answers NULL from its own engaged state below. */
+    if (!obj && server.copy_avoid_mode != COPY_AVOID_MODE_ADAPTIVE &&
+        !(server.min_io_threads_copy_avoid && server.io_threads_num >= server.min_io_threads_copy_avoid))
+        return 0;
     if (obj) {
         if (obj->encoding != OBJ_ENCODING_RAW) return 0;
         if (obj->refcount == OBJ_STATIC_REFCOUNT) return 0;
@@ -826,7 +832,10 @@ static void _addStrRefToList(client *c, const void *payload, size_t len, uint8_t
 }
 
 void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
-    if (c->flag.close_after_reply) return;
+    /* An earlier append of the same reply may have scheduled the client to
+     * close (output buffer limit, or a replica generating a reply), so stop
+     * buffering the remaining pieces. */
+    if (c->flag.close_after_reply || c->flag.close_asap) return;
 
     /* Replicas should normally not cause any writes to the reply buffer. In case a rogue replica sent a command on the
      * replication link that caused a reply to be generated we'll simply disconnect it.
@@ -1208,6 +1217,13 @@ void addReplyStatusFormat(client *c, const char *fmt, ...) {
     sdsfree(s);
 }
 
+/* Reply blocks may be reallocated or merged only in CLIENT_IDLE. In PENDING_IO an
+ * IO thread walks the reply list; in COMPLETED_IO its io_last_written stores are
+ * not known to be visible until the completion is dequeued. */
+static inline bool canMutateReplyBlocks(client *c) {
+    return c->io_write_state == CLIENT_IDLE;
+}
+
 /* Sometimes we are forced to create a new reply node, and we can't append to
  * the previous one, when that happens, we wanna try to trim the unused space
  * at the end of the last reply node which we won't use anymore. */
@@ -1226,10 +1242,9 @@ void trimReplyUnusedTailSpace(client *c) {
      * that if the used part is small.
      *
      * Two conditions gate the realloc, for two distinct reasons:
-     *  - io_write_state != CLIENT_PENDING_IO: while an IO thread is writing it
-     *    concurrently walks the whole reply list, so mutating any block races
-     *    with it. This is a thread-safety requirement, independent of which
-     *    block we touch.
+     *  - canMutateReplyBlocks(c): see its comment. A pending IO write walks the
+     *    whole reply list, and a completed but not yet processed one may not
+     *    have its bookmark visible here yet.
      *  - tail->buf != io_last_written.buf: never free/move the block the write
      *    bookmark points at. If we did, the allocator could hand the same
      *    address back for a new reply block; the bookmark would then match an
@@ -1238,9 +1253,10 @@ void trimReplyUnusedTailSpace(client *c) {
      *    reply's leading bytes. A pointer check is NOT enough at the consumer
      *    side because that recycle reuses the same address (ABA); the only
      *    robust fix is to not free the bookmarked block in the first place.
-     * See https://github.com/valkey-io/valkey/pull/4060 */
+     * See https://github.com/valkey-io/valkey/pull/4060 and
+     * https://github.com/valkey-io/valkey/pull/5669 */
     if (tail->size - tail->used > tail->size / 4 && tail->used < PROTO_REPLY_CHUNK_BYTES &&
-        c->io_write_state != CLIENT_PENDING_IO && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
+        canMutateReplyBlocks(c) && tail->buf != c->io_last_written.buf && !tail->flag.buf_encoded) {
         size_t usable_size;
         size_t old_size = tail->size;
         tail = zrealloc_usable(tail, tail->used + sizeof(clientReplyBlock), &usable_size);
@@ -1311,13 +1327,13 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
      * - The next node is non-NULL,
      * - It has enough room already allocated
      * - And not too large (avoid large memmove)
-     * - And it is safe to mutate the target node: the client is not
-     *   CLIENT_PENDING_IO (an IO thread is not concurrently walking the reply
-     *   list) AND the target node is not the one io_last_written references
+     * - And it is safe to mutate the target node: canMutateReplyBlocks(c)
+     *   AND the target node is not the one io_last_written references
      *   (mutating the bookmarked block desyncs the write bookmark).
-     *   See https://github.com/valkey-io/valkey/pull/4060 */
+     *   See https://github.com/valkey-io/valkey/pull/4060 and
+     *   https://github.com/valkey-io/valkey/pull/5669 */
     if (ln->prev != NULL && (prev = listNodeValue(ln->prev)) && prev->size > prev->used &&
-        c->io_write_state != CLIENT_PENDING_IO && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
+        canMutateReplyBlocks(c) && prev->buf != c->io_last_written.buf && !prev->flag.buf_encoded) {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length) len_to_copy = length;
         memcpy(prev->buf + prev->used, s, len_to_copy);
@@ -1332,7 +1348,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
     }
 
     if (ln->next != NULL && (next = listNodeValue(ln->next)) && next->size - next->used >= length &&
-        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && c->io_write_state != CLIENT_PENDING_IO &&
+        next->used < PROTO_REPLY_CHUNK_BYTES * 4 && canMutateReplyBlocks(c) &&
         next->buf != c->io_last_written.buf && !next->flag.buf_encoded) {
         memmove(next->buf + length, next->buf, next->used);
         memcpy(next->buf, s, length);
@@ -1604,11 +1620,44 @@ void addReplyNullArray(client *c) {
     }
 }
 
-/* Create the length prefix of a bulk reply, example: $2234 */
+/* Create the length prefix of a bulk reply, example: $2234 (DEBUG REPLY-RAW sends the parts apart) */
 void addReplyBulkLen(client *c, robj *obj) {
     size_t len = stringObjectLen(obj);
     if (prepareClientToWrite(c) != C_OK) return;
     _addReplyLongLongWithPrefix(c, len, '$');
+}
+
+/* Append "$<len>\r\n<p>\r\n" to an already prepared client. Small bulk replies
+ * are fused into one append to avoid repeating reply-routing bookkeeping per
+ * piece; the limit bounds the additional copy and stack usage. */
+#define BULK_REPLY_FUSE_LIMIT 512
+
+static void _addReplyBulkCBufferFused(client *c, const void *p, size_t len) {
+    if (len <= BULK_REPLY_FUSE_LIMIT) {
+        /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
+        char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
+        char *dst = buf;
+        if (len < OBJ_SHARED_BULKHDR_LEN) {
+            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
+            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
+            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
+            dst += hdr_len;
+        } else {
+            *dst++ = '$';
+            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
+            *dst++ = '\r';
+            *dst++ = '\n';
+        }
+        memcpy(dst, p, len);
+        dst += len;
+        *dst++ = '\r';
+        *dst++ = '\n';
+        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
+        return;
+    }
+    _addReplyLongLongWithPrefix(c, len, '$');
+    _addReplyToBufferOrList(c, p, len);
+    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 /* Try to avoid whole bulk string copy to a reply buffer
@@ -1638,70 +1687,36 @@ void addReplyBulk(client *c, robj *obj) {
         }
         return;
     }
-    addReplyBulkLen(c, obj);
-    addReply(c, obj);
-    addReplyProto(c, "\r\n", 2);
+    if (prepareClientToWrite(c) != C_OK) return;
+    if (sdsEncodedObject(obj)) {
+        _addReplyBulkCBufferFused(c, objectGetVal(obj), sdslen(objectGetVal(obj)));
+    } else {
+        serverAssert(obj->encoding == OBJ_ENCODING_INT);
+        char buf[LONG_STR_SIZE];
+        size_t len = ll2string(buf, sizeof(buf), (long)objectGetVal(obj));
+        _addReplyBulkCBufferFused(c, buf, len);
+    }
 }
 
 /* Add a C buffer as bulk reply */
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (prepareClientToWrite(c) != C_OK) return;
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
+    _addReplyBulkCBufferFused(c, p, len);
 }
 
-/* Fuse small bulk replies into one append to avoid repeating reply-routing
- * bookkeeping. The limit bounds the additional copy and stack usage. */
-#define BULK_REPLY_FUSE_LIMIT 512
-
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
-    client *c = (client *)wpc;
-    if (len <= BULK_REPLY_FUSE_LIMIT) {
-        /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
-        char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
-        char *dst = buf;
-        if (len < OBJ_SHARED_BULKHDR_LEN) {
-            /* Reuse the shared "$<len>\r\n" strings for small lengths. */
-            size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
-            memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdr_len);
-            dst += hdr_len;
-        } else {
-            *dst++ = '$';
-            dst += ll2string(dst, LONG_STR_SIZE, (long long)len);
-            *dst++ = '\r';
-            *dst++ = '\n';
-        }
-        memcpy(dst, p, len);
-        dst += len;
-        *dst++ = '\r';
-        *dst++ = '\n';
-        _addReplyToBufferOrList(c, buf, (size_t)(dst - buf));
-        return;
-    }
-    _addReplyLongLongWithPrefix(c, len, '$');
-    _addReplyToBufferOrList(c, p, len);
-    _addReplyToBufferOrList(c, "\r\n", 2);
+    _addReplyBulkCBufferFused((client *)wpc, p, len);
 }
 
 /* Add sds to reply (takes ownership of sds and frees it) */
 void addReplyBulkSds(client *c, sds s) {
-    if (prepareClientToWrite(c) != C_OK) {
-        sdsfree(s);
-        return;
-    }
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
+    if (prepareClientToWrite(c) == C_OK) _addReplyBulkCBufferFused(c, s, sdslen(s));
     sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 void addWritePreparedReplyBulkSds(writePreparedClient *wpc, sds s) {
-    client *c = (client *)wpc;
-    _addReplyLongLongWithPrefix(c, sdslen(s), '$');
-    _addReplyToBufferOrList(c, s, sdslen(s));
+    _addReplyBulkCBufferFused((client *)wpc, s, sdslen(s));
     sdsfree(s);
-    _addReplyToBufferOrList(c, "\r\n", 2);
 }
 
 /* Set sds to a deferred reply (for symmetry with addReplyBulkSds it also frees the sds) */
@@ -1721,21 +1736,35 @@ void addReplyBulkCString(client *c, const char *s) {
     }
 }
 
+static void _addReplyBulkLongLong(client *c, long long ll) {
+    char buf[64];
+    const int number_offset = 5; /* strlen("$20\r\n") */
+    char *number = buf + number_offset;
+    int len = ll2string(number, sizeof(buf) - number_offset, ll);
+    int start = len < 10 ? 1 : 0;
+    number[len] = '\r';
+    number[len + 1] = '\n';
+
+    buf[start] = '$';
+    if (len < 10) {
+        buf[2] = '0' + len;
+    } else {
+        buf[1] = '0' + len / 10;
+        buf[2] = '0' + len % 10;
+    }
+    buf[3] = '\r';
+    buf[4] = '\n';
+    _addReplyToBufferOrList(c, buf + start, number_offset + len + 2 - start);
+}
+
 /* Add a long long as a bulk reply */
 void addReplyBulkLongLong(client *c, long long ll) {
-    char buf[64];
-    int len;
-
-    len = ll2string(buf, 64, ll);
-    addReplyBulkCBuffer(c, buf, len);
+    if (prepareClientToWrite(c) != C_OK) return;
+    _addReplyBulkLongLong(c, ll);
 }
 
 void addWritePreparedReplyBulkLongLong(writePreparedClient *wpc, long long ll) {
-    char buf[64];
-    int len;
-
-    len = ll2string(buf, 64, ll);
-    addWritePreparedReplyBulkCBuffer(wpc, buf, len);
+    _addReplyBulkLongLong((client *)wpc, ll);
 }
 
 /* Reply with a verbatim type having the specified extension.
@@ -3884,14 +3913,18 @@ void processClientIOWriteDone(client *c) {
     c->io_write_state = CLIENT_IDLE;
     if (c->flag.blocked && c->bstate->btype == BLOCKED_POSTPONE && c->bstate->wait_write) unblockClient(c, 1);
 
-    /* Don't post-process-writes to clients that are going to be closed anyway. */
-    if (c->flag.close_asap) return;
-
     int mask = 0;
     if (c->io_read_state == CLIENT_PENDING_IO || c->io_read_state == CLIENT_COMPLETED_IO)
         mask |= CONN_POSTPONE_READ;
 
     connSetPostponeUpdateState(c->conn, mask);
+
+    /* Closing client: skip post-write, but drop the write handler or it resends from a stale cursor. Must follow the postpone reset for TLS. */
+    if (c->flag.close_asap) {
+        connSetWriteHandler(c->conn, NULL);
+        return;
+    }
+
     if (postWriteToClient(c) == C_ERR) return;
 
     /* connUpdateState may sync-invoke handlers for some transports (e.g. RDMA)
@@ -4659,11 +4692,11 @@ int processPlannedCommand(client *c, int pop) {
  * the client. Returns C_ERR if the client is no longer valid after executing
  * the command, and C_OK for all other cases. */
 int processPendingCommandAndInputBuffer(client *c) {
-    /* Blocked, throttled and just-unblocked clients are resumed via processUnblockedClients(); skip them
-     * here to avoid re-entering processCommand() while pending_command is intentionally left set. A read
-     * that completes before processUnblockedClients() reaches an unblocked client must not run it early,
-     * and a throttled command was already checked, so processCommand() would run it now and again when
-     * the throttler releases it. */
+    /* Blocked, throttled and unblocked clients are resumed via processUnblockedClients(); skip
+     * them here to avoid re-entering processCommand() while pending_command is intentionally left
+     * set. A throttled client has already passed its throttle check, so re-entry would execute it.
+     * An unblocked client is still queued in server.unblocked_clients, for example a postponed
+     * client released by CLIENT UNPAUSE earlier in the same IO read batch, and must not run early. */
     if (c->flag.blocked || c->flag.unblocked || c->flag.throttled) return C_OK;
 
     /* Notice, this code is also called from 'processUnblockedClients'.
@@ -7696,8 +7729,10 @@ int processClientIOReadsDone(client *c) {
     }
 
     /* A blocked client's argv is the command that blocked it, and its block type already chose whether
-     * that command runs again on unblock. Partitioned clients finish reads while blocked. */
-    if (c->argc > 0 && !c->flag.blocked) {
+     * that command runs again on unblock. Partitioned clients finish reads while blocked.
+     * With READ_FLAGS_DONT_PARSE nothing was parsed, so argc may belong to a partial command left over
+     * from an earlier read. Only a completed parse may mark a command as pending. */
+    if (c->argc > 0 && !c->flag.blocked && !(c->read_flags & READ_FLAGS_DONT_PARSE)) {
         c->flag.pending_command = 1;
     }
 
@@ -7859,8 +7894,10 @@ done:
     }
 
     if (job_start) replApplyPlanReadTime(getMonotonicUs() - job_start);
-    c->io_read_state = CLIENT_COMPLETED_IO;
     c->cur_tid = getCurTid();
+    /* waitForClientIO() reads client fields without going through the outbox. */
+    atomic_thread_fence(memory_order_release);
+    c->io_read_state = CLIENT_COMPLETED_IO;
 
     if (c->flag.partitioned) {
         ioThreadQueueReadCompletion(c);
@@ -7976,4 +8013,8 @@ void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcn
 
 void testOnlyTrimReplyUnusedTailSpace(client *c) {
     trimReplyUnusedTailSpace(c);
+}
+
+void testOnlyPostWriteToClient(client *c) {
+    _postWriteToClient(c);
 }
