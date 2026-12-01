@@ -559,7 +559,8 @@ static inline void observe(int benefit) {
  * Admission.
  *----------------------------------------------------------------------------*/
 
-/* Includes evicted probation singletons and allocations awaiting IO collection. */
+/* Includes evicted probation singletons and allocations awaiting IO collection.
+ * Only freeShareable() frees a shareable allocation. */
 static size_t live_allocations;
 
 static void freeShareable(internHdr *h) {
@@ -1660,11 +1661,6 @@ size_t internSharedAllocSize(const_sds s) {
 
 uint32_t internSharedRefcount(const_sds s) {
     return internHdrOf(s)->refcount;
-}
-
-size_t internSharedMemUsage(const_sds s) {
-    internHdr *h = internHdrOf(s);
-    return zmalloc_size(h) / (h->refcount ? h->refcount : 1);
 }
 
 void internGetInfo(internInfo *info) {

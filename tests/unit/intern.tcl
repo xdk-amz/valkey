@@ -167,11 +167,21 @@ start_server {tags {"intern"} overrides {string-interning-enabled yes}} {
         assert_range [expr {$distinct - [s used_memory]}] [expr {$saved * 0.95}] [expr {$saved * 1.05}]
     }
 
-    test {MEMORY USAGE charges a share of a shared value} {
-        r flushall
+    test {MEMORY USAGE counts the full shared value for each holder} {
+        r flushall sync
         set v [string repeat u 1000]
-        for {set i 0} {$i < 1000} {incr i} {r set k$i $v}
-        assert_lessthan [r memory usage k999] 600
+        r set k $v
+        r hset h f $v
+        assert_equal 2 [intern_stat intern_refs]
+        set string_usage [r memory usage k]
+        set hash_usage [r memory usage h]
+        assert_morethan $string_usage [string length $v]
+        assert_morethan $hash_usage [string length $v]
+
+        r set other $v
+        assert_equal 3 [intern_stat intern_refs]
+        assert_equal $string_usage [r memory usage k]
+        assert_equal $hash_usage [r memory usage h]
     }
 
     test {valkey-check-rdb reads an RDB written from shared values} {

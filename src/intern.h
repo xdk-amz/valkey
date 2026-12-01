@@ -304,14 +304,12 @@ INTERN_COLD sds internDefragShared(sds s, void *(*defragfn)(void *));
 void internUnshareStringObject(struct serverObject *o);
 
 /* Allocation size of a shareable string, including its prefix. */
-size_t internSharedAllocSize(const_sds s);
+INTERN_COLD size_t internSharedAllocSize(const_sds s);
 uint32_t internSharedRefcount(const_sds s);
 
-/* Memory attributed to one holder of `s`: the full allocation for a private
- * string, an equal share of the allocation for a shared one. */
-INTERN_COLD size_t internSharedMemUsage(const_sds s);
+/* Each holder accounts for the full allocation, including the shared prefix. */
 static inline size_t internSdsMemUsage(const_sds s) {
-    if (unlikely(sdsIsShared(s))) return internSharedMemUsage(s);
+    if (unlikely(sdsIsShared(s))) return internSharedAllocSize(s);
     return sdsAllocSize(s);
 }
 
