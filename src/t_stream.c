@@ -141,16 +141,17 @@ int streamDecrID(streamID *id) {
 /* Generate the next stream item ID given the previous one. If the current
  * milliseconds Unix time is greater than the previous one, just use this
  * as time part and start with sequence part of zero. Otherwise, we use the
- * previous time (and never go backward) and increment the sequence. */
-void streamNextID(streamID *last_id, streamID *new_id) {
+ * previous time (and never go backward) and increment the sequence.
+ * Return C_ERR if the last ID has no successor. */
+static int streamNextID(const streamID *last_id, streamID *new_id) {
     uint64_t ms = commandTimeSnapshot();
     if (ms > last_id->ms) {
         new_id->ms = ms;
         new_id->seq = 0;
-    } else {
-        *new_id = *last_id;
-        streamIncrID(new_id);
+        return C_OK;
     }
+    *new_id = *last_id;
+    return streamIncrID(new_id);
 }
 
 /* This is a helper function for the COPY command.
@@ -425,6 +426,7 @@ void streamGetEdgeID(stream *s, int first, int skip_tombstones, streamID *edge_i
 int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_id, streamID *use_id, int seq_given) {
     /* Generate the new entry ID. */
     streamID id;
+    bool valid_id;
     if (use_id) {
         if (seq_given) {
             id = *use_id;
@@ -444,15 +446,11 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
                 id = *use_id;
             }
         }
+        valid_id = streamCompareID(&id, &s->last_id) > 0;
     } else {
-        streamNextID(&s->last_id, &id);
+        valid_id = streamNextID(&s->last_id, &id) == C_OK;
     }
-
-    /* Check that the new ID is greater than the last entry ID
-     * or return an error. Automatically generated IDs might
-     * overflow (and wrap-around) when incrementing the sequence
-       part. */
-    if (streamCompareID(&id, &s->last_id) <= 0) {
+    if (!valid_id) {
         errno = EDOM;
         return C_ERR;
     }
@@ -1396,6 +1394,33 @@ sds createStreamIDString(streamID *id) {
     return sdsnewlen(buf, len);
 }
 
+/* Consecutive XADDs often share a millisecond even across different streams.
+ * Return an owned ID: a notification callback can run another XADD before the
+ * caller sends its reply or rewrites the command for propagation. */
+static sds createXaddReplyID(const streamID *id) {
+    static _Thread_local struct {
+        uint64_t ms;
+        size_t prefix_len; /* Includes the hyphen. */
+        char buf[LONG_STR_SIZE + 1];
+    } cache = {.ms = 0, .prefix_len = 2, .buf = "0-0"};
+
+    if (id->ms != cache.ms) {
+        size_t len = ull2string(cache.buf, LONG_STR_SIZE, id->ms);
+        cache.buf[len] = '-';
+        cache.buf[len + 1] = '0';
+        cache.prefix_len = len + 1;
+        cache.ms = id->ms;
+    }
+    if (id->seq == 0) return sdsnewlen(cache.buf, cache.prefix_len + 1);
+
+    char seq[LONG_STR_SIZE];
+    size_t seq_len = ull2string(seq, sizeof(seq), id->seq);
+    sds result = sdsnewlen(SDS_NOINIT, cache.prefix_len + seq_len);
+    memcpy(result, cache.buf, cache.prefix_len);
+    memcpy(result + cache.prefix_len, seq, seq_len);
+    return result;
+}
+
 /* Emit a reply in the client output buffer by formatting a Stream ID
  * in the standard <ms>-<seq> format, using the simple string protocol
  * of REPL. */
@@ -2168,11 +2193,12 @@ void xaddCommand(client *c) {
             addReplyError(c, "Elements are too large to be stored");
         return;
     }
-    sds replyid = createStreamIDString(&id);
+    sds replyid = createXaddReplyID(&id);
 
     notifyKeyspaceEvent(NOTIFY_STREAM, "xadd", c->argv[1], c->db->id);
     ectx->dirty++;
-    addReplyBulkCBuffer(c, replyid, sdslen(replyid));
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (wpc) addWritePreparedReplyBulkCBuffer(wpc, replyid, sdslen(replyid));
 
     /* Trim if needed. */
     if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) {

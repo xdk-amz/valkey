@@ -91,6 +91,27 @@ start_server {
         assert_error ERR* {r xadd mystream * c d}
     }
 
+    test {XADD carries an automatic ID into the next millisecond} {
+        r del mystream
+        set ms 18446744073709551614
+        set max 18446744073709551615
+        assert_equal $ms-$max [r xadd mystream $ms-$max a b]
+        assert_error {*equal or smaller*} {r xadd mystream $ms-* a b}
+        assert_equal $max-0 [r xadd mystream * a b]
+        assert_equal $max-1 [r xadd mystream * a b]
+    }
+
+    test {XADD returns the selected millisecond and sequence across streams} {
+        r del stream1 stream2
+        r multi
+        r xadd stream1 7 a b
+        r xadd stream2 7-18446744073709551615 a b
+        r xadd stream1 7-* a b
+        r xadd stream2 12345678901234567890-* a b
+        r xadd stream1 8 a b
+        assert_equal {7-0 7-18446744073709551615 7-1 12345678901234567890-0 8-0} [r exec]
+    }
+
     test {XADD auto-generated sequence is incremented for last ID} {
         r DEL mystream
         set id1 [r XADD mystream 123-456 item 1 value a]
