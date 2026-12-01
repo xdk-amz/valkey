@@ -1999,6 +1999,59 @@ start_server {tags {"stream"}} {
     } {ERR *smaller*}
 }
 
+start_server {tags {"stream needs:debug external:skip"} overrides {appendonly yes stream-node-max-entries 1}} {
+    test {XADD preserves generated IDs and approximate trims on AOF reload without replicas} {
+        assert_equal 0 [s connected_slaves]
+        assert_equal 0 [s repl_backlog_active]
+        for {set i 0} {$i < 10} {incr i} {
+            r XADD mylog MAXLEN ~ 5 LIMIT 100 * f $i
+        }
+        set ids [lmap entry [r XRANGE mylog - +] {lindex $entry 0}]
+        set digest [r debug digest]
+        assert_equal 5 [llength $ids]
+
+        # Replaying the approximate trim with larger nodes would retain all ten entries.
+        r config set stream-node-max-entries 100
+        r debug loadaof
+        assert_equal $ids [lmap entry [r XRANGE mylog - +] {lindex $entry 0}]
+        assert_equal $digest [r debug digest]
+    }
+}
+
+start_server {
+    tags {"stream needs:debug needs:repl external:skip"}
+    overrides {appendonly no repl-backlog-ttl 0 stream-node-max-entries 1}
+} {
+    start_server {overrides {stream-node-max-entries 100}} {
+        test {XADD preserves generated IDs and approximate trims on partial resync from the backlog} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+            wait_replica_online $primary
+            set partial_syncs [s -1 sync_partial_ok]
+
+            # Keep the replica from reconnecting until all the writes are in the backlog.
+            pause_process [srv 0 pid]
+            assert_equal 1 [$primary client kill type replica]
+            assert_equal 0 [s -1 connected_slaves]
+            assert_equal 1 [s -1 repl_backlog_active]
+            for {set i 0} {$i < 10} {incr i} {
+                $primary XADD mylog MAXLEN ~ 5 LIMIT 100 * f $i
+            }
+            resume_process [srv 0 pid]
+
+            wait_replica_online $primary
+            assert_equal [expr {$partial_syncs + 1}] [s -1 sync_partial_ok]
+            wait_for_ofs_sync $primary $replica
+            set ids [lmap entry [$primary XRANGE mylog - +] {lindex $entry 0}]
+            assert_equal 5 [llength $ids]
+            assert_equal $ids [lmap entry [$replica XRANGE mylog - +] {lindex $entry 0}]
+            assert_equal [$primary debug digest] [$replica debug digest]
+        }
+    }
+}
+
 start_server {tags {"stream"}} {
     test {XADD rewrites generated IDs and approximate trims when a replica attaches} {
         set first [r XADD mylog MAXLEN ~ 100 * f a]

@@ -4080,6 +4080,8 @@ static int shouldPropagate(int target) {
 }
 
 /* Does a synchronous command need its deterministic argv for propagation?
+ * Only the executing client's own command proc may use this check to skip a
+ * rewrite. All other contexts get the conservative answer (true).
  * Background iterators see writes even without AOF or a replication backlog.
  * Keep the rewrite for internal and nested calls, and when module callbacks
  * could enable a target before alsoPropagate() runs. */
