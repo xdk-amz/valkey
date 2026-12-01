@@ -1508,7 +1508,9 @@ sds internDefragShared(sds s, void *(*defragfn)(void *)) {
     /* The retire list holds the address, and IO threads may be reading an
      * indexed string: moving it frees the old copy. */
     if (h->where == INTERN_RETIRED) return NULL;
-    if (h->where == INTERN_IN_INDEX && server.io_threads_num > 1) return NULL;
+    /* Completed worker reads may still hold uncounted pointers after the
+     * configured thread count drops to one, until main collects the replies. */
+    if (h->where == INTERN_IN_INDEX && reads_inflight) return NULL;
     void *np = defragfn(h);
     if (np == NULL) return NULL;
     sds ns = (char *)np + ((char *)s - (char *)h);

@@ -110,6 +110,27 @@ TEST_F(InternTest, ForkChildReleaseIsIgnored) {
     sdsfree(shared);
 }
 
+static int defrag_calls;
+
+static void *countDefragCall(void *ptr) {
+    UNUSED(ptr);
+    defrag_calls++;
+    return NULL;
+}
+
+TEST_F(InternTest, DefragWaitsForReadCollection) {
+    sds shared = makeShared("intern-indexed-string-with-one-holder");
+    uint32_t epoch = 0;
+    defrag_calls = 0;
+    internReadDispatched(&epoch);
+    internDefragShared(shared, countDefragCall);
+    EXPECT_EQ(0, defrag_calls);
+    internReadCollected(NULL, &epoch);
+    internDefragShared(shared, countDefragCall);
+    EXPECT_EQ(1, defrag_calls);
+    sdsfree(shared);
+}
+
 /* A shareable string outside the index that gains a holder is indexed, so both
  * holders are counted and later writes find it. */
 TEST_F(InternTest, DupOfSingletonIsIndexed) {
