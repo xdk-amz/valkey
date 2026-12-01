@@ -384,7 +384,9 @@ start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-
         puts -nonewline $fd [slo_resp exec]
         flush $fd
         assert_match {-EXECABORT*} [slo_read_reply $fd]
-        # Reloaded before EXEC, the queued command runs as the entry the table holds now.
+        # Reloaded before EXEC, the entry the transaction queued is still gone: everything the entry
+        # carried (its slot, and the command flags the whole EXEC was judged by) came from it, so the
+        # transaction is discarded rather than run against the new registration.
         r module load $module
         puts -nonewline $fd [slo_resp multi][slo_resp zset.rangebylex slo:mz - +]
         flush $fd
@@ -394,7 +396,34 @@ start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-
         r module load $module
         puts -nonewline $fd [slo_resp exec]
         flush $fd
-        assert_equal [list {a b c}] [slo_read_reply $fd] ;# EXEC replies with an array of one reply
+        assert_match {-EXECABORT*} [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {EXEC whose own MODULE UNLOAD frees a later command of the transaction} {
+        # MODULE UNLOAD carries no CMD_NO_MULTI, so the transaction can queue it and run it as its
+        # own first step: the entry its second step names is freed after EXEC has started replying.
+        # One connection, no other client involved.
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp multi][slo_resp module unload zset][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        puts -nonewline $fd [slo_resp exec]
+        flush $fd
+        set replies [slo_read_reply $fd]
+        assert_equal 2 [llength $replies]
+        assert_equal {+OK} [lindex $replies 0]
+        assert_match {-ERR The command was unregistered*} [lindex $replies 1]
+        # The connection still works and the module is gone.
+        puts -nonewline $fd [slo_resp get slo:probe][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {1} [slo_read_reply $fd]
+        assert_match {-ERR unknown command*} [slo_read_reply $fd]
         close $fd
         assert_equal {PONG} [r ping]
     }

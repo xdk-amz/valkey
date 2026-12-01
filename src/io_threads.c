@@ -585,6 +585,9 @@ void armPartitionedClientRead(client *c) {
 /* Wait out any epoll event array that may still reference the client. */
 static void waitPartitionPass(int tid) {
     if (tid <= 0 || io_threads[tid] == 0) return;
+    /* A thread whose epoll set could not be created runs no partition pass and never advances the
+     * sequence, and no client is ever partitioned to it: there is nothing to wait out. */
+    if (io_epfd[tid] <= 0) return;
     if (io_worker_parked[tid]) return; /* a parked thread is between passes */
     int st = ioWorkerState(tid);
     if (st != IO_WORKER_RUNNING && st != IO_WORKER_QUIESCING) return;
@@ -681,8 +684,9 @@ void partitionedReadsPause(void) {
         }
     }
     /* A pass can still be inside a read of a client main did not hold: one whose read had already
-     * completed, so the hold was not ours to take. */
-    for (int tid = 1; tid < io_worker_hwm; tid++) waitPartitionPass(tid);
+     * completed, so the hold was not ours to take. Only a thread that watches a client can be. */
+    for (int tid = 1; tid < io_worker_hwm; tid++)
+        if (io_partition_clients[tid] && listLength(io_partition_clients[tid]) > 0) waitPartitionPass(tid);
 }
 
 void partitionedReadsResume(void) {
@@ -1040,10 +1044,14 @@ void drainIOThreadsQueue(void) {
         atomic_thread_fence(memory_order_acquire);
     }
     /* A partitioned client's read is not a job: its thread starts it from its own epoll set, so no
-     * counter above covers it. Wait out each thread's current pass, so a caller that drains before
-     * touching state a read job reads finds no read of either kind in flight. New reads can still
-     * start: a caller that also needs that stopped brackets the change in partitionedReadsPause(). */
-    for (int tid = 1; tid < io_worker_hwm; tid++) waitPartitionPass(tid);
+     * counter above covers it. Wait out the current pass of every thread that watches a client, so a
+     * caller that drains before touching state a read job reads finds no read of either kind in
+     * flight. A thread with no partitioned client can read none, so it is not waited for, which also
+     * keeps this off MODULE LOAD's per-command drain when nothing is partitioned. New reads can
+     * still start: a caller that also needs that stopped brackets the change in
+     * partitionedReadsPause(). */
+    for (int tid = 1; tid < io_worker_hwm; tid++)
+        if (io_partition_clients[tid] && listLength(io_partition_clients[tid]) > 0) waitPartitionPass(tid);
 }
 
 /* Lazy writes reconcile only when main next depends on their state. */

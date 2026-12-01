@@ -14295,6 +14295,12 @@ static int moduleUnloadInternal(struct ValkeyModule *module, const char **errmsg
         *errmsg = "the module holds timer that is not fired. "
                   "Please stop the timer or wait until it fires.";
         return C_ERR;
+    } else if (module->in_call) {
+        /* One of this module's own commands is on the stack, so call() and the client hold pointers
+         * to a command this unload would free, and c->realcmd is read without a NULL check. */
+        *errmsg = "the module is running one of its own commands. "
+                  "Please unload it from outside the module";
+        return C_ERR;
     }
 
     sds acl_rule = NULL;

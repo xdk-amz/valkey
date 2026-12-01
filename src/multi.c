@@ -313,23 +313,22 @@ static int checkExecConditions(client *c) {
 
 /* Main: a queued command was looked up when it was queued, and the command table can have lost
  * commands since -- MODULE UNLOAD, run by another connection -- which frees the serverCommand the
- * entry names. Look such a command up again here, before anything in EXEC dereferences it. A name
- * that has gone leaves the transaction as an unknown command at queue time leaves it: dirty, so the
- * check below discards it with EXECABORT and nothing in it runs. The entry keeps its stale pointer
- * and stale stamp, which is what the readers that run before this (the cluster slot check and the
- * background-iteration key scan) skip on. */
-static void multiRefreshQueuedCommands(client *c) {
+ * entry names. Such an entry discards the transaction: it is left dirty, which is the state a
+ * command that could not be queued leaves it in, so EXEC replies EXECABORT and nothing in it runs.
+ *
+ * The command is deliberately not looked up again and run. Everything else the queued entry carries
+ * was derived from the entry that has gone: its slot, computed at queue time and used for the
+ * transaction's slot and cross-slot verdict, and the command flags the whole EXEC was judged by
+ * (mstate->cmd_flags, read in processCommand before this runs). A name that resolves again can carry
+ * different flags, key specs or keys -- a reloaded module command that has gained CMD_WRITE would
+ * run on a replica under the queue-time flags -- so the entry is not usable, only abortable. It
+ * keeps its stale pointer and stale stamp, which is what the readers that run before EXEC (the
+ * cluster slot check and the background-iteration key scan) skip on. */
+static void multiFlagStaleQueuedCommands(client *c) {
     if (!c->mstate) return;
     for (int j = 0; j < c->mstate->count; j++) {
         multiCmd *mc = &c->mstate->commands[j];
-        if (!parsedCommandStale(mc->cmd, mc->cmd_gen)) continue;
-        struct serverCommand *cmd = lookupCommand(mc->argv, mc->argc);
-        if (cmd == NULL || !commandCheckArity(cmd, mc->argc, NULL)) {
-            c->flag.dirty_exec = 1;
-            continue;
-        }
-        mc->cmd = cmd;
-        mc->cmd_gen = commandsGeneration();
+        if (parsedCommandStale(mc->cmd, mc->cmd_gen)) c->flag.dirty_exec = 1;
     }
 }
 
@@ -349,8 +348,8 @@ void execCommand(client *c) {
         c->flag.dirty_cas = 1;
     }
 
-    /* A queued command whose entry the command table has lost since it was queued. */
-    multiRefreshQueuedCommands(c);
+    /* A queued command whose entry the command table lost before EXEC arrived. */
+    multiFlagStaleQueuedCommands(c);
 
     /* Check if we need to abort the EXEC because:
      * 1) Some WATCHed key was touched.
@@ -395,6 +394,19 @@ void execCommand(client *c) {
     c->mstate->transaction_db_id = c->db->id;
     addReplyArrayLen(c, c->mstate->count);
     for (j = 0; j < c->mstate->count; j++) {
+        /* The entry can have been freed since the pass above: MODULE UNLOAD carries no CMD_NO_MULTI,
+         * so a transaction can queue it and one of its own steps can take commands out of the table
+         * while this loop is walking it. Nothing may dereference such an entry, and the array length
+         * has already been sent, so this command and every one left get an error and the transaction
+         * stops there. */
+        if (parsedCommandStale(c->mstate->commands[j].cmd, c->mstate->commands[j].cmd_gen)) {
+            addReplyError(c, "The command was unregistered between the moment the transaction was "
+                             "accumulated and the EXEC call, so it was not executed");
+            for (j++; j < c->mstate->count; j++)
+                addReplyError(c, "The transaction was stopped: an earlier command of it unregistered "
+                                 "this one while the transaction was running");
+            break;
+        }
         c->argc = c->mstate->commands[j].argc;
         c->argv = c->mstate->commands[j].argv;
         c->argv_len = c->mstate->commands[j].argv_len;
