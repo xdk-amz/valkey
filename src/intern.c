@@ -32,7 +32,6 @@ typedef struct internHdr {
 #define INTERN_REFS_MAX (UINT32_MAX - 1)
 
 #define INTERN_MAX_LEN (512 * 1024)
-#define INTERN_HASH_FULL_MAX 512
 
 #define INTERN_LEVEL_MAX 6
 #define INTERN_LEVEL_START 0
@@ -108,10 +107,8 @@ bool stringObjectWouldEmbed(size_t len) {
 #define probe_buf (intern_state.probe_buf)
 #define probe_len (intern_state.probe_len)
 #define st (intern_state.stats)
-#define K0 (intern_state.k0)
 #define K1 (intern_state.k1)
 #define K2 (intern_state.k2)
-#define K3 (intern_state.k3)
 
 typedef struct probSlot {
     uint64_t hash;
@@ -127,82 +124,23 @@ static inline size_t internSize(const_sds s) {
 }
 
 /*-----------------------------------------------------------------------------
- * Hashing. A seeded multiply-mix hash over the whole string up to
- * INTERN_HASH_FULL_MAX bytes, and over the head, tail and eight interior windows
- * of longer strings. Equality is always confirmed with memcmp. The multiplier
- * constants are derived from the random seed at startup: with public constants
- * a block equal to a constant zeroes the product, which lets a client build
- * colliding strings without knowing the seed.
+ * Mixing for the hot cache and sampling. The searchable tables use the
+ * server's keyed hash over the entire string.
  *----------------------------------------------------------------------------*/
 
 static inline uint64_t mix(uint64_t a, uint64_t b) {
+#ifdef __SIZEOF_INT128__
     __uint128_t r = (__uint128_t)a * b;
     return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+    return wangHash64(wangHash64(a) ^ b);
+#endif
 }
 
 static inline uint64_t rd64(const unsigned char *p) {
     uint64_t v;
     memcpy(&v, p, 8);
     return v;
-}
-
-static inline uint64_t rd32(const unsigned char *p) {
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static uint64_t hashBytes(const unsigned char *p, size_t len, uint64_t seed) {
-    uint64_t a, b;
-    seed ^= mix(seed ^ K0, K1);
-    if (len <= 16) {
-        if (len >= 4) {
-            a = (rd32(p) << 32) | rd32(p + ((len >> 3) << 2));
-            b = (rd32(p + len - 4) << 32) | rd32(p + len - 4 - ((len >> 3) << 2));
-        } else if (len > 0) {
-            a = ((uint64_t)p[0] << 16) | ((uint64_t)p[len >> 1] << 8) | p[len - 1];
-            b = 0;
-        } else {
-            a = b = 0;
-        }
-    } else {
-        size_t i = len;
-        if (i > 48) {
-            uint64_t s1 = seed, s2 = seed;
-            do {
-                seed = mix(rd64(p) ^ K1, rd64(p + 8) ^ seed);
-                s1 = mix(rd64(p + 16) ^ K2, rd64(p + 24) ^ s1);
-                s2 = mix(rd64(p + 32) ^ K3, rd64(p + 40) ^ s2);
-                p += 48;
-                i -= 48;
-            } while (i > 48);
-            seed ^= s1 ^ s2;
-        }
-        while (i > 16) {
-            seed = mix(rd64(p) ^ K1, rd64(p + 8) ^ seed);
-            i -= 16;
-            p += 16;
-        }
-        a = rd64(p + i - 16);
-        b = rd64(p + i - 8);
-    }
-    a ^= K1;
-    b ^= seed;
-    __uint128_t r = (__uint128_t)a * b;
-    return mix((uint64_t)r ^ K0 ^ len, (uint64_t)(r >> 64) ^ K1);
-}
-
-static uint64_t internHash(const char *buf, size_t len) {
-    const unsigned char *p = (const unsigned char *)buf;
-    if (len <= INTERN_HASH_FULL_MAX) return hashBytes(p, len, intern_seed);
-    uint64_t h = hashBytes(p, 256, intern_seed ^ len);
-    h = hashBytes(p + len - 256, 256, h);
-    size_t step = (len - 512) / 9;
-    for (size_t k = 1; k <= 8; k++) {
-        const unsigned char *w = p + 256 + step * k - 16;
-        h = mix(rd64(w) ^ K1 ^ h, rd64(w + 8) ^ K2) ^ mix(rd64(w + 16) ^ K3, rd64(w + 24) ^ h);
-    }
-    return mix(h ^ len, K3);
 }
 
 /*-----------------------------------------------------------------------------
@@ -218,7 +156,7 @@ static const char probe_key = 0;
 static uint64_t indexHash(const void *key) {
     if (key == memo_key) return memo_hash;
     const_sds s = key;
-    return internHash(s, sdslen(s));
+    return hashtableGenHashFunction(s, sdslen(s));
 }
 
 /* Returns non-zero when the keys are equal, as the hashtable expects. */
@@ -451,7 +389,7 @@ static void probInsert(uint64_t h, sds s) {
 /* Returns the probation slot holding `s`, or NULL if it was evicted. The slot is
  * found by the hash of `content`, which has the bytes of `s`. */
 static probSlot *probFind(const_sds content, sds s) {
-    probSlot *set = probSet(internHash(content, sdslen(content)));
+    probSlot *set = probSet(hashtableGenHashFunction(content, sdslen(content)));
     for (int w = 0; w < PROB_WAYS; w++) {
         if (set[w].s == s) return &set[w];
     }
@@ -721,7 +659,7 @@ static loadSlot *loadFind(uint64_t h, const char *buf, size_t len) {
 static loadSlot *loadFindPtr(const_sds content, sds s) {
     if (load_used == 0) return NULL;
     size_t mask = load_cap - 1;
-    for (size_t i = internHash(content, sdslen(content)) & mask;; i = (i + 1) & mask) {
+    for (size_t i = hashtableGenHashFunction(content, sdslen(content)) & mask;; i = (i + 1) & mask) {
         if (load_map[i].s == NULL) return NULL;
         if (load_map[i].s == s) return &load_map[i];
     }
@@ -789,7 +727,7 @@ static int loadSeen(uint64_t h) {
 /* A miss while loading: takes the singleton made earlier in the load for equal
  * bytes, or makes buf[0..len) one. Returns NULL when the value stays private. */
 __attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len, size_t priv_size) {
-    uint64_t h = internHash(buf, len);
+    uint64_t h = hashtableGenHashFunction(buf, len);
     loadSlot *e = loadFind(h, buf, len);
     if (e) {
         sds c = e->s;
@@ -865,7 +803,7 @@ sds internAdmitSlow(sds s) {
         return takeIndexed(c, s);
     }
 
-    uint64_t h = internHash(s, len);
+    uint64_t h = hashtableGenHashFunction(s, len);
     if (unlikely(filterMayHave(h))) {
         sds r = admitFromTables(s, len, h);
         if (r) return r;
@@ -933,7 +871,7 @@ sds internNewFrom(const char *buf, size_t len) {
 __attribute__((cold, noinline)) static void indexHeld(sds s) {
     internHdr *h = internHdrOf(s);
     size_t len = sdslen(s);
-    uint64_t hash = internHash(s, len);
+    uint64_t hash = hashtableGenHashFunction(s, len);
     if (h->where == INTERN_IN_PROBATION) {
         probRemove(s);
     } else if (h->where == INTERN_IN_LOAD && !intern_loading) {
@@ -1052,7 +990,7 @@ static sds internAdmitBufSlow(const char *buf, size_t len) {
         return takeIndexed(c, NULL);
     }
 
-    uint64_t h = internHash(buf, len);
+    uint64_t h = hashtableGenHashFunction(buf, len);
     if (filterMayHave(h)) {
         sds found = indexFind(buf, len, h);
         if (found && internHdrOf(found)->refcount < INTERN_REFS_MAX) {
@@ -1097,7 +1035,7 @@ static void releaseOnMain(sds s, uint32_t n) {
     if (h->where == INTERN_IN_INDEX) {
         hotForget(s);
         if (intern_loading) loadForget(s);
-        uint64_t hash = internHash(s, sdslen(s));
+        uint64_t hash = hashtableGenHashFunction(s, sdslen(s));
         memo_key = s;
         memo_hash = hash;
         serverAssert(hashtableDelete(intern_index, s));
@@ -1485,7 +1423,7 @@ static void retire(sds s) {
 static void filterScanEntry(void *privdata, void *entry) {
     UNUSED(privdata);
     sds s = entry;
-    filterAddTo(filter_next, filter_next_mask, internHash(s, sdslen(s)));
+    filterAddTo(filter_next, filter_next_mask, hashtableGenHashFunction(s, sdslen(s)));
 }
 
 /* Starts rebuilding the filter when it holds too many or too few strings for its
@@ -1643,10 +1581,8 @@ void internInit(void) {
     uint8_t *seed = hashtableGetHashFunctionSeed();
     uint64_t x;
     memcpy(&x, seed, sizeof(x));
-    K0 = nextSecret(&x);
     K1 = nextSecret(&x);
     K2 = nextSecret(&x);
-    K3 = nextSecret(&x);
     memcpy(&intern_seed, seed + 8, sizeof(intern_seed));
     intern_salt = mix(intern_seed, K2);
     intern_is_main = 1;

@@ -50,7 +50,7 @@ typedef struct internState {
      * returned. It was already offered, so internAdmit() of it returns at once. */
     const char *offered;
 
-    uint64_t k0, k1, k2, k3; /* hash secrets */
+    uint64_t k1, k2; /* hot cache hash secrets */
     uint64_t seed, salt, epoch, sel_mask;
     struct hashtable *index;
     struct probSlot *prob;
