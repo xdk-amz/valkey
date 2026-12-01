@@ -2496,7 +2496,7 @@ int freeClient(client *c) {
     if (c->lib_ver) decrRefCount(c->lib_ver);
     freeClientMultiState(c);
     if (c->cob_trend) trendCalculator_free(c->cob_trend);
-    internFreePending(c->intern_pending);
+    if (unlikely(c->intern_pending != NULL)) internFreePending(c->intern_pending);
     sdsfree(c->peerid);
     sdsfree(c->sockname);
     zfree(c);
@@ -4004,12 +4004,14 @@ void parseInlineBuffer(client *c) {
         c->argv_len_sum = 0;
     }
 
+    /* The cache may warm on another thread while parsing. A missed share is harmless. */
+    bool share_args = internParseReady();
     /* Create an Object for all arguments. */
     for (c->argc = 0, j = 0; j < argc; j++) {
         /* Strings returned from sdssplitargs() may have unused capacity that we can trim. */
         argv[j] = sdsRemoveFreeSpace(argv[j], 1);
         c->argv_len_sum += sdslen(argv[j]);
-        c->argv[c->argc] = unlikely(internParseReady()) ? internParseInline(c, argv, j) : createObject(OBJ_STRING, argv[j]);
+        c->argv[c->argc] = unlikely(share_args) ? internParseInline(c, argv, j) : createObject(OBJ_STRING, argv[j]);
         c->argc++;
     }
     zfree(argv);
@@ -4230,6 +4232,7 @@ static int parseMultibulk(client *c,
     }
 
     serverAssertWithInfo(c, NULL, c->multibulklen > 0);
+    bool share_args = internParseReady();
     while (c->multibulklen) {
         /* Read bulk length if unknown */
         if (c->bulklen == -1) {
@@ -4328,7 +4331,7 @@ static int parseMultibulk(client *c,
                 c->querybuf = sdsnewlen(SDS_NOINIT, c->bulklen + 2);
                 sdsclear(c->querybuf);
             } else {
-                robj *arg = unlikely(internParseReady()) ? internParseBulk(c, *argv, *argc)
+                robj *arg = unlikely(share_args) ? internParseBulk(c, *argv, *argc)
                                                          : createStringObject(c->querybuf + c->qb_pos, c->bulklen);
                 (*argv)[(*argc)++] = arg;
                 *argv_len_sum += c->bulklen;
