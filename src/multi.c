@@ -330,8 +330,16 @@ static int checkExecConditions(client *c) {
  * slot and cross-slot verdict, and the command flags the whole EXEC was judged by (mstate->cmd_flags,
  * read in processCommand before this runs). A name that resolves to a different command can carry
  * different flags, key specs or keys -- a reloaded module command that has gained CMD_WRITE would run
- * on a replica under the queue-time flags -- so such an entry is abortable, not usable. */
-static int multiEntryGone(multiCmd *mc) {
+ * on a replica under the queue-time flags -- so such an entry is abortable, not usable.
+ *
+ * The readers that walk a transaction's entries before EXEC runs -- the cluster slot check in
+ * getNodeByQuery() and the background-iteration key scan in expediteKeysForMultiExec() -- ask this
+ * too, instead of the table's generation: an entry whose command is still there has to be examined
+ * by them, and only one whose registration has gone may be passed over, since EXEC will not run it.
+ * Refreshing the stamp from those readers is harmless: it is refreshed only after a lookup confirmed
+ * the same registration at that generation, and any later change to the table moves the generation
+ * again, so EXEC's own check still does the work. */
+int multiQueuedCommandGone(multiCmd *mc) {
     if (mc->cmd == NULL) return 0;
     if (mc->cmd_gen == commandsGeneration()) return 0;
     struct serverCommand *cmd = lookupCommand(mc->argv, mc->argc);
@@ -346,7 +354,7 @@ static int multiEntryGone(multiCmd *mc) {
 static void multiFlagGoneQueuedCommands(client *c) {
     if (!c->mstate) return;
     for (int j = 0; j < c->mstate->count; j++) {
-        if (multiEntryGone(&c->mstate->commands[j])) {
+        if (multiQueuedCommandGone(&c->mstate->commands[j])) {
             c->flag.dirty_exec = 1; /* one flag for the transaction: the first hit settles it */
             break;
         }
@@ -421,8 +429,8 @@ void execCommand(client *c) {
          * while this loop is walking it. Nothing may dereference such an entry, and the array length
          * has already been sent, so this command and every one left get an error and the transaction
          * stops there. Only a module command's registration can go, and an entry whose own command
-         * is untouched runs as before; see multiEntryGone(). */
-        if (multiEntryGone(mc)) {
+         * is untouched runs as before; see multiQueuedCommandGone(). */
+        if (multiQueuedCommandGone(mc)) {
             addReplyError(c, "The command was unregistered between the moment the transaction was "
                              "accumulated and the EXEC call, so it was not executed");
             for (j++; j < c->mstate->count; j++)

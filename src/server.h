@@ -4050,6 +4050,7 @@ int overMaxmemoryAfterAlloc(size_t moremem);
 uint64_t getCommandFlags(client *c);
 void commandTableEntriesRemoved(void);
 void commandAssignRegId(struct serverCommand *cmd);
+int multiQueuedCommandGone(multiCmd *mc);
 void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
 void prepareParsedCommand(parsedCommand *p);
