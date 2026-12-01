@@ -2000,6 +2000,20 @@ start_server {tags {"stream"}} {
 }
 
 start_server {tags {"stream"}} {
+    test {XADD rewrites generated IDs and approximate trims when a replica attaches} {
+        set first [r XADD mylog MAXLEN ~ 100 * f a]
+        set repl [attach_to_replication_stream]
+        set second [r XADD mylog MAXLEN ~ 100 LIMIT 1 * f b]
+        set ms [lindex [split $second -] 0]
+        set third [r XADD mylog MINID ~ 0-0 $ms-* f c]
+
+        assert_equal [list [list $first {f a}] [list $second {f b}] [list $third {f c}]] [r XRANGE mylog - +]
+        assert_replication_stream $repl [list {select *} \
+            [list xadd mylog MAXLEN = 2 $second f b] \
+            [list xadd mylog MINID = $first $third f c]]
+        close_replication_stream $repl
+    } {} {needs:repl}
+
     test {XADD advances the entries-added counter and sets the recorded-first-entry-id} {
         r DEL x
         r XADD x 1-0 data a

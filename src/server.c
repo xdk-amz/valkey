@@ -4079,6 +4079,15 @@ static int shouldPropagate(int target) {
     return 0;
 }
 
+/* Does a synchronous command need its deterministic argv for propagation?
+ * Background iterators see writes even without AOF or a replication backlog.
+ * Keep the rewrite for internal and nested calls, and when module callbacks
+ * could enable a target before alsoPropagate() runs. */
+bool commandNeedsPropagationRewrite(client *c) {
+    return shouldPropagate(PROPAGATE_AOF | PROPAGATE_REPL) || bgIteration_iterationActive() || moduleObservesWrites() ||
+           ectx->execution_nesting != 1 || c->flag.fake || mustObeyClient(c);
+}
+
 /* Would an active-expire DEL/UNLINK propagate to AOF, replicas/backlog or an exporting slot? Used by the
  * MAINT expire lanes to decide whether an expired key needs main's replay or can be freed in the lane. */
 int shouldPropagateExpire(void) {

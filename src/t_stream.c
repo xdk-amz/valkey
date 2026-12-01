@@ -2168,18 +2168,22 @@ void xaddCommand(client *c) {
             addReplyError(c, "Elements are too large to be stored");
         return;
     }
-    sds replyid = createStreamIDString(&id);
+    char replyid[STREAM_ID_STR_LEN];
+    int replyid_len = streamID2string(replyid, &id);
 
     notifyKeyspaceEvent(NOTIFY_STREAM, "xadd", c->argv[1], c->db->id);
     ectx->dirty++;
-    addReplyBulkCBuffer(c, replyid, sdslen(replyid));
+    addReplyBulkCBuffer(c, replyid, replyid_len);
+
+    bool generated_id = !parsed_args.id_given || !parsed_args.seq_given;
+    bool rewrite = (generated_id || parsed_args.approx_trim) && commandNeedsPropagationRewrite(c);
 
     /* Trim if needed. */
     if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) {
         if (streamTrim(s, &parsed_args)) {
             notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
         }
-        if (parsed_args.approx_trim) {
+        if (rewrite && parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be
              * no inconsistencies in AOF loading or in the replica.
@@ -2199,12 +2203,10 @@ void xaddCommand(client *c) {
 
     /* Let's rewrite the ID argument with the one actually generated for
      * AOF/replication propagation. */
-    if (!parsed_args.id_given || !parsed_args.seq_given) {
-        robj *idarg = createObject(OBJ_STRING, replyid);
+    if (rewrite && generated_id) {
+        robj *idarg = createStringObject(replyid, replyid_len);
         rewriteClientCommandArgument(c, idpos, idarg);
         decrRefCount(idarg);
-    } else {
-        sdsfree(replyid);
     }
 
     /* We need to signal to blocked clients that there is new data on this
