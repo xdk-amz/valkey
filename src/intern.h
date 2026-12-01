@@ -197,7 +197,7 @@ INTERN_COLD sds internDupSds(const_sds s);
 /* Request parsing. A bulk argument equal to a hot shared string becomes a
  * string object that points at it, so the argument costs no allocation or copy.
  * Returns NULL otherwise. The argument must be long enough that it would not be
- * embedded; `argi` is its position in the command.
+ * embedded.
  *
  * On the main thread the object holds a reference. The main thread shares
  * arguments of the commands internIOShares() accepts, and of every command
@@ -205,7 +205,6 @@ INTERN_COLD sds internDupSds(const_sds s);
  * the object is recorded in *pending without one; the main thread takes the
  * references when it collects the read with internReadCollected(). */
 typedef struct internPending internPending;
-struct serverObject *internParseArg(internPending **pending, const char *buf, size_t len, int argi);
 extern __thread int intern_is_main;
 /* Arguments are shared only from the hot cache, which stays empty while
  * interning is off, so the parser and the argv release test only this. */

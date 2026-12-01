@@ -726,8 +726,12 @@ int trySendReadToIOThreads(client *c) {
     c->io_read_state = CLIENT_PENDING_IO;
     connSetPostponeUpdateState(c->conn, clientConnPostponeMaskFromIOState(c));
 
+    /* Publish the read epoch with the job so an untracked reader stays private
+     * even if interning is enabled before it finishes parsing. */
+    if (unlikely(intern_state.enabled)) internReadDispatched(&c->intern_read_epoch);
     jobPriority qidx = getJobPriority(c);
     if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], tagJob(c, JOB_REQ_READ_CLIENT)) == false)) {
+        if (unlikely(c->intern_read_epoch)) internReadCollected(NULL, &c->intern_read_epoch);
         c->read_flags = 0;
         c->io_read_state = CLIENT_IDLE;
         connSetPostponeUpdateState(c->conn, 0);
@@ -737,7 +741,6 @@ int trySendReadToIOThreads(client *c) {
     io_jobs_submitted++;
     server.stat_io_reads_pending++;
     c->flag.pending_read = 1;
-    if (unlikely(intern_state.enabled)) internReadDispatched(&c->intern_read_epoch);
     return C_OK;
 }
 

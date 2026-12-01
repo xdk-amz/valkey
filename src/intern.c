@@ -6,7 +6,6 @@
 
 #include "server.h"
 #include "intern.h"
-#include "io_threads.h"
 
 #include <stdatomic.h>
 
@@ -1332,8 +1331,7 @@ static int pendingGrow(void **arr, uint32_t n, uint32_t *cap, size_t entry) {
  * to the main thread per read costs more throughput than the main thread
  * reading their bytes. */
 
-static robj *parseArgIO(internPending **pp, const char *buf, size_t len, int argi) {
-    UNUSED(argi);
+static robj *parseArgIO(internPending **pp, const char *buf, size_t len) {
     if (len < INTERN_MIN_LEN || len > INTERN_MAX_LEN) return NULL;
     uint64_t m = hotMix(buf, len);
     size_t set = hotSet(m);
@@ -1354,25 +1352,27 @@ static robj *parseArgIO(internPending **pp, const char *buf, size_t len, int arg
     return NULL;
 }
 
-robj *internParseArg(internPending **pending, const char *buf, size_t len, int argi) {
-    if (!intern_is_main) return parseArgIO(pending, buf, len, argi);
+static robj *internParseArg(client *c, const char *buf, size_t len) {
+    if (!intern_is_main) {
+        if (!c->intern_read_epoch) return NULL;
+        return parseArgIO(&c->intern_pending, buf, len);
+    }
     if (len > INTERN_MAX_LEN) return NULL;
-    sds c = hotFind(buf, len);
-    if (!c) return NULL;
-    internHdr *h = internHdrOf(c);
+    sds shared = hotFind(buf, len);
+    if (!shared) return NULL;
+    internHdr *h = internHdrOf(shared);
     if (h->refcount >= INTERN_REFS_MAX) return NULL;
     h->refcount++;
     st.refs++;
     st.saved_bytes += h->size;
     st.hits++;
     st.hot_hits++;
-    return createObject(OBJ_STRING, c);
+    return createObject(OBJ_STRING, shared);
 }
 
 __attribute__((noinline, cold)) robj *internParseBulk(client *c, robj **argv, int argc) {
     const char *buf = c->querybuf + c->qb_pos;
     size_t len = c->bulklen;
-    internPending **pending = &c->intern_pending;
     robj *arg = NULL;
     /* Sorted set commands mark their arguments in place during lookups, so
      * their arguments are never shared. */
@@ -1380,17 +1380,16 @@ __attribute__((noinline, cold)) robj *internParseBulk(client *c, robj **argv, in
         const char *name = objectGetVal(argv[0]);
         if ((intern_is_main && intern_load_ready) ? (name[0] != 'z' && name[0] != 'Z')
                                                   : internIOShares(name, sdslen(objectGetVal(argv[0]))))
-            arg = internParseArg(pending, buf, len, argc);
+            arg = internParseArg(c, buf, len);
     }
     return arg ? arg : createStringObject(buf, len);
 }
 
 __attribute__((noinline, cold)) robj *internParseInline(client *c, sds *argv, int j) {
-    internPending **pending = &c->intern_pending;
     size_t len = sdslen(argv[j]);
     robj *arg = NULL;
     if (j > 0 && !stringObjectWouldEmbed(len) && internIOShares(argv[0], sdslen(argv[0])))
-        arg = internParseArg(pending, argv[j], len, j);
+        arg = internParseArg(c, argv[j], len);
     if (arg == NULL) return createObject(OBJ_STRING, argv[j]);
     sdsfree(argv[j]);
     return arg;
@@ -1663,11 +1662,6 @@ void internSetEnabled(int enabled) {
     enabled = enabled != 0;
     if (enabled == intern_state.enabled) return;
     if (enabled) {
-        /* An IO thread takes hot strings without a reference only for reads
-         * that internReadDispatched() counted. Reads dispatched while interning
-         * was off were not counted, so they finish before a string can enter
-         * the hot cache. */
-        drainIOThreadsQueue();
         if (intern_index == NULL) createTables();
         startInterning();
     } else {
