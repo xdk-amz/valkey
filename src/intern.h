@@ -41,9 +41,8 @@ typedef struct internState {
      * tables exist. A hook in a command path tests it before anything else, so
      * with interning off the hook does no other work. */
     int enabled;
-    /* Set once the tables are made. From then on shared strings may exist and
-     * other threads may queue their releases, so the main thread keeps applying
-     * those and advancing read epochs after interning is turned off. */
+    /* Set while admission is enabled or any shared allocation still exists.
+     * The lazyfree worker takes one atomic snapshot per job. */
     int active;
     int config_enabled; /* string-interning-enabled */
     /* The private string internNewFrom(), internDupSds() or the loader last

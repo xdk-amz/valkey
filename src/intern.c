@@ -556,6 +556,15 @@ static inline void observe(int benefit) {
  * Admission.
  *----------------------------------------------------------------------------*/
 
+/* Includes evicted probation singletons and allocations awaiting IO collection. */
+static size_t live_allocations;
+
+static void freeShareable(internHdr *h) {
+    zfree(h);
+    if (--live_allocations == 0 && !intern_state.enabled)
+        __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
+}
+
 static sds newShareable(const char *buf, size_t len) {
     char type = sdsReqType(len);
     if (type == SDS_TYPE_5) type = SDS_TYPE_8;
@@ -564,6 +573,7 @@ static sds newShareable(const char *buf, size_t len) {
     size_t usable;
     char *p = zmalloc_usable(size, &usable);
     internHdr *h = (internHdr *)p;
+    live_allocations++;
     h->refcount = 1;
     h->size = usable;
     h->where = 0;
@@ -1053,7 +1063,7 @@ static void releaseOnMain(sds s, uint32_t n) {
     } else if (h->where == INTERN_RETIRED) {
         return; /* freed by internEpochTick() */
     }
-    zfree(h);
+    freeShareable(h);
 }
 
 /* Releases made off the main thread are counted per string in a thread-local map
@@ -1458,7 +1468,7 @@ static void filterMaintain(void) {
 }
 
 void internEpochTick(void) {
-    filterMaintain();
+    if (intern_state.enabled) filterMaintain();
     while (read_oldest < read_epoch && read_inflight[read_oldest % READ_EPOCHS] == 0) read_oldest++;
     if (read_inflight[(read_epoch + 1) % READ_EPOCHS] == 0) {
         read_epoch++;
@@ -1475,7 +1485,7 @@ void internEpochTick(void) {
         }
         internHdr *h = internHdrOf(r.s);
         if (h->refcount == 0) {
-            zfree(h);
+            freeShareable(h);
         } else {
             h->where = 0;
         }
@@ -1560,11 +1570,11 @@ static void createTables(void) {
     intern_state.filter_mask = FILTER_MIN_BUCKETS - 1;
     prob_nsets = PROB_MIN_SETS;
     prob = zcalloc(prob_nsets * PROB_WAYS * sizeof(probSlot));
-    intern_state.active = 1;
 }
 
 /* Starts admitting, probing every write at first. */
 static void startInterning(void) {
+    __atomic_store_n(&intern_state.active, 1, __ATOMIC_RELAXED);
     intern_state.enabled = 1;
     internResetSampling();
 }
@@ -1609,6 +1619,7 @@ void internSetEnabled(int enabled) {
         intern_load_ready = 0;
         intern_offered = NULL;
         hotClear();
+        if (!live_allocations) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
     }
 }
 

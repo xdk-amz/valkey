@@ -36,7 +36,7 @@ static testInternHdr *testHdrOf(const_sds s) {
 class InternTest : public ::testing::Test {
   protected:
     void SetUp() override {
-        if (!intern_state.active) {
+        if (!intern_state.index) {
             intern_state.config_enabled = 1;
             internInit();
         } else {
@@ -299,6 +299,7 @@ TEST_F(InternTest, DisablingKeepsSharedStrings) {
     internInfo before, after;
     internGetInfo(&before);
     internSetEnabled(0);
+    EXPECT_TRUE(intern_state.active);
     sds d = internDupSds(shared);
     EXPECT_NE(d, shared);
     EXPECT_FALSE(sdsIsShared(d));
@@ -308,6 +309,7 @@ TEST_F(InternTest, DisablingKeepsSharedStrings) {
     sdsfree(a);
     sdsfree(d);
     sdsfree(shared);
+    EXPECT_FALSE(intern_state.active);
     internGetInfo(&after);
     EXPECT_EQ(after.shared, before.shared - 1);
     EXPECT_EQ(after.refs, before.refs - 1);
