@@ -46,7 +46,6 @@ static uint64_t filter_min[FILTER_MIN_BUCKETS];
 
 internState intern_state __attribute__((aligned(4096))) = {
     .gate = {1, 1},
-    .config_enabled = 1,
     .filter = filter_min,
     .filter_mask = FILTER_MIN_BUCKETS - 1,
 };

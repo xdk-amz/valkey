@@ -363,7 +363,7 @@ run_solo {defrag} {
                 set k 0
                 set f 0
                 for {set j 0} {$j < $n} {incr j} {
-                    $rd hset k$k f$f $val$f
+                    $rd hset k$k f$f $val
                     lassign [next_exp_kf $k $f] k f
                     if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
                 }
@@ -646,7 +646,7 @@ run_solo {defrag} {
                 $rd client reply off
                 set val [string repeat A 512]
                 for {set j 0} {$j < $n_keys} {incr j} {
-                    $rd set k$j $val$j
+                    $rd set k$j $val
                     if {$j % 1000 == 999} {client_reply_off_wait_for_server $rd}
                 }
                 # Many RESP3 tracking clients read every key, registering their
