@@ -70,6 +70,8 @@ static int load_index_check; /* the index was not empty when the load started */
 static loadSlot *load_map;
 static size_t load_cap, load_used, load_singletons;
 static uint64_t *load_seen;
+static char *load_scratch;
+static size_t load_scratch_cap;
 #define LOAD_SEEN_BITS (1u << 24)
 
 /* Set on the main thread at init; a forked child inherits it for its only thread. */
@@ -497,7 +499,9 @@ void internLoadBegin(void) {
 }
 
 void internLoadEnd(void) {
+    if (!intern_loading) return;
     intern_loading = 0;
+    if (!intern_load_busy) internLoadAbort();
     zfree(load_map);
     load_map = NULL;
     load_cap = load_used = load_singletons = 0;
@@ -830,27 +834,36 @@ sds internAdmitSlow(sds s) {
 
 static sds internAdmitBufSlow(const char *buf, size_t len);
 
-/* Scratch sds the loader reads candidate strings into. Its length is set to the
- * string being offered so it can be used as an index key. */
-static sds load_scratch;
+/* RDB reads may process events. Only the current reader owns the buffer. */
 int intern_load_busy;
 
 char *internLoadScratch(size_t len) {
-    serverAssert(!intern_load_busy);
-    if (load_scratch == NULL) load_scratch = sdsnewlen(SDS_NOINIT, INTERN_LOAD_MAX);
-    sdssetlen(load_scratch, len);
+    serverAssert(!intern_load_busy && len <= INTERN_LOAD_MAX);
+    if (len > load_scratch_cap) {
+        size_t usable;
+        char *p = ztryrealloc_usable(load_scratch, len, &usable);
+        if (!p) return NULL;
+        load_scratch = p;
+        load_scratch_cap = usable;
+    }
     intern_load_busy = 1;
     return load_scratch;
 }
 
 sds internAdmitLoaded(size_t len) {
-    serverAssert(intern_load_busy && load_scratch && sdslen(load_scratch) == len);
-    intern_load_busy = 0;
-    return internAdmitBufSlow(load_scratch, len);
+    serverAssert(intern_load_busy && len <= load_scratch_cap);
+    sds s = internAdmitBufSlow(load_scratch, len);
+    internLoadAbort();
+    return s;
 }
 
 void internLoadAbort(void) {
     intern_load_busy = 0;
+    if (!intern_loading) {
+        zfree(load_scratch);
+        load_scratch = NULL;
+        load_scratch_cap = 0;
+    }
 }
 
 int internLoadWants(size_t len, int sds) {
@@ -859,6 +872,7 @@ int internLoadWants(size_t len, int sds) {
 
 void *internLoadString(rio *rdb, size_t len, int sds, size_t *lenptr) {
     char *buf = internLoadScratch(len);
+    if (!buf) return NULL;
     if (len && rioRead(rdb, buf, len) == 0) {
         internLoadAbort();
         return NULL;

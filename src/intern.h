@@ -152,6 +152,7 @@ void internLoadEnd(void);
  *
  *   if (internLoadReady(len)) {
  *       char *buf = internLoadScratch(len);
+ *       if (!buf) return NULL;
  *       ... read len bytes into buf ...
  *       sds s = internAdmitLoaded(len);  // owned by the caller
  *   }
