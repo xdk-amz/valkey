@@ -109,6 +109,7 @@ void queueMultiCommand(client *c, uint64_t cmd_flags) {
     }
     mc = c->mstate->commands + c->mstate->count;
     mc->cmd = c->cmd;
+    mc->cmd_gen = commandsGeneration(); /* processCommand() just resolved c->cmd against the table */
     mc->argc = c->argc;
     mc->argv = c->argv;
     mc->argv_len = c->argv_len;
@@ -310,6 +311,28 @@ static int checkExecConditions(client *c) {
     return 1;
 }
 
+/* Main: a queued command was looked up when it was queued, and the command table can have lost
+ * commands since -- MODULE UNLOAD, run by another connection -- which frees the serverCommand the
+ * entry names. Look such a command up again here, before anything in EXEC dereferences it. A name
+ * that has gone leaves the transaction as an unknown command at queue time leaves it: dirty, so the
+ * check below discards it with EXECABORT and nothing in it runs. The entry keeps its stale pointer
+ * and stale stamp, which is what the readers that run before this (the cluster slot check and the
+ * background-iteration key scan) skip on. */
+static void multiRefreshQueuedCommands(client *c) {
+    if (!c->mstate) return;
+    for (int j = 0; j < c->mstate->count; j++) {
+        multiCmd *mc = &c->mstate->commands[j];
+        if (!parsedCommandStale(mc->cmd, mc->cmd_gen)) continue;
+        struct serverCommand *cmd = lookupCommand(mc->argv, mc->argc);
+        if (cmd == NULL || !commandCheckArity(cmd, mc->argc, NULL)) {
+            c->flag.dirty_exec = 1;
+            continue;
+        }
+        mc->cmd = cmd;
+        mc->cmd_gen = commandsGeneration();
+    }
+}
+
 void execCommand(client *c) {
     int j;
     robj **orig_argv;
@@ -325,6 +348,9 @@ void execCommand(client *c) {
     if (isWatchedKeyExpired(c)) {
         c->flag.dirty_cas = 1;
     }
+
+    /* A queued command whose entry the command table has lost since it was queued. */
+    multiRefreshQueuedCommands(c);
 
     /* Check if we need to abort the EXEC because:
      * 1) Some WATCHed key was touched.
@@ -410,6 +436,7 @@ void execCommand(client *c) {
         c->mstate->commands[j].argv = c->argv;
         c->mstate->commands[j].argv_len = c->argv_len;
         c->mstate->commands[j].cmd = c->cmd;
+        c->mstate->commands[j].cmd_gen = commandsGeneration();
 
         /* The original argv has already been processed for commandlog and monitor,
          * so we can safely free it before proceeding to the next command. */

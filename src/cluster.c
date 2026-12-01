@@ -1170,6 +1170,7 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
         mc.argv = c->argv;
         mc.argc = c->argc;
         mc.cmd = c->cmd;
+        mc.cmd_gen = commandsGeneration(); /* processCommand() just resolved c->cmd */
     }
 
     serverDb *origDb = c->db;
@@ -1190,6 +1191,10 @@ clusterNode *getNodeByQuery(client *c, int *error_code) {
             mcmd = ms->commands[i].cmd;
             margc = ms->commands[i].argc;
             margv = ms->commands[i].argv;
+            /* A queued command whose entry the command table has lost since it was queued: EXEC
+             * discards the whole transaction (multiRefreshQueuedCommands), so its keys need no
+             * slot, and its serverCommand must not be read. */
+            if (parsedCommandStale(mcmd, ms->commands[i].cmd_gen)) continue;
         }
 
         getKeysResult result;

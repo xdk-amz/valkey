@@ -1958,6 +1958,11 @@ static bool expediteKeysForMultiExec(client *c, hashtable *waitingOnKeys) {
         robj **argv = c->mstate->commands[cmdNum].argv;
         int argc = c->mstate->commands[cmdNum].argc;
 
+        /* A queued command whose entry the command table has lost since it was queued: EXEC discards
+         * the whole transaction (multiRefreshQueuedCommands), so nothing of it runs and its
+         * serverCommand must not be read. */
+        if (parsedCommandStale(cmd, c->mstate->commands[cmdNum].cmd_gen)) continue;
+
         if (cmd->proc == swapdbCommand) {
             int id1, id2;
             if (getParamsForSwapdb(argc, argv, c, &id1, &id2)) {

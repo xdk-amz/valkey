@@ -332,6 +332,92 @@ start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-
         assert_equal {PONG} [r ping]
     }
 
+    test {IO threads: module commands in flight while the module is loaded and unloaded} {
+        # The unload runs on one connection while three others keep module commands in flight, so a
+        # read job is parsing and looking commands up on its own IO thread while main deletes and
+        # frees them. Every reply must be the module's or the unknown-command error, in order.
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fds {}
+        for {set i 0} {$i < 3} {incr i} { lappend fds [slo_client] }
+        set rounds 0
+        set deadline [expr {[clock milliseconds] + 4000}]
+        while {[clock milliseconds] < $deadline} {
+            foreach fd $fds {
+                set p ""
+                for {set k 0} {$k < 20} {incr k} {
+                    append p [slo_resp zset.rangebylex slo:mz - +] [slo_resp get slo:probe]
+                }
+                puts -nonewline $fd $p
+                flush $fd
+            }
+            if {$rounds % 2} { r module load $module } else { r module unload zset }
+            foreach fd $fds {
+                for {set k 0} {$k < 20} {incr k} {
+                    set z [slo_read_reply $fd]
+                    if {$z ne {a b c} && ![string match {-ERR unknown command*} $z]} {
+                        fail "unexpected module command reply: $z"
+                    }
+                    assert_equal {1} [slo_read_reply $fd]
+                }
+            }
+            incr rounds
+        }
+        foreach fd $fds { close $fd }
+        assert {$rounds >= 2}
+        assert_equal {PONG} [r ping]
+        catch {r module unload zset}
+    }
+
+    test {EXEC after the module was unloaded discards the transaction} {
+        # The command a transaction queued is resolved when it is queued, and EXEC runs it later: the
+        # unload in between frees that entry, so EXEC has to resolve it again. A name that has gone
+        # leaves the transaction in the state an unknown command at queue time leaves it.
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp multi][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        r module unload zset
+        puts -nonewline $fd [slo_resp exec]
+        flush $fd
+        assert_match {-EXECABORT*} [slo_read_reply $fd]
+        # Reloaded before EXEC, the queued command runs as the entry the table holds now.
+        r module load $module
+        puts -nonewline $fd [slo_resp multi][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        r module unload zset
+        r module load $module
+        puts -nonewline $fd [slo_resp exec]
+        flush $fd
+        assert_equal [list {a b c}] [slo_read_reply $fd] ;# EXEC replies with an array of one reply
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
+    test {CLIENT LIST after an unload does not name the freed command} {
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp client setname slo-last][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {a b c} [slo_read_reply $fd]
+        r module unload zset
+        set line {}
+        foreach l [split [r client list] "\n"] {
+            if {[string match {*name=slo-last *} $l]} { set line $l }
+        }
+        assert {$line ne {}}
+        assert_match {*cmd=NULL*} $line
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
     test {IO threads: a module command queued behind a blocking one is looked up when it runs} {
         set module [file normalize tests/modules/zset.so]
         slo_reload_module $module
