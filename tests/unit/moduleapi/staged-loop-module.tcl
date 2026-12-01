@@ -401,6 +401,65 @@ start_server {tags {"modules staged-loop external:skip tls:skip"} overrides {io-
         assert_equal {PONG} [r ping]
     }
 
+    test {EXEC commits a core-only transaction opened across an unload} {
+        # Nothing in this transaction is a module command, so the unload on the other connection
+        # takes nothing it named: it commits.
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        r del slo:tx1
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp multi][slo_resp set slo:tx1 v1]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        r module unload zset
+        puts -nonewline $fd [slo_resp exec]
+        flush $fd
+        assert_equal [list {+OK}] [slo_read_reply $fd]
+        close $fd
+        assert_equal {v1} [r get slo:tx1]
+    }
+
+    test {EXEC runs a core command queued behind the transaction's own MODULE UNLOAD} {
+        # The unload is the transaction's first step and the SET its second: the SET's own command is
+        # untouched by it, so it runs.
+        set module [file normalize tests/modules/zset.so]
+        slo_reload_module $module
+        r del slo:tx2
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp multi][slo_resp module unload zset][slo_resp set slo:tx2 v2]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        puts -nonewline $fd [slo_resp exec]
+        flush $fd
+        assert_equal [list {+OK} {+OK}] [slo_read_reply $fd]
+        close $fd
+        assert_equal {v2} [r get slo:tx2]
+    }
+
+    test {EXEC commits a module command queued across another module's unload} {
+        # Two modules: the transaction holds a command of the first, the second is unloaded on the
+        # other connection. The first module's registration is untouched, so the entry runs.
+        set module [file normalize tests/modules/zset.so]
+        set other [file normalize tests/modules/reply.so]
+        slo_reload_module $module
+        catch {r module unload replywith}
+        r module load $other
+        set fd [slo_client]
+        puts -nonewline $fd [slo_resp multi][slo_resp zset.rangebylex slo:mz - +]
+        flush $fd
+        assert_equal {+OK} [slo_read_reply $fd]
+        assert_equal {+QUEUED} [slo_read_reply $fd]
+        r module unload replywith
+        puts -nonewline $fd [slo_resp exec]
+        flush $fd
+        assert_equal [list {a b c}] [slo_read_reply $fd]
+        close $fd
+        assert_equal {PONG} [r ping]
+    }
+
     test {EXEC whose own MODULE UNLOAD frees a later command of the transaction} {
         # MODULE UNLOAD carries no CMD_NO_MULTI, so the transaction can queue it and run it as its
         # own first step: the entry its second step names is freed after EXEC has started replying.

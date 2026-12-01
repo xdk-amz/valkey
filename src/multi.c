@@ -110,6 +110,7 @@ void queueMultiCommand(client *c, uint64_t cmd_flags) {
     mc = c->mstate->commands + c->mstate->count;
     mc->cmd = c->cmd;
     mc->cmd_gen = commandsGeneration(); /* processCommand() just resolved c->cmd against the table */
+    mc->cmd_reg_id = c->cmd->reg_id;
     mc->argc = c->argc;
     mc->argv = c->argv;
     mc->argv_len = c->argv_len;
@@ -311,24 +312,44 @@ static int checkExecConditions(client *c) {
     return 1;
 }
 
-/* Main: a queued command was looked up when it was queued, and the command table can have lost
- * commands since -- MODULE UNLOAD, run by another connection -- which frees the serverCommand the
- * entry names. Such an entry discards the transaction: it is left dirty, which is the state a
- * command that could not be queued leaves it in, so EXEC replies EXECABORT and nothing in it runs.
+/* Main: true when the registration this entry named is gone from the command table.
  *
- * The command is deliberately not looked up again and run. Everything else the queued entry carries
- * was derived from the entry that has gone: its slot, computed at queue time and used for the
- * transaction's slot and cross-slot verdict, and the command flags the whole EXEC was judged by
- * (mstate->cmd_flags, read in processCommand before this runs). A name that resolves again can carry
- * different flags, key specs or keys -- a reloaded module command that has gained CMD_WRITE would
- * run on a replica under the queue-time flags -- so the entry is not usable, only abortable. It
- * keeps its stale pointer and stale stamp, which is what the readers that run before EXEC (the
- * cluster slot check and the background-iteration key scan) skip on. */
-static void multiFlagStaleQueuedCommands(client *c) {
+ * The generation stamp alone cannot answer that: it counts changes to the whole table, so every
+ * entry of a transaction open across any removal reads as changed, including entries whose own
+ * command was never touched. When the stamp is current there is nothing to check, which is the
+ * common case and costs one compare. When it has moved, the entry's name is resolved again the way
+ * queue time resolved it and the registration ids are compared. The same id is the same
+ * registration: its stamp is refreshed and it runs as before. No command, or a different id, means
+ * the registration is gone -- which only a module command's can be, since a running server frees
+ * module commands only (moduleFreeCommand refuses anything whose proc is not the module dispatcher)
+ * and a module cannot take a name that already resolves (VM_CreateCommand refuses it). A core entry
+ * therefore never reports gone.
+ *
+ * A gone entry is never resolved again and run in its place. Everything else it carries came from
+ * the registration that has gone: its slot, computed at queue time and used for the transaction's
+ * slot and cross-slot verdict, and the command flags the whole EXEC was judged by (mstate->cmd_flags,
+ * read in processCommand before this runs). A name that resolves to a different command can carry
+ * different flags, key specs or keys -- a reloaded module command that has gained CMD_WRITE would run
+ * on a replica under the queue-time flags -- so such an entry is abortable, not usable. */
+static int multiEntryGone(multiCmd *mc) {
+    if (mc->cmd == NULL) return 0;
+    if (mc->cmd_gen == commandsGeneration()) return 0;
+    struct serverCommand *cmd = lookupCommand(mc->argv, mc->argc);
+    if (cmd == NULL || cmd->reg_id != mc->cmd_reg_id) return 1;
+    mc->cmd_gen = commandsGeneration();
+    return 0;
+}
+
+/* Main: a transaction that queued a command whose registration has gone since is discarded. It is
+ * left dirty, which is the state a command that could not be queued leaves it in, so EXEC replies
+ * EXECABORT and nothing in it runs. */
+static void multiFlagGoneQueuedCommands(client *c) {
     if (!c->mstate) return;
     for (int j = 0; j < c->mstate->count; j++) {
-        multiCmd *mc = &c->mstate->commands[j];
-        if (parsedCommandStale(mc->cmd, mc->cmd_gen)) c->flag.dirty_exec = 1;
+        if (multiEntryGone(&c->mstate->commands[j])) {
+            c->flag.dirty_exec = 1; /* one flag for the transaction: the first hit settles it */
+            break;
+        }
     }
 }
 
@@ -348,8 +369,8 @@ void execCommand(client *c) {
         c->flag.dirty_cas = 1;
     }
 
-    /* A queued command whose entry the command table lost before EXEC arrived. */
-    multiFlagStaleQueuedCommands(c);
+    /* A queued command whose registration the command table lost before EXEC arrived. */
+    multiFlagGoneQueuedCommands(c);
 
     /* Check if we need to abort the EXEC because:
      * 1) Some WATCHed key was touched.
@@ -394,12 +415,14 @@ void execCommand(client *c) {
     c->mstate->transaction_db_id = c->db->id;
     addReplyArrayLen(c, c->mstate->count);
     for (j = 0; j < c->mstate->count; j++) {
+        multiCmd *mc = &c->mstate->commands[j];
         /* The entry can have been freed since the pass above: MODULE UNLOAD carries no CMD_NO_MULTI,
          * so a transaction can queue it and one of its own steps can take commands out of the table
          * while this loop is walking it. Nothing may dereference such an entry, and the array length
          * has already been sent, so this command and every one left get an error and the transaction
-         * stops there. */
-        if (parsedCommandStale(c->mstate->commands[j].cmd, c->mstate->commands[j].cmd_gen)) {
+         * stops there. Only a module command's registration can go, and an entry whose own command
+         * is untouched runs as before; see multiEntryGone(). */
+        if (multiEntryGone(mc)) {
             addReplyError(c, "The command was unregistered between the moment the transaction was "
                              "accumulated and the EXEC call, so it was not executed");
             for (j++; j < c->mstate->count; j++)
@@ -449,6 +472,7 @@ void execCommand(client *c) {
         c->mstate->commands[j].argv_len = c->argv_len;
         c->mstate->commands[j].cmd = c->cmd;
         c->mstate->commands[j].cmd_gen = commandsGeneration();
+        c->mstate->commands[j].cmd_reg_id = c->cmd ? c->cmd->reg_id : 0;
 
         /* The original argv has already been processed for commandlog and monitor,
          * so we can safely free it before proceeding to the next command. */

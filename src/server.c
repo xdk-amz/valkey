@@ -3811,6 +3811,18 @@ void detectWriteFirstkeyOnlyCommand(struct serverCommand *c) {
  *
  * On success, the function return C_OK. Otherwise, C_ERR is returned and we won't
  * add this command in the commands dict. */
+/* Every serverCommand that reaches a command table gets one of these, and no value is ever reused:
+ * a transaction's queued entry is checked against the table by comparing ids, which an address
+ * cannot answer (a freed command's address can be reused) and a name cannot either (a name can be
+ * registered again by a different command). Two creation points cover every command: this one, for
+ * the static table and its subcommands (populateCommandStructure runs for each, parents and
+ * subcommands alike, before they are added), and moduleCreateCommandProxy, which allocates every
+ * module command and module subcommand. */
+void commandAssignRegId(struct serverCommand *cmd) {
+    static uint64_t next_reg_id = 0;
+    cmd->reg_id = ++next_reg_id;
+}
+
 int populateCommandStructure(struct serverCommand *c) {
     /* If the command marks with CMD_SENTINEL, it exists in sentinel. */
     if (!(c->flags & CMD_SENTINEL) && server.sentinel_mode) return C_ERR;
@@ -3834,6 +3846,9 @@ int populateCommandStructure(struct serverCommand *c) {
 
     /* Assign the ID used for ACL. */
     c->id = ACLGetCommandID(c->fullname);
+
+    /* Assign the ID this command is recognized by after the table changes. */
+    commandAssignRegId(c);
 
     /* Handle subcommands */
     if (c->subcommands) {

@@ -1523,6 +1523,7 @@ ValkeyModuleCommand *moduleCreateCommandProxy(struct ValkeyModule *module,
     cp->serverCmd->proc = ValkeyModuleCommandDispatcher;
     cp->serverCmd->flags = flags | CMD_MODULE;
     cp->serverCmd->module_cmd = cp;
+    commandAssignRegId(cp->serverCmd); /* this and populateCommandStructure() are the two creation points */
     if (firstkey != 0) {
         cp->serverCmd->key_specs_num = 1;
         cp->serverCmd->key_specs = zcalloc(sizeof(keySpec));

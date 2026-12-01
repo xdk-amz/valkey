@@ -1024,7 +1024,8 @@ typedef struct multiCmd {
     int argv_len;
     int argc;
     struct serverCommand *cmd;
-    uint64_t cmd_gen; /* commandsGeneration() when cmd was looked up. Only valid while cmd != NULL. */
+    uint64_t cmd_gen;    /* commandsGeneration() when cmd was looked up. Only valid while cmd != NULL. */
+    uint64_t cmd_reg_id; /* cmd->reg_id then: the entry's command by identity, not by address. */
     int slot;
 } multiCmd;
 
@@ -3145,6 +3146,10 @@ struct serverCommand {
 
     /* Runtime populated data */
     long long microseconds, calls, rejected_calls, failed_calls;
+    uint64_t reg_id;  /* Registration ID: unique per serverCommand and never reused, so a command
+                       * recorded elsewhere (a queued transaction's entry) can be checked against the
+                       * table by identity -- a freed command's address can be reused, and a name can
+                       * be registered again by a different command. Assigned at creation. */
     int id;           /* Command ID. This is a progressive ID starting from 0 that
                          is assigned at runtime, and is used in order to check
                          ACLs. A connection is able to execute a given command if
@@ -4044,6 +4049,7 @@ size_t freeMemoryGetNotCountedMemory(void);
 int overMaxmemoryAfterAlloc(size_t moremem);
 uint64_t getCommandFlags(client *c);
 void commandTableEntriesRemoved(void);
+void commandAssignRegId(struct serverCommand *cmd);
 void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
 void prepareParsedCommand(parsedCommand *p);
