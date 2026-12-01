@@ -67,6 +67,24 @@ start_server {
         assert_equal [lindex $items 1 1] {item 2 value b}
     }
 
+    test {XADD preserves single-field entries across tombstones and node rollover} {
+        set original [lindex [r config get stream-node-max-entries] 1]
+        r config set stream-node-max-entries 3
+        r XADD rollover 1-9999 f 0
+        r XADD rollover 2-0 f 01
+        r XDEL rollover 1-9999
+        r XADD rollover 3-0 f "a\x00b"
+        r XADD rollover 4-0 f -1
+        assert_equal 2 [dict get [r XINFO STREAM rollover] radix-tree-keys]
+        set expected [list {2-0 {f 01}} [list 3-0 [list f "a\x00b"]] {4-0 {f -1}}]
+        assert_equal $expected [r XRANGE rollover - +]
+        assert_equal [lreverse $expected] [r XREVRANGE rollover + -]
+        assert_equal 2 [r XTRIM rollover MAXLEN ~ 1 LIMIT 2]
+        assert_equal {{4-0 {f -1}}} [r XRANGE rollover - +]
+        r DEL rollover
+        assert_equal OK [r config set stream-node-max-entries $original]
+    }
+
     test {XADD IDs are incremental} {
         set id1 [r XADD mystream * item 1 value a]
         set id2 [r XADD mystream * item 2 value b]

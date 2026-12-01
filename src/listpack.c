@@ -1051,6 +1051,52 @@ unsigned char *lpAppendInteger(unsigned char *lp, long long lval) {
     return lpInsertInteger(lp, lval, eofptr, LP_BEFORE, NULL);
 }
 
+/* Append a small batch of data entries, reserving their combined size once.
+ * Input strings must be outside lp, since reserving space can relocate it.
+ * As with lpInsert, return NULL if the new length cannot be represented. */
+unsigned char *lpBatchAppend(unsigned char *lp, const listpackEntry *entries, unsigned int count) {
+    struct {
+        uint64_t len;
+        unsigned char intenc[LP_MAX_INT_ENCODING_LEN];
+        int type;
+    } encoded[LP_MAX_BATCH_SIZE];
+    assert(count <= LP_MAX_BATCH_SIZE);
+
+    uint32_t oldbytes = lpGetTotalBytes(lp);
+    uint64_t bytes = oldbytes;
+    for (unsigned int i = 0; i < count; i++) {
+        if (entries[i].sval) {
+            encoded[i].type = lpEncodeGetType(entries[i].sval, entries[i].slen, encoded[i].intenc, &encoded[i].len);
+        } else {
+            encoded[i].type = LP_ENCODING_INT;
+            lpEncodeIntegerGetType(entries[i].lval, encoded[i].intenc, &encoded[i].len);
+        }
+        bytes += encoded[i].len + lpEncodeBacklen(NULL, encoded[i].len);
+    }
+    if (bytes > UINT32_MAX) return NULL;
+    if (bytes > lp_malloc_size(lp)) {
+        lp = lp_realloc(lp, bytes);
+        if (lp == NULL) return NULL;
+    }
+
+    unsigned char *dst = lp + oldbytes - 1;
+    for (unsigned int i = 0; i < count; i++) {
+        if (encoded[i].type == LP_ENCODING_INT) {
+            memcpy(dst, encoded[i].intenc, encoded[i].len);
+        } else {
+            lpEncodeString(dst, entries[i].sval, entries[i].slen);
+        }
+        dst += encoded[i].len;
+        dst += lpEncodeBacklen(dst, encoded[i].len);
+    }
+    *dst = LP_EOF;
+    uint32_t numele = lpGetNumElements(lp) + count;
+    if (numele > LP_HDR_NUMELE_UNKNOWN) numele = LP_HDR_NUMELE_UNKNOWN;
+    lpSetNumElements(lp, numele);
+    lpSetTotalBytes(lp, bytes);
+    return lp;
+}
+
 /* This is just a wrapper for lpInsert() to directly use a string to replace
  * the current element. The function returns the new listpack as return
  * value, and also updates the current cursor by updating '*p'. */

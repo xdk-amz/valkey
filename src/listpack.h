@@ -40,6 +40,7 @@
 
 #define LP_INTBUF_SIZE 21 /* 20 digits of -2^63 + 1 null term = 21. */
 #define LP_MAX_INT_ENCODING_LEN 9
+#define LP_MAX_BATCH_SIZE 8
 /* Worst-case on-wire size of a tagged metadata entry: tag byte + widest
  * integer encoding + 1-byte backlen. Callers sizing an addition that
  * includes metadata (e.g. via lpSafeToAdd) must account for this. */
@@ -74,6 +75,7 @@ unsigned char *lpPrepend(unsigned char *lp, unsigned char *s, uint32_t slen);
 unsigned char *lpPrependInteger(unsigned char *lp, long long lval);
 unsigned char *lpAppend(unsigned char *lp, unsigned char *s, uint32_t slen);
 unsigned char *lpAppendInteger(unsigned char *lp, long long lval);
+unsigned char *lpBatchAppend(unsigned char *lp, const listpackEntry *entries, unsigned int count);
 long long lpGetMetadataValue(unsigned char *p);
 unsigned char *
 lpInsertMetadata(unsigned char *lp, unsigned char *eleint, uint32_t size, unsigned char *p, int where, unsigned char **newp);

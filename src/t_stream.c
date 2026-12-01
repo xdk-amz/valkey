@@ -635,24 +635,36 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
      * in reverse order: we can just start from the end of the listpack, read
      * the entry, and jump back N times to seek the "flags" field to read
      * the stream full entry. */
-    lp = lpAppendInteger(lp, flags);
-    lp = lpAppendInteger(lp, id.ms - primary_id.ms);
-    lp = lpAppendInteger(lp, id.seq - primary_id.seq);
-    if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppendInteger(lp, numfields);
-    for (int64_t i = 0; i < numfields; i++) {
-        sds field = objectGetVal(argv[i * 2]), value = objectGetVal(argv[i * 2 + 1]);
-        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppend(lp, (unsigned char *)field, sdslen(field));
-        lp = lpAppend(lp, (unsigned char *)value, sdslen(value));
+    if (numfields == 1 && (flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
+        sds value = objectGetVal(argv[1]);
+        listpackEntry entry[] = {
+            {.lval = flags},
+            {.lval = id.ms - primary_id.ms},
+            {.lval = id.seq - primary_id.seq},
+            {.sval = (unsigned char *)value, .slen = sdslen(value)},
+            {.lval = 4}, /* flags, ms delta, sequence delta and value */
+        };
+        lp = lpBatchAppend(lp, entry, sizeof(entry) / sizeof(entry[0]));
+    } else {
+        lp = lpAppendInteger(lp, flags);
+        lp = lpAppendInteger(lp, id.ms - primary_id.ms);
+        lp = lpAppendInteger(lp, id.seq - primary_id.seq);
+        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppendInteger(lp, numfields);
+        for (int64_t i = 0; i < numfields; i++) {
+            sds field = objectGetVal(argv[i * 2]), value = objectGetVal(argv[i * 2 + 1]);
+            if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppend(lp, (unsigned char *)field, sdslen(field));
+            lp = lpAppend(lp, (unsigned char *)value, sdslen(value));
+        }
+        /* Compute and store the lp-count field. */
+        int64_t lp_count = numfields;
+        lp_count += 3; /* Add the 3 fixed fields flags + ms-diff + seq-diff. */
+        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
+            /* If the item is not compressed, it also has the fields other than
+             * the values, and an additional num-fields field. */
+            lp_count += numfields + 1;
+        }
+        lp = lpAppendInteger(lp, lp_count);
     }
-    /* Compute and store the lp-count field. */
-    int64_t lp_count = numfields;
-    lp_count += 3; /* Add the 3 fixed fields flags + ms-diff + seq-diff. */
-    if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
-        /* If the item is not compressed, it also has the fields other than
-         * the values, and an additional num-fields field. */
-        lp_count += numfields + 1;
-    }
-    lp = lpAppendInteger(lp, lp_count);
 
     /* Insert back into the tree in order to update the listpack pointer. */
     if (rax_lp != lp) raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);

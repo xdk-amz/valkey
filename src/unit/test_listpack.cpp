@@ -518,6 +518,53 @@ TEST_F(ListpackTest, listpackDeleteWitNumOverflow) {
     zfree(lp);
 }
 
+TEST_F(ListpackTest, listpackBatchAppendMatchesScalarEncoding) {
+    unsigned char binary[16378] = {0xff, 0x00, 0x80}; /* 16383 encoded bytes */
+    listpackEntry entries[] = {
+        {nullptr, 0, -4097},
+        {(unsigned char *)"-4096", 5, 0},
+        {(unsigned char *)"01", 2, 0},
+        {binary, sizeof(binary), 0},
+        {(unsigned char *)"", 0, 0},
+        {nullptr, 0, INT64_MAX},
+    };
+    unsigned int count = sizeof(entries) / sizeof(entries[0]);
+    unsigned char *lp = createListWithMetadata();
+    unsigned long prefix = lpLength(lp);
+    unsigned char *scalar = lpDup(lp);
+    for (unsigned int i = 0; i < count; i++) {
+        if (entries[i].sval) {
+            scalar = lpAppend(scalar, entries[i].sval, entries[i].slen);
+        } else {
+            scalar = lpAppendInteger(scalar, entries[i].lval);
+        }
+    }
+    lp = lpBatchAppend(lp, entries, count);
+    ASSERT_EQ(lpBytes(lp), lpBytes(scalar));
+    ASSERT_EQ(memcmp(lp, scalar, lpBytes(lp)), 0);
+    ASSERT_EQ(lpValidateIntegrity(lp, lpBytes(lp), nullptr, nullptr, 1), 1);
+    unsigned char *p = lpLast(lp);
+    for (unsigned int i = count; i > 0; i--) {
+        ASSERT_EQ(p, lpSeek(lp, prefix + i - 1));
+        p = lpPrev(lp, p);
+    }
+    lpFree(scalar);
+    lpFree(lp);
+}
+
+TEST_F(ListpackTest, listpackBatchAppendCrossesUnknownCount) {
+    unsigned char *lp = lpNew(0);
+    for (uint32_t i = 0; i < LP_HDR_NUMELE_UNKNOWN - 1; i++) lp = lpAppendInteger(lp, 0);
+    listpackEntry entries[] = {{nullptr, 0, 1}, {nullptr, 0, 2}};
+    lp = lpBatchAppend(lp, entries, 2);
+    ASSERT_EQ(lpGetNumElements(lp), LP_HDR_NUMELE_UNKNOWN);
+    ASSERT_EQ(lpLength(lp), LP_HDR_NUMELE_UNKNOWN_UL + 1);
+    lp = lpBatchAppend(lp, entries, 2);
+    ASSERT_EQ(lpGetNumElements(lp), LP_HDR_NUMELE_UNKNOWN);
+    ASSERT_EQ(lpLength(lp), LP_HDR_NUMELE_UNKNOWN_UL + 3);
+    lpFree(lp);
+}
+
 TEST_F(ListpackTest, listpackBatchDelete) {
     /* Batch delete */
     unsigned char *lp = createList(); /* char *mixlist[] = {"hello", "foo", "quux", "1024"} */
