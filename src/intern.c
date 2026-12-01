@@ -68,7 +68,7 @@ typedef struct loadSlot {
 static int intern_loading;
 static int load_index_check; /* the index was not empty when the load started */
 static loadSlot *load_map;
-static size_t load_cap, load_used;
+static size_t load_cap, load_used, load_singletons;
 static uint64_t *load_seen;
 #define LOAD_SEEN_BITS (1u << 24)
 
@@ -500,7 +500,7 @@ void internLoadEnd(void) {
     intern_loading = 0;
     zfree(load_map);
     load_map = NULL;
-    load_cap = load_used = 0;
+    load_cap = load_used = load_singletons = 0;
     zfree(load_seen);
     load_seen = NULL;
 }
@@ -720,7 +720,10 @@ static void loadDelete(loadSlot *e) {
 /* Removes `s` from the load map if it is still there. */
 static void loadForget(sds s) {
     loadSlot *e = loadFindPtr(s, s);
-    if (e) loadDelete(e);
+    if (e) {
+        if (internHdrOf(s)->where == INTERN_IN_LOAD) load_singletons--;
+        loadDelete(e);
+    }
 }
 
 /* Returns non-zero if the hash was seen before by this load, and marks it. */
@@ -747,6 +750,7 @@ __attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len
         }
         /* A singleton of this load. It stays in the map once indexed, so the
          * map is the only table a load looks in. */
+        load_singletons--;
         ch->where = 0;
         sds r = promoteCand(c, h, buf, len);
         if (ch->where != INTERN_IN_INDEX) loadDelete(e);
@@ -764,6 +768,7 @@ __attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len
     sds sh = newShareable(buf, len);
     internHdrOf(sh)->where = INTERN_IN_LOAD;
     loadInsert(h, sh);
+    load_singletons++;
     return sh;
 }
 
@@ -883,8 +888,9 @@ __attribute__((cold, noinline)) static void indexHeld(sds s) {
     uint64_t hash = hashtableGenHashFunction(s, len);
     if (h->where == INTERN_IN_PROBATION) {
         probRemove(s);
-    } else if (h->where == INTERN_IN_LOAD && !intern_loading) {
-        loadForget(s);
+    } else if (h->where == INTERN_IN_LOAD && intern_loading && loadFindPtr(s, s)) {
+        /* Only a singleton from the current load is in its map. */
+        load_singletons--;
     }
     h->where = 0;
     memo_key = s;
@@ -1650,7 +1656,7 @@ size_t internSharedMemUsage(const_sds s) {
 void internGetInfo(internInfo *info) {
     /* The tables do not exist until interning is first turned on. */
     info->shared = intern_index ? hashtableSize(intern_index) : 0;
-    info->singletons = prob_count + load_used;
+    info->singletons = prob_count + load_singletons;
     info->refs = st.refs;
     info->shared_bytes = st.shared_bytes;
     info->saved_bytes = st.saved_bytes;

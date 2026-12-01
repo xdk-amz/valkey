@@ -235,6 +235,7 @@ TEST_F(InternTest, LoadSharesAcrossTheWholeLoad) {
     }
     internGetInfo(&after);
     EXPECT_EQ(after.promotions, before.promotions + n / 2);
+    EXPECT_EQ(before.singletons, after.singletons + n / 2);
     internLoadEnd();
     for (int i = 1; i < n; i += 2) sdsfree(first[i]);
     zfree(first);
