@@ -730,3 +730,99 @@ robj *internPartsDup(robj *o) {
     }
     return dup;
 }
+
+static int internHashSetSingle(robj *o, sds field, sds value, mstime_t expiry, int flags,
+                               bool *expired_overwritten, bool offer_pack) {
+    if ((o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_LISTPACK) &&
+        (sdslen(field) > server.hash_max_listpack_value || sdslen(value) > server.hash_max_listpack_value))
+        hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+    if (o->encoding == OBJ_ENCODING_LISTPACK && unlikely(intern_state.enabled) && offer_pack &&
+        expiry == EXPIRY_NONE && sdslen(field) <= INTERN_PACK_MAX_STRING &&
+        sdslen(value) <= INTERN_PACK_MAX_STRING) {
+        if (!lpFirst(objectGetVal(o)))
+            o->encoding = OBJ_ENCODING_INTERNPACK;
+        else
+            internPackTryEncode(o);
+    }
+    if (o->encoding == OBJ_ENCODING_INTERNPACK &&
+        (expiry != EXPIRY_NONE || sdslen(field) > INTERN_PACK_MAX_STRING ||
+         sdslen(value) > INTERN_PACK_MAX_STRING || internPackExceeds(o, INTERN_PACK_MAX_ITEMS - 1))) {
+        internPackMaterialize(o);
+    }
+    if (o->encoding == OBJ_ENCODING_INTERNPACK) {
+        int update = internPackSet(o, field, sdslen(field), value);
+        if (server.hash_max_listpack_entries < INTERN_PACK_MAX_ITEMS && internPackExceeds(o, server.hash_max_listpack_entries))
+            hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        if (flags & HASH_SET_TAKE_FIELD) sdsfree(field);
+        if (flags & HASH_SET_TAKE_VALUE) sdsfree(value);
+        if (expired_overwritten) *expired_overwritten = false;
+        return update;
+    }
+    serverAssert(o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_HASHTABLE);
+    return hashTypeSetNative(o, field, value, expiry, flags, expired_overwritten, offer_pack);
+}
+
+void internHashAllowSymbols(hashtable *ht) {
+    hashtableType *type = hashtableGetType(ht);
+    if (!type->entryGetKey) hashtableSetType(ht, &hashTableTypes[1][type->validateEntry != NULL]);
+}
+
+int internHashSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten) {
+    if (unlikely(intern_state.enabled)) internPartsTryStart(o);
+    if (o->encoding != OBJ_ENCODING_INTERNPARTS)
+        return internHashSetSingle(o, field, value, expiry, flags, expired_overwritten, true);
+    size_t count = internPartsLength(o);
+    if (sdslen(field) > server.hash_max_listpack_value || sdslen(value) > server.hash_max_listpack_value ||
+        count > server.hash_max_listpack_entries) {
+        hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        return internHashSetSingle(o, field, value, expiry, flags, expired_overwritten, true);
+    }
+    internPartsStep(o);
+    internPart *p = internPartsFind(o, field, sdslen(field));
+    if (!p) {
+        if (count >= server.hash_max_listpack_entries) {
+            hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+            return internHashSetSingle(o, field, value, expiry, flags, expired_overwritten, true);
+        }
+        p = internPartsAppend(o);
+        internPartsCount(o, p, 1);
+    }
+    long long old = hashTypeVolatileCount(p->object);
+    int ret = internHashSetSingle(p->object, field, value, expiry, flags, expired_overwritten,
+                                p != ((internParts *)objectGetVal(o))->source);
+    internPartsRefresh(o, p);
+    ((internParts *)objectGetVal(o))->volatile_count += hashTypeVolatileCount(p->object) - old;
+    return ret;
+}
+
+int internHashSetArgs(robj *o, robj **argv, int argc, int *expired_overwritten) {
+    int created = 0;
+    for (int i = 0; i < argc; i += 2) {
+        bool expired;
+        created += !internHashSet(o, objectGetVal(argv[i]), objectGetVal(argv[i + 1]), EXPIRY_NONE, HASH_SET_COPY, &expired);
+        *expired_overwritten += expired;
+    }
+    return created;
+}
+
+int internHashNext(hashTypeIterator *hi) {
+    if (hi->encoding == OBJ_ENCODING_INTERNPARTS) {
+        while (hi->parts.part) {
+            if (!hi->parts.iter) {
+                hi->parts.iter = zmalloc(sizeof(*hi));
+                hashTypeInitIterator(hi->parts.part->object, hi->parts.iter);
+                ((hashTypeIterator *)hi->parts.iter)->iterator_type = hi->iterator_type;
+            }
+            if (hashTypeNext(hi->parts.iter) == C_OK) return C_OK;
+            hashTypeResetIterator(hi->parts.iter);
+            zfree(hi->parts.iter);
+            hi->parts.iter = NULL;
+            hi->parts.part = hi->parts.part->next;
+        }
+        return C_ERR;
+    }
+    if (hi->encoding == OBJ_ENCODING_INTERNPACK) {
+        return hi->iterator_type != HASH_ITER_VOLATILE && internPackNext(hi->subject, &hi->pack) ? C_OK : C_ERR;
+    }
+    serverPanic("Unknown hash encoding");
+}

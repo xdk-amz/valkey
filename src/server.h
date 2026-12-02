@@ -370,6 +370,7 @@ typedef enum blocking_type {
 /* Client request types */
 #define PROTO_REQ_INLINE 1
 #define PROTO_REQ_MULTIBULK 2
+#define PROTO_REQ_SHARED 4 /* Parser variant selected when a request begins. */
 
 /* Client classes for client limits, currently used only for
  * the max-client-output-buffer limit implementation. */
@@ -3130,8 +3131,8 @@ extern hashtableType zsetHashtableType;
 extern hashtableType kvstoreKeysHashtableType;
 extern hashtableType kvstoreExpiresHashtableType;
 extern double R_Zero, R_PosInf, R_NegInf, R_Nan;
-extern hashtableType hashHashtableType;
-extern hashtableType hashWithVolatileItemsHashtableType;
+void internHashAllowSymbols(hashtable *ht);
+extern hashtableType hashTableTypes[2][2];
 extern dictType stringSetDictType;
 extern dictType externalStringType;
 extern dictType sdsHashDictType;
@@ -3201,6 +3202,7 @@ void dictVanillaFree(void *val);
 #define READ_FLAGS_PREFETCHED (1 << 21)
 #define READ_FLAGS_ERROR_INVALID_CRLF (1 << 22)
 #define READ_FLAGS_ERROR_NUL_IN_INLINE_PROTOCOL (1 << 23)
+#define READ_FLAGS_SHARED_ARGS (1 << 24) /* Prefer main-thread release of this argv. */
 
 /* Write flags for various write errors and states */
 #define WRITE_FLAGS_WRITE_ERROR (1 << 0)
@@ -3935,6 +3937,7 @@ void hashTypeInitIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeInitVolatileIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeInitPersistentIterator(robj *subject, hashTypeIterator *hi);
 void hashTypeResetIterator(hashTypeIterator *hi);
+__attribute__((cold, noinline)) int internHashNext(hashTypeIterator *hi);
 int hashTypeNext(hashTypeIterator *hi);
 void hashTypeCurrentFromListpack(hashTypeIterator *hi,
                                  int what,
@@ -3946,6 +3949,9 @@ sds hashTypeCurrentObjectNewSds(hashTypeIterator *hi, int what);
 long long hashTypeCurrentExpiry(robj *o, hashTypeIterator *hi);
 robj *hashTypeLookupWriteOrCreate(client *c, robj *key);
 robj *hashTypeGetValueObject(robj *o, sds field);
+int hashTypeSetNative(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten, bool check_length);
+__attribute__((cold, noinline)) int internHashSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
+__attribute__((cold, noinline)) int internHashSetArgs(robj *o, robj **argv, int argc, int *expired_overwritten);
 int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten);
 robj *hashTypeDup(robj *o);
 bool hashTypeHasVolatileFields(robj *o);
@@ -4139,6 +4145,8 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 #define SETKEY_ALREADY_EXIST 4
 #define SETKEY_DOESNT_EXIST 8
 #define SETKEY_ADD_OR_UPDATE 16 /* Key most likely doesn't exists */
+typedef void dbSetKeyFunc(client *, serverDb *, robj *, robj **, int);
+dbSetKeyFunc *dbBatchSetter(void);
 void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags);
 robj *dbRandomKey(serverDb *db);
 int dbGenericDelete(serverDb *db, robj *key, int async, int flags);

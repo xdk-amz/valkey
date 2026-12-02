@@ -250,7 +250,8 @@ static inline void hotStore(const char *p, size_t len, sds s) {
     }
     __atomic_store_n(&hot[i].tag, m, __ATOMIC_RELAXED);
     __atomic_store_n(&hot[i].s, s, __ATOMIC_RELEASE);
-    if (!hotUsed(i)) __atomic_store_n(&intern_state.hot_count, intern_state.hot_count + 1, __ATOMIC_RELAXED);
+    if (!hotUsed(i) && intern_state.hot_count++ == 0)
+        __atomic_store_n(&intern_state.parse_mode, PROTO_REQ_SHARED, __ATOMIC_RELAXED);
     __atomic_store_n(&hot_used[i >> 6], hot_used[i >> 6] | (1ull << (i & 63)), __ATOMIC_RELEASE);
 }
 
@@ -260,7 +261,7 @@ static inline void hotForget(sds s) {
         if (hotUsed(i) && hot[i].s == s) {
             __atomic_store_n(&hot[i].s, (sds)NULL, __ATOMIC_RELAXED);
             __atomic_store_n(&hot_used[i >> 6], hot_used[i >> 6] & ~(1ull << (i & 63)), __ATOMIC_RELAXED);
-            __atomic_store_n(&intern_state.hot_count, intern_state.hot_count - 1, __ATOMIC_RELAXED);
+            if (--intern_state.hot_count == 0) __atomic_store_n(&intern_state.parse_mode, 0, __ATOMIC_RELAXED);
         }
     }
 }
@@ -452,9 +453,9 @@ static size_t symbol_count, symbol_refs, symbol_bucket_bytes;
  * The deterministic live ramp is independent of resident-walk scheduling. */
 #define LIVE_RAMP_FULL 2048
 #define LIVE_RAMP_EMPTY UINT_MAX
-void internRampInitDb(serverDb *db) {
+static void internRampInitDb(serverDb *db) {
     db->intern_generation = intern_state.generation;
-    db->intern_ramp_progress = kvstoreSize(db->keys) ? 0 : LIVE_RAMP_EMPTY;
+    db->intern_ramp_progress = kvstorePopulatedSince(db->keys, intern_state.generation) ? LIVE_RAMP_EMPTY : 0;
     db->intern_misses = 0;
 }
 
@@ -1538,7 +1539,10 @@ static int walkOwner(serverDb *db, void **ref, monotime deadline, const char **u
         *unit = "hash";
         void **field;
         if (!hashtableWalkStep(objectGetVal(o), &walk.members, &field, NULL)) return false;
-        if (field) *field = entryInternResident(*field);
+        if (field) {
+            internHashAllowSymbols(objectGetVal(o));
+            *field = entryInternResident(*field);
+        }
         return true;
     }
     return false;
@@ -1576,10 +1580,9 @@ static void walkSlice(monotime deadline) {
                 return;
             }
             db = server.db[walk.db];
-            /* An empty DB's first live write marks it before inserting the
-             * key. Such a DB had no resident owners at this enable. Explicit
-             * convergence requests still walk the current keyspace. */
-            if (!db || (walk.on_enable && db->intern_generation == intern_state.generation && db->intern_ramp_progress == LIVE_RAMP_EMPTY) ||
+            /* No pre-enable owners remain if the first populated slot in this
+             * keyspace dates from this generation. Explicit requests visit it. */
+            if (!db || (walk.on_enable && kvstorePopulatedSince(db->keys, intern_state.generation)) ||
                 walk.slot >= kvstoreNumHashtables(db->keys)) {
                 walk.db++;
                 walk.slot = 0;
@@ -1650,12 +1653,12 @@ static void walkTick(monotime now) {
     walkSlice(end);
 }
 
-__attribute__((noinline, cold)) void internBeforeSleep(void) {
+__attribute__((noinline, cold)) int internBeforeSleep(void) {
     monotime now = getMonotonicUs();
     /* Readers keep their epoch until collected. Advancing it and draining
      * releases on a scheduled turn keeps them safe without charging a
      * scheduler visit to every IO poll and exhausting the walk's credit. */
-    if (walk.running && !walk.reset && now < walk.due) return;
+    if (walk.running && !walk.reset && now < walk.due) return internDrainPending();
     bool measuring = walk.running || walk.reset || internDrainPending();
     uint64_t cpu_start = measuring ? walkCpuTime() : 0;
     slice_deadline = now + WALK_SLICE_US;
@@ -1683,6 +1686,7 @@ __attribute__((noinline, cold)) void internBeforeSleep(void) {
     slice_deadline = 0;
     if (!intern_state.enabled && !live_allocations && !internIdSetLive() && !load_garbage && !walkPending())
         __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
+    return internDrainPending();
 }
 
 /*-----------------------------------------------------------------------------
@@ -1758,38 +1762,34 @@ static robj *internParseArg(client *c, const char *buf, size_t len) {
     return createObject(OBJ_STRING, shared);
 }
 
-__attribute__((noinline, cold)) robj *internParseBulk(client *c, robj **argv, int argc) {
-    const char *buf = c->querybuf + c->qb_pos;
-    size_t len = c->bulklen;
-    robj *arg = NULL;
-    /* Sorted set commands mark their arguments in place during lookups, so
-     * their arguments are never shared. */
-    if (argc > 0 && !stringObjectWouldEmbed(len)) {
-        const char *name = objectGetVal(argv[0]);
-        if ((intern_is_main && intern_load_ready) ? (name[0] != 'z' && name[0] != 'Z')
-                                                  : internIOShares(name, sdslen(objectGetVal(argv[0]))))
-            arg = internParseArg(c, buf, len);
-    }
-    return arg ? arg : createStringObject(buf, len);
+bool internBulkCommand(robj *command) {
+    const_sds name = objectGetVal(command);
+    if (intern_is_main && intern_load_ready) return name[0] != 'z' && name[0] != 'Z';
+    return internIOShares(name, sdslen(name));
 }
 
-__attribute__((noinline, cold)) robj *internParseInline(client *c, sds *argv, int j) {
-    size_t len = sdslen(argv[j]);
-    robj *arg = NULL;
-    if (j > 0 && !stringObjectWouldEmbed(len) && internIOShares(argv[0], sdslen(argv[0])))
-        arg = internParseArg(c, argv[j], len);
-    if (arg == NULL) return createObject(OBJ_STRING, argv[j]);
-    sdsfree(argv[j]);
+__attribute__((noinline, cold)) robj *internParseBulk(client *c, int *flags) {
+    const char *buf = c->querybuf + c->qb_pos;
+    size_t len = c->bulklen;
+    robj *arg = stringObjectWouldEmbed(len) ? NULL : internParseArg(c, buf, len);
+    if (!arg) return createStringObject(buf, len);
+    *flags |= READ_FLAGS_SHARED_ARGS;
     return arg;
 }
 
-__attribute__((noinline, cold)) void internReleaseSharedArgs(int argc, robj **argv) {
-    for (int j = 0; j < argc; j++) {
-        robj *o = argv[j];
-        if (o->refcount == 1 && o->encoding == OBJ_ENCODING_RAW && sdsIsShared(objectGetVal(o))) {
-            sdsfree(objectGetVal(o));
-            objectSetVal(o, NULL);
+__attribute__((noinline, cold)) void internParseInlineArgs(client *c, sds *argv, int argc) {
+    for (c->argc = 0; c->argc < argc; c->argc++) {
+        sds s = sdsRemoveFreeSpace(argv[c->argc], 1);
+        size_t len = sdslen(s);
+        c->argv_len_sum += len;
+        robj *arg = c->argc && !stringObjectWouldEmbed(len) ? internParseArg(c, s, len) : NULL;
+        if (arg) {
+            c->read_flags |= READ_FLAGS_SHARED_ARGS;
+            sdsfree(s);
+        } else {
+            arg = createObject(OBJ_STRING, s);
         }
+        c->argv[c->argc] = arg;
     }
 }
 
@@ -1993,7 +1993,8 @@ static void startInterning(void) {
  * took from a slot stays allocated until its read is collected (see retire()). */
 static void hotClear(void) {
     for (size_t w = 0; w < INTERN_HOT_SLOTS / 64; w++) __atomic_store_n(&hot_used[w], 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&intern_state.hot_count, 0, __ATOMIC_RELAXED);
+    intern_state.hot_count = 0;
+    __atomic_store_n(&intern_state.parse_mode, 0, __ATOMIC_RELAXED);
 }
 
 void internInit(void) {
@@ -2016,7 +2017,7 @@ void internSetEnabled(int enabled) {
     enabled = enabled != 0;
     if (enabled == intern_state.enabled) return;
     if (enabled) {
-        intern_state.generation++;
+        intern_state.generation = kvstoreAdvanceGeneration();
         startInterning();
     } else {
         /* Nothing is admitted or shared from now on. With the hot cache empty,
@@ -2037,6 +2038,54 @@ int internApplyConfig(const char **err) {
     UNUSED(err);
     internSetEnabled(intern_state.config_enabled);
     return 1;
+}
+
+/* Replacing the keyed allocation releases the space used by an embedded
+ * first copy. Keep the DB and expiry tables pointing to the same owner. */
+static void dbInternStringAt(serverDb *db, robj **valref, void **location) {
+    robj *old = *valref;
+    /* A queued command may have parsed a hot hit before CONFIG disabled
+     * sharing. Its new database owner must receive private bytes. */
+    if (!intern_state.enabled) {
+        if (old->type == OBJ_STRING && old->encoding == OBJ_ENCODING_RAW && sdsIsShared(objectGetVal(old)))
+            internUnshareStringObject(old);
+        return;
+    }
+    sds name = objectGetKey(old);
+    void **expiry = NULL;
+    if (location && objectGetExpire(old) != EXPIRY_NONE) {
+        int slot = getKVStoreIndexForKey(name);
+        expiry = hashtableFindRefNoRehash(kvstoreGetHashtable(db->expires, slot), name);
+        if (!expiry) return; /* An unusually long chain can keep its private owner. */
+        serverAssert(*expiry == old);
+    }
+    sds shared = internOfferStoredString(db, old);
+    if (!shared) return;
+    robj *val = createObject(OBJ_STRING, shared);
+    val = objectSetKeyAndExpire(val, objectGetKey(old), objectGetExpire(old));
+    objectSetLRU(val, objectGetLRU(old));
+    objectCopyMetadata(val, old);
+    bgIteration_updateDbEntryPtr(old, val);
+    int slot = getKVStoreIndexForKey(name);
+    void **ref = location ? location : kvstoreHashtableFindRef(db->keys, slot, name);
+    serverAssert(ref && *ref == old);
+    *ref = val;
+    if (objectGetExpire(old) != EXPIRY_NONE) {
+        ref = location ? expiry : kvstoreHashtableFindRef(db->expires, slot, name);
+        serverAssert(ref && *ref == old);
+        *ref = val;
+    }
+    *valref = val;
+    decrRefCount(old);
+}
+
+__attribute__((noinline, cold)) void dbInternStoredString(serverDb *db, robj **valref) {
+    dbInternStringAt(db, valref, NULL);
+}
+
+void dbInternResidentString(serverDb *db, void **location) {
+    robj *val = *location;
+    dbInternStringAt(db, &val, location);
 }
 
 void internUnshareStringObject(robj *o) {

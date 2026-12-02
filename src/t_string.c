@@ -606,6 +606,7 @@ void msetGenericCommand(client *c, int nx) {
         }
     }
 
+    dbSetKeyFunc *store = dbBatchSetter();
     int setkey_flags = nx ? SETKEY_DOESNT_EXIST : 0;
     for (j = 1; j < c->argc; j += 2) {
         robj *val = c->argv[j + 1];
@@ -613,11 +614,11 @@ void msetGenericCommand(client *c, int nx) {
             /* If the client does not own the argv, we need to ensure that the value
              * object is not released when adding it to the database. */
             incrRefCount(val);
-            setKey(c, c->db, c->argv[j], &val, setkey_flags);
+            store(c, c->db, c->argv[j], &val, setkey_flags);
             rewriteClientCommandArgument(c, j + 1, val);
         } else {
             val = tryObjectEncoding(val);
-            setKey(c, c->db, c->argv[j], &val, setkey_flags);
+            store(c, c->db, c->argv[j], &val, setkey_flags);
             incrRefCount(val);
             c->argv[j + 1] = val;
         }
@@ -701,6 +702,7 @@ void msetexCommand(client *c) {
     setkey_flags |= (flags & ARGS_KEEPTTL || expire) ? SETKEY_KEEPTTL : 0;
 
     /* MSET all the keys. */
+    dbSetKeyFunc *store = dbBatchSetter();
     for (int j = 2; j < 2 + numkeys * 2; j += 2) {
         robj *key = c->argv[j];
         robj *val = c->argv[j + 1];
@@ -708,12 +710,12 @@ void msetexCommand(client *c) {
             /* If the client does not own the argv, we need to ensure that the value
              * object is not released when adding it to the database. */
             incrRefCount(val);
-            setKey(c, c->db, key, &val, setkey_flags);
+            store(c, c->db, key, &val, setkey_flags);
             if (expire) val = setExpire(c, c->db, key, milliseconds);
             rewriteClientCommandArgument(c, j + 1, val);
         } else {
             val = tryObjectEncoding(val);
-            setKey(c, c->db, key, &val, setkey_flags);
+            store(c, c->db, key, &val, setkey_flags);
             if (expire) val = setExpire(c, c->db, key, milliseconds);
             incrRefCount(val);
             c->argv[j + 1] = val;

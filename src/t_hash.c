@@ -108,8 +108,6 @@ void hashTypeUpdateVolatileCount(robj *o, long delta) {
 long long hashTypeVolatileCount(robj *o) {
     serverAssert(objectGetType(o) == OBJ_HASH);
 
-    if (o->encoding == OBJ_ENCODING_INTERNPARTS) return ((internParts *)objectGetVal(o))->volatile_count;
-    if (o->encoding == OBJ_ENCODING_INTERNPACK) return 0;
     if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         unsigned char *p = lpStart(objectGetVal(o));
         unsigned char *header = lpIsMetadata(p) ? p : NULL;
@@ -118,6 +116,8 @@ long long hashTypeVolatileCount(robj *o) {
         vset *set = hashTypeGetVolatileSet(o);
         return set ? (long long)vsetSize(set) : 0;
     }
+    if (o->encoding == OBJ_ENCODING_INTERNPARTS) return ((internParts *)objectGetVal(o))->volatile_count;
+    if (o->encoding == OBJ_ENCODING_INTERNPACK) return 0;
     serverPanic("Unknown hash encoding");
 }
 
@@ -125,7 +125,6 @@ bool hashTypeHasVolatileFields(robj *o) {
     if (o == NULL) return false;
     serverAssert(objectGetType(o) == OBJ_HASH);
 
-    if (o->encoding == OBJ_ENCODING_INTERNPARTS) return hashTypeVolatileCount(o) != 0;
     if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         /* O(1): the aggregate header exists iff at least one field carries
          * an expiry. The one exception is the RDB_TYPE_HASH_2 loader, which
@@ -139,7 +138,7 @@ bool hashTypeHasVolatileFields(robj *o) {
         if (set && !vsetIsEmpty(set))
             return true;
     }
-    return false;
+    return o->encoding == OBJ_ENCODING_INTERNPARTS && hashTypeVolatileCount(o) != 0;
 }
 
 /* Transient "ignore TTL" state for the listpack encoding. The hashtable
@@ -178,8 +177,10 @@ static inline void hashTypeIgnoreTTL(robj *o, bool ignore, bool *oldstate) {
         if (!ignore && hashTypeGetVolatileSet(o) == NULL) {
             ignore = true;
         }
-        hashtableType *old = hashtableSetType(objectGetVal(o), ignore ? &hashHashtableType : &hashWithVolatileItemsHashtableType);
-        if (oldstate) *oldstate = (old == &hashHashtableType);
+        hashtable *ht = objectGetVal(o);
+        hashtableType *old = hashtableGetType(ht);
+        hashtableSetType(ht, &hashTableTypes[old->entryGetKey != NULL][!ignore]);
+        if (oldstate) *oldstate = !old->validateEntry;
     }
 }
 
@@ -498,35 +499,18 @@ int hashTypeUpdateAsStringRef(robj *o, sds field, const char *buf, size_t len) {
  * HASH_SET_COPY corresponds to no flags passed, and means the default
  * semantics of copying the values if needed.
  */
-static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten, bool offer_pack) {
+static inline __attribute__((always_inline)) int hashTypeSetImpl(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten, bool check_length, bool share) {
     int update = 0;
     bool is_expired = false;
     /* Check if the field is too long for listpack, and convert before adding the item.
      * This is needed for HINCRBY* case since in other commands this is handled early by
      * hashTypeTryConversion, so this check will be a NOP. */
-    if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) {
+    if (o->encoding == OBJ_ENCODING_LISTPACK) {
         if (sdslen(field) > server.hash_max_listpack_value || sdslen(value) > server.hash_max_listpack_value)
             hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
     }
 
-    if (o->encoding == OBJ_ENCODING_LISTPACK && unlikely(intern_state.enabled) && offer_pack &&
-        expiry == EXPIRY_NONE && sdslen(field) <= INTERN_PACK_MAX_STRING &&
-        sdslen(value) <= INTERN_PACK_MAX_STRING) {
-        if (!lpFirst(objectGetVal(o)))
-            o->encoding = OBJ_ENCODING_INTERNPACK;
-        else
-            internPackTryEncode(o);
-    }
-    if (o->encoding == OBJ_ENCODING_INTERNPACK &&
-        (expiry != EXPIRY_NONE || sdslen(field) > INTERN_PACK_MAX_STRING ||
-         sdslen(value) > INTERN_PACK_MAX_STRING || internPackExceeds(o, INTERN_PACK_MAX_ITEMS - 1))) {
-        internPackMaterialize(o);
-    }
-    if (o->encoding == OBJ_ENCODING_INTERNPACK) {
-        update = internPackSet(o, field, sdslen(field), value);
-        if (server.hash_max_listpack_entries < INTERN_PACK_MAX_ITEMS && internPackExceeds(o, server.hash_max_listpack_entries))
-            hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+    if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl, *fptr, *vptr;
         bool has_expiry = false;
         int volatile_delta = 0;
@@ -598,7 +582,7 @@ static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int
         hashTypeUpdateVolatileCount(o, volatile_delta);
 
         /* Check if the listpack needs to be converted to a hash table */
-        if (offer_pack && hashTypeLength(o) > server.hash_max_listpack_entries) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
+        if (check_length && hashTypeLength(o) > server.hash_max_listpack_entries) hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
     } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         hashtable *ht = objectGetVal(o);
 
@@ -606,7 +590,7 @@ static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int
         if (flags & HASH_SET_TAKE_VALUE) {
             v = value;
             value = NULL;
-        } else if (unlikely(intern_state.enabled)) {
+        } else if (share && intern_state.enabled) {
             v = internDupHashValue(value);
         } else {
             v = sdsdup(value);
@@ -614,12 +598,13 @@ static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int
 
         /* We have to ignore the TTL when setting an element. this is mainly in order to be able to update an existing expired
          * entry and not have it remain in the hashtable with the same field/value. */
+        if (share) internHashAllowSymbols(ht);
         hashTypeIgnoreTTL(o, true, NULL);
         hashtablePosition position;
         void *existing;
         if (hashtableFindPositionForInsert(ht, field, &position, &existing)) {
             /* does not exist yet */
-            entry *entry = entryCreate(field, v, expiry);
+            entry *entry = share ? entryCreate(field, v, expiry) : entryCreatePlain(field, v, expiry);
             hashtableInsertAtPosition(ht, entry, &position);
             /* In case an expiry is set on the new entry, we need to track it */
             if (expiry != EXPIRY_NONE) {
@@ -635,7 +620,7 @@ static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int
                 /* In case the HASH_SET_KEEP_EXPIRY will force keeping the existing entry expiry. */
                 expiry = entry_expiry;
             }
-            void *new_entry = entryUpdate(existing, v, expiry);
+            void *new_entry = share ? entryUpdate(existing, v, expiry) : entryUpdatePlain(existing, v, expiry);
             if (new_entry != existing) {
                 /* It has been reallocated. */
                 bool replaced = hashtableReplaceReallocatedEntry(ht, existing, new_entry);
@@ -649,7 +634,7 @@ static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int
         }
         hashTypeIgnoreTTL(o, false, NULL);
     } else {
-        serverPanic("Unknown hash encoding");
+        return internHashSet(o, field, value, expiry, flags, expired_overwritten);
     }
 
     /* Free SDS strings we did not referenced elsewhere if the flags
@@ -661,32 +646,17 @@ static int hashTypeSetSingle(robj *o, sds field, sds value, mstime_t expiry, int
     return update;
 }
 
+int hashTypeSetNative(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten, bool check_length) {
+    return hashTypeSetImpl(o, field, value, expiry, flags, expired_overwritten, check_length, true);
+}
+
+static int hashTypeSetPlain(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten) {
+    return hashTypeSetImpl(o, field, value, expiry, flags, expired_overwritten, true, false);
+}
+
 int hashTypeSet(robj *o, sds field, sds value, mstime_t expiry, int flags, bool *expired_overwritten) {
-    if (unlikely(intern_state.enabled)) internPartsTryStart(o);
-    if (o->encoding != OBJ_ENCODING_INTERNPARTS)
-        return hashTypeSetSingle(o, field, value, expiry, flags, expired_overwritten, true);
-    size_t count = internPartsLength(o);
-    if (sdslen(field) > server.hash_max_listpack_value || sdslen(value) > server.hash_max_listpack_value ||
-        count > server.hash_max_listpack_entries) {
-        hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-        return hashTypeSetSingle(o, field, value, expiry, flags, expired_overwritten, true);
-    }
-    internPartsStep(o);
-    internPart *p = internPartsFind(o, field, sdslen(field));
-    if (!p) {
-        if (count >= server.hash_max_listpack_entries) {
-            hashTypeConvert(o, OBJ_ENCODING_HASHTABLE);
-            return hashTypeSetSingle(o, field, value, expiry, flags, expired_overwritten, true);
-        }
-        p = internPartsAppend(o);
-        internPartsCount(o, p, 1);
-    }
-    long long old = hashTypeVolatileCount(p->object);
-    int ret = hashTypeSetSingle(p->object, field, value, expiry, flags, expired_overwritten,
-                                p != ((internParts *)objectGetVal(o))->source);
-    internPartsRefresh(o, p);
-    ((internParts *)objectGetVal(o))->volatile_count += hashTypeVolatileCount(p->object) - old;
-    return ret;
+    if (unlikely(intern_state.active)) return internHashSet(o, field, value, expiry, flags, expired_overwritten);
+    return hashTypeSetPlain(o, field, value, expiry, flags, expired_overwritten);
 }
 
 /* Set expiration on the specific HASH object 'o' item indicated by 'field'.
@@ -985,24 +955,6 @@ void hashTypeResetIterator(hashTypeIterator *hi) {
 /* Move to the next entry in the hash. Return C_OK when the next entry
  * could be found and C_ERR when the iterator reaches the end. */
 int hashTypeNext(hashTypeIterator *hi) {
-    if (hi->encoding == OBJ_ENCODING_INTERNPARTS) {
-        while (hi->parts.part) {
-            if (!hi->parts.iter) {
-                hi->parts.iter = zmalloc(sizeof(*hi));
-                hashTypeInitIterator(hi->parts.part->object, hi->parts.iter);
-                ((hashTypeIterator *)hi->parts.iter)->iterator_type = hi->iterator_type;
-            }
-            if (hashTypeNext(hi->parts.iter) == C_OK) return C_OK;
-            hashTypeResetIterator(hi->parts.iter);
-            zfree(hi->parts.iter);
-            hi->parts.iter = NULL;
-            hi->parts.part = hi->parts.part->next;
-        }
-        return C_ERR;
-    }
-    if (hi->encoding == OBJ_ENCODING_INTERNPACK) {
-        return hi->iterator_type != HASH_ITER_VOLATILE && internPackNext(hi->subject, &hi->pack) ? C_OK : C_ERR;
-    }
     if (hi->encoding == OBJ_ENCODING_LISTPACK) {
         while (1) {
             unsigned char *zl;
@@ -1070,7 +1022,7 @@ int hashTypeNext(hashTypeIterator *hi) {
             } while (!hashHashtableTypeValidate(NULL, hi->next));
         }
     } else {
-        serverPanic("Unknown hash encoding");
+        return internHashNext(hi);
     }
     return C_OK;
 }
@@ -1082,6 +1034,10 @@ void hashTypeCurrentFromListpack(hashTypeIterator *hi,
                                  unsigned char **vstr,
                                  unsigned int *vlen,
                                  long long *vll) {
+    if (hi->encoding == OBJ_ENCODING_LISTPACK) {
+        *vstr = lpGetValue(what & OBJ_HASH_FIELD ? hi->fptr : hi->vptr, vlen, vll);
+        return;
+    }
     if (hi->encoding == OBJ_ENCODING_INTERNPARTS) {
         hashTypeCurrentFromListpack(hi->parts.iter, what, vstr, vlen, vll);
         return;
@@ -1090,13 +1046,7 @@ void hashTypeCurrentFromListpack(hashTypeIterator *hi,
         *vstr = internPackBytes(what & OBJ_HASH_FIELD ? hi->pack.item : hi->pack.value, vlen);
         return;
     }
-    serverAssert(hi->encoding == OBJ_ENCODING_LISTPACK);
-
-    if (what & OBJ_HASH_FIELD) {
-        *vstr = lpGetValue(hi->fptr, vlen, vll);
-    } else {
-        *vstr = lpGetValue(hi->vptr, vlen, vll);
-    }
+    serverPanic("Unknown hash encoding");
 }
 
 /* Get the field or value at iterator cursor, for an iterator on a hash value
@@ -1169,7 +1119,9 @@ void hashTypeConvertListpack(robj *o, int enc) {
          * installs it only after its listpack loop. */
         bool has_volatile = false;
 
-        hashtable *ht = hashtableCreate(&hashHashtableType);
+        bool share = intern_state.enabled;
+        hashtable *ht = hashtableCreate(&hashTableTypes[share][0]);
+        entry *(*create)(const_sds, sds, mstime_t) = share ? entryCreate : entryCreatePlain;
 
         /* Presize the hashtable to avoid rehashing */
         hashtableExpand(ht, hashTypeLength(o));
@@ -1185,7 +1137,7 @@ void hashTypeConvertListpack(robj *o, int enc) {
             /* Get expiry for this field from the metadata value */
             long long expiry = hashTypeCurrentExpiry(o, &hi);
             if (expiry != EXPIRY_NONE) has_volatile = true;
-            entry *entry = entryCreate(field, value, expiry);
+            entry *entry = create(field, value, expiry);
             sdsfree(field);
             if (!hashtableAdd(ht, entry)) {
                 entryFree(entry);
@@ -1267,7 +1219,9 @@ robj *hashTypeDup(robj *o) {
         hobj = createObject(OBJ_HASH, new_zl);
         hobj->encoding = OBJ_ENCODING_LISTPACK;
     } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-        hashtable *ht = hashtableCreate(&hashHashtableType);
+        bool share = intern_state.enabled;
+        hashtable *ht = hashtableCreate(&hashTableTypes[share][0]);
+        entry *(*create)(const_sds, sds, mstime_t) = share ? entryCreate : entryCreatePlain;
         hashtableExpand(ht, hashtableSize((const hashtable *)objectGetVal(o)));
         hobj = createObject(OBJ_HASH, ht);
         hobj->encoding = OBJ_ENCODING_HASHTABLE;
@@ -1287,7 +1241,7 @@ robj *hashTypeDup(robj *o) {
             mstime_t expiry = entryGetExpiry(hi.next);
             /* Add a field-value pair to a new hash object. */
             sds value = sdsnewlen(value_str, len);
-            entry *entry = entryCreate(field, value, expiry);
+            entry *entry = create(field, value, expiry);
             hashtableAdd(ht, entry);
             if (expiry != EXPIRY_NONE)
                 hashTypeTrackEntry(hobj, entry);
@@ -1872,12 +1826,16 @@ void hsetCommand(client *c) {
     hashTypeTryConversion(o, c->argv, 2, c->argc - 1);
     bool has_volatile_fields = hashTypeHasVolatileFields(o);
     int expired_overwritten = 0;
-    for (i = 2; i < c->argc; i += 2) {
-        bool expired = false;
-        created += !hashTypeSet(o, objectGetVal(c->argv[i]), objectGetVal(c->argv[i + 1]), EXPIRY_NONE, HASH_SET_COPY, &expired);
-        /* NOTE - We do not need to track all expired items which are overitten in order to propagate them, since the replica will surely just override them
-         * we just need to remember that we had such items to report the keyspace notification and update the stats */
-        if (expired) expired_overwritten++;
+    if (unlikely(intern_state.active)) {
+        created = internHashSetArgs(o, c->argv + 2, c->argc - 2, &expired_overwritten);
+    } else {
+        for (i = 2; i < c->argc; i += 2) {
+            bool expired = false;
+            created += !hashTypeSetPlain(o, objectGetVal(c->argv[i]), objectGetVal(c->argv[i + 1]), EXPIRY_NONE, HASH_SET_COPY, &expired);
+            /* NOTE - We do not need to track all expired items which are overitten in order to propagate them, since the replica will surely just override them
+             * we just need to remember that we had such items to report the keyspace notification and update the stats */
+            if (expired) expired_overwritten++;
+        }
     }
     if (has_volatile_fields != hashTypeHasVolatileFields(o)) {
         dbUpdateObjectWithVolatileItemsTracking(c->db, o);
@@ -2077,6 +2035,8 @@ void hsetexCommand(client *c) {
         }
     }
 
+    /* Select the store operation before visiting the field/value pairs. */
+    int (*store)(robj *, sds, sds, mstime_t, int, bool *) = intern_state.active ? internHashSet : hashTypeSetPlain;
     for (i = fields_index; i < c->argc; i += 2) {
         if (set_expired) {
             hashTypeIgnoreTTL(o, true, NULL);
@@ -2090,7 +2050,7 @@ void hsetexCommand(client *c) {
             hashTypeIgnoreTTL(o, false, NULL);
         } else {
             bool expired;
-            hashTypeSet(o, objectGetVal(c->argv[i]), objectGetVal(c->argv[i + 1]), when, set_flags, &expired);
+            store(o, objectGetVal(c->argv[i]), objectGetVal(c->argv[i + 1]), when, set_flags, &expired);
             changes++;
 
             if (expired) {
@@ -2372,7 +2332,7 @@ void hgetexCommand(client *c) {
  * (bucket -> entry -> field/value sds). Emitting each reply as we reach the
  * entry serializes those cache misses; collecting a batch of entries and
  * prefetching them first lets the misses overlap. */
-static long hashTypeReplyNonVolatileHashtable(writePreparedClient *wpc, robj *o, int flags) {
+static inline __attribute__((always_inline)) long hashTypeReplyNonVolatileHashtable(writePreparedClient *wpc, robj *o, int flags, bool symbols) {
     hashtableIterator iter;
     void *batch[HGETALL_PREFETCH_BATCH];
     long count = 0;
@@ -2398,20 +2358,20 @@ static long hashTypeReplyNonVolatileHashtable(writePreparedClient *wpc, robj *o,
             for (int i = 0; i < batch_count; i++) {
                 /* Only the value pointer is prefetched here; its length is
                  * read in phase 3, so pass NULL for the out-param. */
-                valkey_prefetch(entryGetValue(batch[i], NULL));
+                valkey_prefetch(symbols ? entryGetValue(batch[i], NULL) : entryGetPlainValue(batch[i], NULL));
             }
         }
 
         /* Phase 3: emit the replies against cache-warm data. */
         for (int i = 0; i < batch_count; i++) {
             if (flags & OBJ_HASH_FIELD) {
-                sds field = entryGetField(batch[i]);
+                sds field = symbols ? entryGetField(batch[i]) : (sds)batch[i];
                 addWritePreparedReplyBulkCBuffer(wpc, field, sdslen(field));
                 count++;
             }
             if (flags & OBJ_HASH_VALUE) {
                 size_t vlen;
-                char *val = entryGetValue(batch[i], &vlen);
+                char *val = symbols ? entryGetValue(batch[i], &vlen) : entryGetPlainValue(batch[i], &vlen);
                 addWritePreparedReplyBulkCBuffer(wpc, val, vlen);
                 count++;
             }
@@ -2419,6 +2379,24 @@ static long hashTypeReplyNonVolatileHashtable(writePreparedClient *wpc, robj *o,
     }
     hashtableCleanupIterator(&iter);
     return count;
+}
+
+/* A persistent listpack contains alternating fields and values, with no TTL
+ * metadata to filter. Use its native cursor for the whole reply. */
+static void hashReplyListpack(writePreparedClient *wpc, unsigned char *lp, int flags) {
+    int what = OBJ_HASH_FIELD;
+    for (unsigned char *p = lpFirst(lp); p; p = lpNext(lp, p)) {
+        if (flags & what) {
+            unsigned int len;
+            long long ll;
+            unsigned char *str = lpGetValue(p, &len, &ll);
+            if (str)
+                addWritePreparedReplyBulkCBuffer(wpc, str, len);
+            else
+                addWritePreparedReplyBulkLongLong(wpc, ll);
+        }
+        what ^= OBJ_HASH_FIELD | OBJ_HASH_VALUE;
+    }
 }
 
 void genericHgetallCommand(client *c, int flags) {
@@ -2447,21 +2425,26 @@ void genericHgetallCommand(client *c, int flags) {
         } else {
             addWritePreparedReplyArrayLen(wpc, length);
         }
+        if (o->encoding == OBJ_ENCODING_LISTPACK) {
+            hashReplyListpack(wpc, objectGetVal(o), flags);
+            return;
+        }
         if (o->encoding == OBJ_ENCODING_INTERNPACK) {
             internPackReply(c, o, flags);
             return;
         }
         if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
             /* Batched iteration with prefetching; see the helper above. */
-            count = hashTypeReplyNonVolatileHashtable(wpc, o, flags);
+            if (unlikely(hashtableGetType(objectGetVal(o))->entryGetKey != NULL))
+                count = hashTypeReplyNonVolatileHashtable(wpc, o, flags, true);
+            else
+                count = hashTypeReplyNonVolatileHashtable(wpc, o, flags, false);
             /* The header was written up front, so the element count must
              * match it exactly or we have emitted a malformed reply. */
             serverAssert((unsigned long)count ==
                          ((flags & OBJ_HASH_FIELD && flags & OBJ_HASH_VALUE) ? length * 2 : length));
             return;
         }
-        /* Listpack entries live in one contiguous allocation, so plain
-         * iteration below is already cache-friendly. */
     } else {
         /* The hash has volatile fields, so its length may shrink
          * mid-iteration as fields expire and isn't known until we've walked
@@ -3113,7 +3096,7 @@ void hrandfieldWithCountCommand(client *c, long l, int withvalues) {
     if (count * HRANDFIELD_SUB_STRATEGY_MUL > size) {
         /* Hashtable encoding (generic implementation) */
         hashtableType borrowed_entries = sdsReplyHashtableType;
-        borrowed_entries.entryGetKey = hashHashtableType.entryGetKey;
+        borrowed_entries.entryGetKey = hashtableGetType(objectGetVal(hash))->entryGetKey;
         hashtable *ht = hashtableCreate(&borrowed_entries);
         hashtableExpand(ht, size);
         hashtableIterator iter;

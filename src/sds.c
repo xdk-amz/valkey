@@ -197,20 +197,39 @@ sds sdsdup(const_sds s) {
 /* Releases one reference of a shared string. Installed by the server. */
 void (*sdsSharedReleaseHook)(sds s) = NULL;
 
-/* Out of line and cold, so that sdsfree() keeps the code it has for a private
- * string, with sdsAllocSize() inlined. */
-static __attribute__((noinline, cold)) void sdsFreeShared(sds s) {
-    sdsSharedReleaseHook(s);
-}
-
-/* Free an sds string. No operation is performed if 's' is NULL. */
+/* The release tag shares the type dispatch used to locate the allocation.
+ * Both values of the high bit encode ordinary lengths in an sdshdr5. */
 void sdsfree(sds s) {
-    if (s == NULL) return;
-    if (sdsIsShared(s)) {
-        sdsFreeShared(s);
+    if (!s) return;
+    void *allocation;
+    size_t size;
+    switch ((unsigned char)s[-1] & (SDS_TYPE_MASK | SDS_SHARED_MASK)) {
+    case SDS_TYPE_5:
+    case SDS_TYPE_5 | SDS_SHARED_MASK:
+        allocation = SDS_HDR(5, s);
+        size = s_malloc_usable_size(allocation);
+        break;
+    case SDS_TYPE_8:
+        allocation = SDS_HDR(8, s);
+        size = sizeof(struct sdshdr8) + SDS_HDR(8, s)->alloc + 1;
+        break;
+    case SDS_TYPE_16:
+        allocation = SDS_HDR(16, s);
+        size = sizeof(struct sdshdr16) + SDS_HDR(16, s)->alloc + 1;
+        break;
+    case SDS_TYPE_32:
+        allocation = SDS_HDR(32, s);
+        size = sizeof(struct sdshdr32) + SDS_HDR(32, s)->alloc + 1;
+        break;
+    case SDS_TYPE_64:
+        allocation = SDS_HDR(64, s);
+        size = sizeof(struct sdshdr64) + SDS_HDR(64, s)->alloc + 1;
+        break;
+    default:
+        sdsSharedReleaseHook(s);
         return;
     }
-    s_free_with_size(sdsAllocPtr(s), sdsAllocSize(s));
+    s_free_with_size(allocation, size);
 }
 
 /* This variant of sdsfree() gets its argument as void, and is useful

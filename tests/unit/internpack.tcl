@@ -415,3 +415,66 @@ start_server {tags {intern external:skip} overrides {string-interning-enabled no
         assert_equal 30000 [r scard big]
     }
 }
+
+start_server {tags {intern} overrides {string-interning-enabled no io-threads 4 io-threads-always-active yes}} {
+    test {Cold pipelines leave admission, the resident walk and the load directory idle} {
+        set rd [valkey_deferring_client]
+        set v [string repeat cold 75]
+        set members {}
+        set fields {}
+        for {set i 0} {$i < 256} {incr i} {
+            lappend members member:$i
+            lappend fields field:$i $v
+        }
+        $rd set cold $v
+        $rd hset hash {*}$fields
+        $rd sadd set {*}$members
+        $rd sismember set member:17
+        assert_equal OK [$rd read]
+        assert_equal 256 [$rd read]
+        assert_equal 256 [$rd read]
+        assert_equal 1 [$rd read]
+        $rd close
+        set digest [debug_digest]
+        r debug reload
+        assert_equal $digest [debug_digest]
+        foreach field {intern_refs intern_singletons intern_table_bytes intern_hot_hits intern_sampled
+                       intern_symbols intern_member_records intern_load_directory_peak intern_converge_units} {
+            assert_equal 0 [s $field]
+        }
+    } {} {needs:debug}
+
+    test {A native hash keeps its fields across symbol stores, TTL changes, and COPY} {
+        r config set hash-max-listpack-entries 0 string-interning-enabled no
+        for {set i 0} {$i < 32} {incr i} {r hset mixed f$i v$i}
+        r hexpire mixed 600 fields 1 f0
+        r config set string-interning-enabled yes string-interning-converge no
+        for {set i 0} {$i < 32} {incr i} {r hset donor:$i name value}
+        r hset mixed name value
+        r config set string-interning-enabled no
+        assert_equal 1 [r hpersist mixed fields 1 f0]
+        assert_equal 31 [llength [r hrandfield mixed 31]]
+        assert_equal 1 [r copy mixed copied]
+        assert_equal [lsort [r hgetall mixed]] [lsort [r hgetall copied]]
+        assert_equal {v0 value} [r hmget copied f0 name]
+    }
+
+    test {A split bulk request and queued writes survive disabling a warm parser} {
+        r config set string-interning-enabled yes string-interning-converge no
+        set v [string repeat warm 75]
+        for {set i 0} {$i < 24} {incr i} {r set warm:$i $v}
+        set rd [valkey_deferring_client]
+        # PING's reply establishes that the preceding read consumed this batch.
+        $rd write "[formatCommand PING]*4\r\n\$4\r\nHSET\r\n\$5\r\nsplit\r\n\$1\r\nf\r\n\$300\r\n"
+        $rd flush
+        assert_equal PONG [$rd read]
+        r config set string-interning-enabled no
+        $rd write "$v\r\n[formatCommand MULTI][formatCommand SADD members $v][formatCommand SET plain $v][formatCommand EXEC]"
+        $rd flush
+        foreach expected {1 OK QUEUED QUEUED {1 OK}} {assert_equal $expected [$rd read]}
+        $rd close
+        assert_equal $v [r hget split f]
+        assert_equal $v [r get plain]
+        assert_equal 1 [r sismember members $v]
+    }
+}

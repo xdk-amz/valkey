@@ -64,6 +64,7 @@ struct _kvstore {
     int num_hashtables;
     int num_hashtables_bits;
     list *rehashing;                          /* List of hash tables in this kvstore that are currently rehashing. */
+    uint64_t populated_generation;            /* Snapshot on an empty -> populated transition. */
     int resize_cursor;                        /* Cron job uses this cursor to gradually resize hash tables (only used if num_hashtables > 1). */
     int allocated_hashtables;                 /* The number of allocated hashtables. */
     int non_empty_hashtables;                 /* The number of non-empty hashtables. */
@@ -153,6 +154,17 @@ int kvstoreIsImporting(kvstore *kvs, int didx) {
     return hashtableFind(kvs->importing, (void *)(intptr_t)didx, NULL);
 }
 
+/* A caller can date a keyspace snapshot in O(1), even with sparse logical DBs. */
+static uint64_t population_generation;
+
+uint64_t kvstoreAdvanceGeneration(void) {
+    return __atomic_add_fetch(&population_generation, 1, __ATOMIC_RELAXED);
+}
+
+bool kvstorePopulatedSince(kvstore *kvs, uint64_t generation) {
+    return kvs->populated_generation == generation || !kvstoreSize(kvs);
+}
+
 /* Updates binary index tree (also known as Fenwick tree), increasing key count for a given hashtable.
  * You can read more about this data structure here https://en.wikipedia.org/wiki/Fenwick_tree
  * Time complexity is O(log(kvs->num_hashtables)). */
@@ -171,6 +183,8 @@ static void cumulativeKeyCountAdd(kvstore *kvs, int didx, long delta) {
     if (delta < 0 && size == 0) {
         kvs->non_empty_hashtables--; /* It became empty. */
     } else if (delta > 0 && size == (size_t)delta) {
+        if (!kvs->non_empty_hashtables)
+            kvs->populated_generation = __atomic_load_n(&population_generation, __ATOMIC_RELAXED);
         kvs->non_empty_hashtables++; /* It was empty before. */
     }
 

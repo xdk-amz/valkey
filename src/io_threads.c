@@ -728,7 +728,7 @@ int trySendReadToIOThreads(client *c) {
 
     /* Publish the read epoch with the job so an untracked reader stays private
      * even if interning is enabled before it finishes parsing. */
-    if (unlikely(intern_state.enabled)) internReadDispatched(&c->intern_read_epoch);
+    if (unlikely(intern_state.parse_mode)) internReadDispatched(&c->intern_read_epoch);
     jobPriority qidx = getJobPriority(c);
     if (unlikely(spmcEnqueue(&io_shared_inbox[qidx], tagJob(c, JOB_REQ_READ_CLIENT)) == false)) {
         if (unlikely(c->intern_read_epoch)) internReadCollected(NULL, &c->intern_read_epoch);
@@ -1015,7 +1015,7 @@ void ioThreadFreeArgv(robj **argv) {
  * Returns C_OK if the client's argv were successfully offloaded to an IO thread,
  * C_ERR otherwise. */
 int tryOffloadFreeArgvToIOThreads(client *c, int argc, robj **argv) {
-    if (server.active_io_threads_num <= 1 || argc == 0) {
+    if (server.active_io_threads_num <= 1 || argc == 0 || (c->read_flags & READ_FLAGS_SHARED_ARGS)) {
         return C_ERR;
     }
 

@@ -28,6 +28,7 @@ typedef struct _entry entry;
 sds entryGetField(const entry *entry);
 
 /* Returns the value string (sds) from the entry. */
+char *entryGetPlainValue(const entry *entry, size_t *len);
 char *entryGetValue(const entry *entry, size_t *len);
 
 /* Gets the expiration timestamp (UNIX time in milliseconds). */
@@ -72,5 +73,9 @@ void entryDismissMemory(entry *entry);
 
 /* Internal used for debug. No need to use this function except in tests */
 bool entryHasEmbeddedValue(const entry *entry);
+
+/* Native table writes after the caller has ruled out admission and symbol entries. */
+entry *entryCreatePlain(const_sds field, sds value, mstime_t expiry);
+entry *entryUpdatePlain(entry *e, sds value, mstime_t expiry);
 
 #endif

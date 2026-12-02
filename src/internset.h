@@ -37,4 +37,10 @@ typedef struct {
 int internIdNext(const robj *o, internIdIterator *it, char **str, size_t *len, int64_t *num);
 void internIdRandom(robj *o, char **str, size_t *len, int64_t *num);
 uint64_t internIdScan(robj *o, uint64_t cursor, hashtableScanFunction fn, void *ctx);
+int setTypeAddNative(robj *set, char *str, size_t len, int64_t llval, int str_is_sds, bool share);
+__attribute__((cold, noinline)) int internSetAdd(robj *set, char *str, size_t len, int64_t llval, int str_is_sds);
+__attribute__((cold, noinline)) int internSetAddArgs(robj *set, robj **argv, int argc);
+
+__attribute__((cold, noinline)) void internSetCopyMembers(hashtable *ht, setTypeIterator *si);
+
 #endif

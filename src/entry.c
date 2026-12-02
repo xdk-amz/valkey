@@ -159,7 +159,7 @@ bool entryHasEmbeddedValue(const entry *entry) {
 /* Returns true in case the entry holds a stringRef reference of the value.
  * Returns false otherwise. */
 bool entryHasStringRef(const entry *entry) {
-    return entryHasValuePtr(entry) && sdsGetAuxBit(entryGetField(entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF);
+    return entryHasValuePtr(entry) && sdsGetAuxBit((const_sds)entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF);
 }
 
 /* Returns true in case the entry has expiration timestamp.
@@ -172,7 +172,7 @@ bool entryHasExpiry(const entry *entry) {
  * an entry without an embedded value. */
 static void **entryGetValueRef(const entry *entry) {
     serverAssert(entryHasValuePtr(entry));
-    char *field_data = sdsAllocPtr(entryGetField(entry));
+    char *field_data = sdsAllocPtr((sds)entry);
     field_data -= sizeof(void *);
     return (void **)field_data;
 }
@@ -198,9 +198,14 @@ char *entryGetValue(const entry *entry, size_t *len) {
         if (len) *len = n;
         return (char *)entry;
     }
-    if (entryHasEmbeddedValue(entry)) {
+    return entryGetPlainValue(entry, len);
+}
+
+/* The symbol tag has already been excluded at the entry or table boundary. */
+char *entryGetPlainValue(const entry *entry, size_t *len) {
+    if (!entryHasValuePtr(entry)) {
         /* Skip field content, field null terminator and value sds8 hdr. */
-        size_t offset = sdslen(entryGetField(entry)) + 1 + sdsHdrSize(SDS_TYPE_8);
+        size_t offset = sdslen((const_sds)entry) + 1 + sdsHdrSize(SDS_TYPE_8);
         sds value = (char *)entry + offset;
         if (len) *len = sdslen(value);
         return value;
@@ -231,9 +236,9 @@ static void entryFreeValuePtr(entry *entry) {
     *value_ref = NULL;
 }
 
-static void entrySetValueSds(entry *e, sds value) {
+static void entrySetValueSds(entry *e, sds value, bool share) {
     serverAssert(entryHasValuePtr(e));
-    value = internAdmit(value);
+    if (share) value = internOffer(value);
     entryFreeValuePtr(e);
     if (entryHasStringRef(e)) sdsSetAuxBit(entryGetField(e), FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF, 0);
     sds *value_ref = entryGetSdsValueRef(e);
@@ -242,7 +247,7 @@ static void entrySetValueSds(entry *e, sds value) {
 
 /* Returns the address of the entry allocation. */
 static void *entryGetAllocPtr(const entry *entry) {
-    char *buf = sdsAllocPtr(entryGetField(entry));
+    char *buf = sdsAllocPtr((sds)entry);
     if (entryHasValuePtr(entry)) buf -= sizeof(void *);
     if (entryHasExpiry(entry)) buf -= sizeof(mstime_t);
     return buf;
@@ -296,7 +301,7 @@ void entryFree(entry *entry) {
     zfree(entryGetAllocPtr(entry));
 }
 
-static inline size_t entryReqSize(sds *value,
+static inline size_t entryReqSize(bool share, sds *value,
                                   size_t field_len,
                                   size_t value_len,
                                   mstime_t expiry,
@@ -316,7 +321,7 @@ static inline size_t entryReqSize(sds *value,
     bool embed_value = false;
     if (value_len != SIZE_MAX) {
         bool fits = alloc_size + embedded_value_alloc_size <= EMBED_VALUE_MAX_ALLOC_SIZE;
-        if (fits && unlikely(intern_state.enabled) && value && *value) {
+        if (share && fits && value && *value) {
             *value = internOfferInline(*value);
             fits = !sdsIsShared(*value);
         }
@@ -361,7 +366,7 @@ static inline size_t entryReqSize(sds *value,
 
 /* Serialize the content of the entry into an allocated buffer buf.
  * Note that this function will take ownership of the value so user should not assume it is valid after this call. */
-static entry *entryConstruct(size_t alloc_size,
+static entry *entryConstruct(bool share, size_t alloc_size,
                              const_sds field,
                              sds sds_value,
                              stringRef *stringref_value,
@@ -385,7 +390,7 @@ static entry *entryConstruct(size_t alloc_size,
     /* Set the value if exists */
     if (!embed_value) {
         /* The value is not embedded, the value pointer is written before the field data. */
-        sds_value = internAdmit(sds_value);
+        if (share) sds_value = internOffer(sds_value);
         *(void **)buf = sds_value ? (void *)sds_value : (void *)stringref_value;
         buf += sizeof(void *);
         buf_size -= sizeof(void *);
@@ -400,18 +405,18 @@ static entry *entryConstruct(size_t alloc_size,
     entry *new_entry = (entry *)sdswrite(buf, embedded_field_sds_size, embedded_field_sds_type, field, sdslen(field));
 
     /* Field sds aux bits are zero, which we use for this entry encoding. */
-    sdsSetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR, embed_value ? 0 : 1);
-    sdsSetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY, expiry_size > 0 ? 1 : 0);
+    sdsSetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR, embed_value ? 0 : 1);
+    sdsSetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY, expiry_size > 0 ? 1 : 0);
 
     /* Check that the new entry was built correctly */
-    debugServerAssert(sdsGetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR) == (embed_value ? 0 : 1));
-    debugServerAssert(sdsGetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY) == (expiry_size > 0 ? 1 : 0));
+    debugServerAssert(sdsGetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR) == (embed_value ? 0 : 1));
+    debugServerAssert(sdsGetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY) == (expiry_size > 0 ? 1 : 0));
     return new_entry;
 }
 
 /* Takes ownership of value. does not take ownership of field */
-entry *entryCreate(const_sds field, sds value, mstime_t expiry) {
-    if (unlikely(intern_state.enabled)) {
+static inline __attribute__((always_inline)) entry *entryCreateImpl(const_sds field, sds value, mstime_t expiry, bool share) {
+    if (share) {
         entry *symbol = entryTrySymbol(field, value, expiry);
         if (symbol) return symbol;
     }
@@ -419,8 +424,16 @@ entry *entryCreate(const_sds field, sds value, mstime_t expiry) {
     int embedded_field_sds_type;
     size_t expiry_size, embedded_value_sds_size, embedded_field_sds_size;
     size_t value_len = value ? sdslen(value) : SIZE_MAX;
-    size_t alloc_size = entryReqSize(&value, sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_sds_size, &expiry_size, &embedded_value_sds_size);
-    return entryConstruct(alloc_size, field, value, NULL, expiry, embed_value, embedded_field_sds_type, expiry_size, embedded_value_sds_size, embedded_field_sds_size);
+    size_t alloc_size = entryReqSize(share, &value, sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_sds_size, &expiry_size, &embedded_value_sds_size);
+    return entryConstruct(share, alloc_size, field, value, NULL, expiry, embed_value, embedded_field_sds_type, expiry_size, embedded_value_sds_size, embedded_field_sds_size);
+}
+
+entry *entryCreatePlain(const_sds field, sds value, mstime_t expiry) {
+    return entryCreateImpl(field, value, expiry, false);
+}
+
+entry *entryCreate(const_sds field, sds value, mstime_t expiry) {
+    return entryCreateImpl(field, value, expiry, intern_state.enabled);
 }
 
 /* A volatile entry is also referenced by the expiry index. Module-owned
@@ -490,10 +503,10 @@ entry *entryUpdateAsStringRef(entry *e, const char *buf, size_t len, mstime_t ex
 
     size_t expiry_size = 0;
     if (expiry != EXPIRY_NONE) expiry_size = sizeof(expiry);
-    entry *new_entry = entryConstruct(alloc_size, field, NULL, value, expiry, false, SDS_TYPE_8, expiry_size, sizeof(value), field_size);
+    entry *new_entry = entryConstruct(false, alloc_size, field, NULL, value, expiry, false, SDS_TYPE_8, expiry_size, sizeof(value), field_size);
     entryFree(e);
 
-    sdsSetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF, 1);
+    sdsSetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_STRING_REF, 1);
     return new_entry;
 }
 
@@ -501,10 +514,11 @@ entry *entryUpdateAsStringRef(entry *e, const char *buf, size_t len, mstime_t ex
  * In case the provided value is NULL, will use the existing value.
  * Note that the value ownership is moved to this function and the caller should assume the
  * value is no longer usable after calling this function. */
-entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
-    sds field = entryGetField(e);
+static inline __attribute__((always_inline)) entry *entryUpdateImpl(entry *e, sds value, mstime_t expiry, bool aware) {
+    bool share = aware && intern_state.enabled;
+    sds field = aware ? entryGetField(e) : (sds)e;
     entry *new_entry = NULL;
-    if (entryHasSymbolField(e)) {
+    if (aware && entryHasSymbolField(e)) {
         size_t len;
         char *bytes = entryGetValue(e, &len);
         if (value && expiry == EXPIRY_NONE && sdslen(value) == len && memcmp(bytes, value, len) == 0) {
@@ -519,7 +533,7 @@ entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
         entryFree(e);
         return new_entry;
     }
-    if (unlikely(intern_state.enabled)) {
+    if (share) {
         new_entry = entryTrySymbol(field, value, expiry);
         if (new_entry) {
             entryFree(e);
@@ -546,7 +560,7 @@ entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
     bool embed_value = false;
     int embedded_field_sds_type;
     size_t expiry_size, embedded_value_size, embedded_field_size;
-    size_t required_entry_size = entryReqSize(update_value ? &value : NULL, sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_size, &expiry_size, &embedded_value_size);
+    size_t required_entry_size = entryReqSize(share, update_value ? &value : NULL, sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_size, &expiry_size, &embedded_value_size);
     size_t current_embedded_allocation_size = entryHasEmbeddedValue(e) ? entryMemUsage(e) : 0;
 
     bool expiry_add_remove = update_expiry && (curr_expiration_time == EXPIRY_NONE || expiry == EXPIRY_NONE); // In case we are toggling expiration
@@ -583,7 +597,7 @@ entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
                 sdswrite(sdsAllocPtr(old_value), value_size, SDS_TYPE_8, value, sdslen(value));
                 sdsfree(value);
             } else {
-                entrySetValueSds(e, value);
+                entrySetValueSds(e, value, share);
             }
         }
         new_entry = e;
@@ -601,14 +615,22 @@ entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
             }
         }
         /* allocate the buffer for a new entry */
-        new_entry = entryConstruct(required_entry_size, field, value, NULL, expiry, embed_value, embedded_field_sds_type, expiry_size, embedded_value_size, embedded_field_size);
+        new_entry = entryConstruct(share, required_entry_size, field, value, NULL, expiry, embed_value, embedded_field_sds_type, expiry_size, embedded_value_size, embedded_field_size);
         entryFree(e);
     }
     /* Check that the new entry was built correctly */
-    debugServerAssert(sdsGetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR) == (embed_value ? 0 : 1));
-    debugServerAssert(sdsGetAuxBit(entryGetField(new_entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY) == (expiry_size > 0 ? 1 : 0));
+    debugServerAssert(sdsGetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR) == (embed_value ? 0 : 1));
+    debugServerAssert(sdsGetAuxBit((sds)new_entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY) == (expiry_size > 0 ? 1 : 0));
     serverAssert(new_entry);
     return new_entry;
+}
+
+entry *entryUpdatePlain(entry *e, sds value, mstime_t expiry) {
+    return entryUpdateImpl(e, value, expiry, false);
+}
+
+entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
+    return entryUpdateImpl(e, value, expiry, true);
 }
 
 /* Returns memory usage of an entry, including all allocations owned by

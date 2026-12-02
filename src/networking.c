@@ -156,12 +156,7 @@ static int clientMatchesIpFilter(client *c, sds ip);
 static int clientMatchesCapaFilter(client *c, sds capa_filter);
 static void freeClientFilter(clientFilter *filter);
 static bool consumeCommandQueue(client *c);
-static int parseMultibulk(client *c,
-                          int *argc,
-                          robj ***argv,
-                          int *argv_len,
-                          size_t *argv_len_sum,
-                          unsigned long long *net_input_bytes_curr_cmd);
+
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
 _Thread_local sds thread_shared_qb = NULL;
@@ -1576,7 +1571,7 @@ void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
 
 /* Encode one bulk string in caller-provided space for len + LONG_STR_SIZE + 5
  * bytes. Several strings may be accumulated before routing the reply. */
-size_t formatBulkReply(char *buf, const void *p, size_t len) {
+static inline __attribute__((always_inline)) size_t formatBulkReplyInline(char *buf, const void *p, size_t len) {
     char *dst = buf;
     if (len < OBJ_SHARED_BULKHDR_LEN) {
         size_t hdr_len = OBJ_SHARED_HDR_STRLEN(len);
@@ -1595,12 +1590,16 @@ size_t formatBulkReply(char *buf, const void *p, size_t len) {
     return dst - buf;
 }
 
+size_t formatBulkReply(char *buf, const void *p, size_t len) {
+    return formatBulkReplyInline(buf, p, len);
+}
+
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
     client *c = (client *)wpc;
     if (len <= BULK_REPLY_FUSE_LIMIT) {
         /* Keep reply routing and accounting in _addReplyToBufferOrList(). */
         char buf[LONG_STR_SIZE + 3 + BULK_REPLY_FUSE_LIMIT + 2];
-        size_t bytes = formatBulkReply(buf, p, len);
+        size_t bytes = formatBulkReplyInline(buf, p, len);
         _addReplyToBufferOrList(c, buf, bytes);
         return;
     }
@@ -2173,9 +2172,6 @@ void freeClientArgv(client *c) {
         goto clear;
     }
 
-    /* Arguments are shared only from the hot cache; skip the check while it is
-     * empty. A skipped one is released by the thread that frees it. */
-    if (unlikely(internParseReady())) internReleaseSharedArgs(c->argc, c->argv);
     /* If original_argv exists, 'c->argv' was allocated by the main thread,
      * so it's more efficient to free it directly here rather than offloading to IO threads */
     if (c->original_argv || tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_ERR) {
@@ -3941,11 +3937,11 @@ void unprotectClient(client *c) {
     }
 }
 
-/* Like parseMultibulkBuffer(), but for the inline protocol instead of RESP,
+/* Like parseMultibulkBatch(), but for the inline protocol instead of RESP,
  * this function consumes the client query buffer and creates a command ready
  * to be executed inside the client structure.
  * Sets the client read_flags to indicate the parsing outcome. */
-void parseInlineBuffer(client *c) {
+static void parseInlineBuffer(client *c, bool share) {
     char *newline;
     int argc, j, linefeed_chars = 1;
     sds *argv;
@@ -4010,15 +4006,14 @@ void parseInlineBuffer(client *c) {
         c->argv_len_sum = 0;
     }
 
-    /* The cache may warm on another thread while parsing. A missed share is harmless. */
-    bool share_args = internParseReady();
-    /* Create an Object for all arguments. */
-    for (c->argc = 0, j = 0; j < argc; j++) {
-        /* Strings returned from sdssplitargs() may have unused capacity that we can trim. */
-        argv[j] = sdsRemoveFreeSpace(argv[j], 1);
-        c->argv_len_sum += sdslen(argv[j]);
-        c->argv[c->argc] = unlikely(share_args) ? internParseInline(c, argv, j) : createObject(OBJ_STRING, argv[j]);
-        c->argc++;
+    if (share && argc && internIOShares(argv[0], sdslen(argv[0]))) {
+        internParseInlineArgs(c, argv, argc);
+    } else {
+        for (c->argc = 0, j = 0; j < argc; j++) {
+            argv[j] = sdsRemoveFreeSpace(argv[j], 1);
+            c->argv_len_sum += sdslen(argv[j]);
+            c->argv[c->argc++] = createObject(OBJ_STRING, argv[j]);
+        }
     }
     zfree(argv);
 
@@ -4080,56 +4075,6 @@ static void setProtocolError(const char *errstr, client *c) {
     c->flag.protocol_error = 1;
 }
 
-/* Process the query buffer for client 'c', setting up the client argument
- * vector for command execution and parses additional commands into a queue.
- * Sets the client's read_flags to indicate the parsing outcome.
- *
- * This function is called if processInputBuffer() detects that the next
- * command is in RESP format, so the first byte in the command is found
- * to be '*'. Otherwise, for inline commands parseInlineBuffer() is called. */
-void parseMultibulkBuffer(client *c) {
-    int flag = parseMultibulk(c, &c->argc, &c->argv, &c->argv_len,
-                              &c->argv_len_sum, &c->net_input_bytes_curr_cmd);
-    c->read_flags |= flag;
-
-    /* Record qb_pos for commandProcessed(). Written unconditionally because a
-     * client may become replicated mid-command (e.g. CLUSTER SYNCSLOTS ESTABLISH
-     * installs slot_migration_job inside its own handler). */
-    if (c->read_flags & READ_FLAGS_PARSING_COMPLETED) c->qb_applied = c->qb_pos;
-
-    if (c->read_flags & READ_FLAGS_AUTH_REQUIRED) {
-        /* Execute client's AUTH command before parsing more, because it affects
-         * parser limits for max allowed bulk and multibulk lengths. */
-        return;
-    }
-
-    /* Try parsing pipelined commands. */
-    cmdQueue *queue = &c->cmd_queue;
-    serverAssert(queue->len == 0);
-    while ((flag & READ_FLAGS_PARSING_COMPLETED) &&
-           sdslen(c->querybuf) > c->qb_pos &&
-           c->querybuf[c->qb_pos] == '*') {
-        c->reqtype = PROTO_REQ_MULTIBULK;
-        /* Push a new parser state to the command queue */
-        if (queue->len == queue->cap) {
-            if (queue->cap == 0) {
-                queue->cap = COMMAND_QUEUE_MIN_CAPACITY;
-            } else if (queue->cap <= 512) {
-                queue->cap *= 2;
-            } else {
-                break; /* Limit the length of the command queue. */
-            }
-            queue->cmds = zrealloc(queue->cmds, queue->cap * sizeof(parsedCommand));
-        }
-        parsedCommand *p = &queue->cmds[queue->len++];
-        memset(p, 0, sizeof(*p));
-        flag = parseMultibulk(c, &p->argc, &p->argv, &p->argv_len,
-                              &p->argv_len_sum, &p->input_bytes);
-        p->read_flags = flag;
-        p->slot = -1;
-    }
-}
-
 /* Incremental parsing of a command in the client's query buffer.
  *
  * Parser state related to the input buffer are per client and stored in the
@@ -4144,12 +4089,13 @@ void parseMultibulkBuffer(client *c) {
  * command. If non-zero is returned, the returned value is a read flag, either
  * READ_FLAGS_PARSING_COMPLETED on success or one of the READ_FLAGS_ERROR_(...)
  * values on parse error. */
-static int parseMultibulk(client *c,
+static inline __attribute__((always_inline)) int parseMultibulkImpl(client *c,
                           int *argc,
                           robj ***argv,
                           int *argv_len,
                           size_t *argv_len_sum,
-                          unsigned long long *net_input_bytes_curr_cmd) {
+                          unsigned long long *net_input_bytes_curr_cmd,
+                          bool share_args) {
     char *newline = NULL;
     int ok;
     long long ll;
@@ -4238,7 +4184,8 @@ static int parseMultibulk(client *c,
     }
 
     serverAssertWithInfo(c, NULL, c->multibulklen > 0);
-    bool share_args = internParseReady();
+    bool share_command = share_args && *argc && internBulkCommand((*argv)[0]);
+    int shared_flags = 0;
     while (c->multibulklen) {
         /* Read bulk length if unknown */
         if (c->bulklen == -1) {
@@ -4337,12 +4284,12 @@ static int parseMultibulk(client *c,
                 c->querybuf = sdsnewlen(SDS_NOINIT, c->bulklen + 2);
                 sdsclear(c->querybuf);
             } else {
-                robj *arg = unlikely(share_args) ? internParseBulk(c, *argv, *argc)
-                                                         : createStringObject(c->querybuf + c->qb_pos, c->bulklen);
-                (*argv)[(*argc)++] = arg;
+                (*argv)[(*argc)++] = share_command ? internParseBulk(c, &shared_flags)
+                                                   : createStringObject(c->querybuf + c->qb_pos, c->bulklen);
                 *argv_len_sum += c->bulklen;
                 c->qb_pos += c->bulklen + 2;
             }
+            if (share_args && *argc == 1) share_command = internBulkCommand((*argv)[0]);
             c->bulklen = -1;
             c->multibulklen--;
         }
@@ -4353,9 +4300,81 @@ static int parseMultibulk(client *c,
         /* Per-slot network bytes-in calculation, 3rd and 4th components. */
         *net_input_bytes_curr_cmd += (*argv_len_sum + (*argc * 2));
         c->reqtype = 0;
-        return READ_FLAGS_PARSING_COMPLETED;
+        return READ_FLAGS_PARSING_COMPLETED | shared_flags;
     }
-    return 0;
+    return shared_flags;
+}
+
+static int parseMultibulk(client *c,
+                          int *argc,
+                          robj ***argv,
+                          int *argv_len,
+                          size_t *argv_len_sum,
+                          unsigned long long *net_input_bytes_curr_cmd) {
+    return parseMultibulkImpl(c, argc, argv, argv_len, argv_len_sum, net_input_bytes_curr_cmd, false);
+}
+
+static __attribute__((noinline, cold)) int parseSharedMultibulk(client *c,
+                          int *argc,
+                          robj ***argv,
+                          int *argv_len,
+                          size_t *argv_len_sum,
+                          unsigned long long *net_input_bytes_curr_cmd) {
+    return parseMultibulkImpl(c, argc, argv, argv_len, argv_len_sum, net_input_bytes_curr_cmd, true);
+}
+
+/* Process the query buffer for client 'c', setting up the client argument
+ * vector for command execution and parses additional commands into a queue.
+ * Sets the client's read_flags to indicate the parsing outcome.
+ *
+ * This function is called if processInputBuffer() detects that the next
+ * command is in RESP format, so the first byte in the command is found
+ * to be '*'. Otherwise, for inline commands parseInlineBuffer() is called. */
+static inline __attribute__((always_inline)) void parseMultibulkBatch(client *c, bool share) {
+    int flag = (share ? parseSharedMultibulk : parseMultibulk)(c, &c->argc, &c->argv, &c->argv_len,
+                              &c->argv_len_sum, &c->net_input_bytes_curr_cmd);
+    c->read_flags |= flag;
+
+    /* Record qb_pos for commandProcessed(). Written unconditionally because a
+     * client may become replicated mid-command (e.g. CLUSTER SYNCSLOTS ESTABLISH
+     * installs slot_migration_job inside its own handler). */
+    if (c->read_flags & READ_FLAGS_PARSING_COMPLETED) c->qb_applied = c->qb_pos;
+
+    if (c->read_flags & READ_FLAGS_AUTH_REQUIRED) {
+        /* Execute client's AUTH command before parsing more, because it affects
+         * parser limits for max allowed bulk and multibulk lengths. */
+        return;
+    }
+
+    /* Try parsing pipelined commands. */
+    cmdQueue *queue = &c->cmd_queue;
+    serverAssert(queue->len == 0);
+    while ((flag & READ_FLAGS_PARSING_COMPLETED) &&
+           sdslen(c->querybuf) > c->qb_pos &&
+           c->querybuf[c->qb_pos] == '*') {
+        c->reqtype = share ? PROTO_REQ_MULTIBULK | PROTO_REQ_SHARED : PROTO_REQ_MULTIBULK;
+        /* Push a new parser state to the command queue */
+        if (queue->len == queue->cap) {
+            if (queue->cap == 0) {
+                queue->cap = COMMAND_QUEUE_MIN_CAPACITY;
+            } else if (queue->cap <= 512) {
+                queue->cap *= 2;
+            } else {
+                break; /* Limit the length of the command queue. */
+            }
+            queue->cmds = zrealloc(queue->cmds, queue->cap * sizeof(parsedCommand));
+        }
+        parsedCommand *p = &queue->cmds[queue->len++];
+        memset(p, 0, sizeof(*p));
+        flag = (share ? parseSharedMultibulk : parseMultibulk)(c, &p->argc, &p->argv, &p->argv_len,
+                              &p->argv_len_sum, &p->input_bytes);
+        p->read_flags = flag;
+        p->slot = -1;
+    }
+}
+
+static __attribute__((noinline, cold)) void parseSharedMultibulkBatch(client *c) {
+    parseMultibulkBatch(c, true);
 }
 
 /* Perform necessary tasks after a command was executed:
@@ -4514,17 +4533,18 @@ void parseInputBuffer(client *c) {
 
     /* Determine request type when unknown. */
     if (!c->reqtype) {
-        if (c->querybuf[c->qb_pos] == '*') {
-            c->reqtype = PROTO_REQ_MULTIBULK;
-        } else {
-            c->reqtype = PROTO_REQ_INLINE;
-        }
+        int protocol = c->querybuf[c->qb_pos] == '*' ? PROTO_REQ_MULTIBULK : PROTO_REQ_INLINE;
+        c->reqtype = protocol | __atomic_load_n(&intern_state.parse_mode, __ATOMIC_RELAXED);
     }
 
-    if (c->reqtype == PROTO_REQ_INLINE) {
-        parseInlineBuffer(c);
-    } else if (c->reqtype == PROTO_REQ_MULTIBULK) {
-        parseMultibulkBuffer(c);
+    if (c->reqtype == PROTO_REQ_MULTIBULK) {
+        parseMultibulkBatch(c, false);
+    } else if (c->reqtype == PROTO_REQ_INLINE) {
+        parseInlineBuffer(c, false);
+    } else if (c->reqtype == (PROTO_REQ_MULTIBULK | PROTO_REQ_SHARED)) {
+        parseSharedMultibulkBatch(c);
+    } else if (c->reqtype == (PROTO_REQ_INLINE | PROTO_REQ_SHARED)) {
+        parseInlineBuffer(c, true);
     } else {
         serverPanic("Unknown request type");
     }
@@ -4804,10 +4824,10 @@ static bool readToQueryBuf(client *c) {
      * that is large enough, try to maximize the probability that the query
      * buffer contains exactly the SDS string representing the object, even
      * at the risk of requiring more read(2) calls. This way the function
-     * parseMultibulkBuffer() can avoid copying buffers to create the
+     * parseMultibulkBatch() can avoid copying buffers to create the
      * robj representing the argument. */
 
-    if (c->reqtype == PROTO_REQ_MULTIBULK && c->multibulklen && c->bulklen != -1 && c->bulklen >= PROTO_MBULK_BIG_ARG) {
+    if ((c->reqtype & ~PROTO_REQ_SHARED) == PROTO_REQ_MULTIBULK && c->multibulklen && c->bulklen != -1 && c->bulklen >= PROTO_MBULK_BIG_ARG) {
         ssize_t remaining = (size_t)(c->bulklen + 2) - (qblen - c->qb_pos);
         big_arg = 1;
 

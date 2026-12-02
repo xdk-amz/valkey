@@ -764,22 +764,20 @@ size_t hashHashtableTypeMetadataSize(void) {
 
 extern bool hashHashtableTypeValidate(hashtable *ht, void *entry);
 
-hashtableType hashHashtableType = {
-    .hashFunction = sdsHashConfigurableSeed,
-    .entryGetKey = hashHashtableTypeGetKey,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = hashHashtableTypeDestructor,
-    .getMetadataSize = hashHashtableTypeMetadataSize,
+/* Each row is an ignore-expiry / validate-expiry pair. Native entries are
+ * their own lookup keys. A table switches rows before its first symbol store. */
+#define HASH_TYPE(getkey, validate) {                          \
+    .hashFunction = sdsHashConfigurableSeed,                   \
+    .entryGetKey = (getkey), .keyCompare = dictSdsKeyCompare,   \
+    .entryDestructor = hashHashtableTypeDestructor,            \
+    .getMetadataSize = hashHashtableTypeMetadataSize,          \
+    .validateEntry = (validate),                               \
+}
+hashtableType hashTableTypes[2][2] = {
+    {HASH_TYPE(NULL, NULL), HASH_TYPE(NULL, hashHashtableTypeValidate)},
+    {HASH_TYPE(hashHashtableTypeGetKey, NULL), HASH_TYPE(hashHashtableTypeGetKey, hashHashtableTypeValidate)},
 };
-
-hashtableType hashWithVolatileItemsHashtableType = {
-    .hashFunction = sdsHashConfigurableSeed,
-    .entryGetKey = hashHashtableTypeGetKey,
-    .keyCompare = dictSdsKeyCompare,
-    .entryDestructor = hashHashtableTypeDestructor,
-    .getMetadataSize = hashHashtableTypeMetadataSize,
-    .validateEntry = hashHashtableTypeValidate,
-};
+#undef HASH_TYPE
 
 /* Hashtable type without destructor */
 hashtableType sdsReplyHashtableType = {
@@ -1986,7 +1984,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* We should handle pending reads clients ASAP after event loop. */
     int io_responses = processIOThreadsResponses();
     /* Apply the releases of shared strings that other threads queued. */
-    if (unlikely(intern_state.active)) internBeforeSleep();
+    int intern_pending = unlikely(intern_state.active) && internBeforeSleep();
     if (io_responses > 0) server.el_iteration_active = true;
 
     /* Handle pending data(typical TLS). (must be done before flushAppendOnlyFile) */
@@ -1996,7 +1994,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* If any connection type(typical TLS) still has pending unread data don't sleep at all. */
     int dont_sleep = connTypeHasPendingData();
     /* Queued releases are applied a slice per iteration; keep polling until done. */
-    if (unlikely(intern_state.active) && internDrainPending()) dont_sleep = 1;
+    dont_sleep |= intern_pending;
     if (processPendingReplStreamDecode()) {
         server.el_iteration_active = true;
         if (replStreamHasPendingDecode()) dont_sleep = 1;

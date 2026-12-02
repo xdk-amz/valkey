@@ -944,3 +944,71 @@ sds internIdSetInfo(sds info) {
                         records, memberships, page_count, record_bytes, index_bytes,
                         directory_slots, membership_slots);
 }
+
+static int internSetAddSingle(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) {
+    char buf[LONG_STR_SIZE];
+    if (!str) {
+        if (set->encoding == OBJ_ENCODING_INTSET) return setTypeAddNative(set, NULL, 0, llval, 0, intern_state.enabled);
+        len = ll2string(buf, sizeof(buf), llval);
+        str = buf;
+        str_is_sds = 0;
+    }
+    if (set->encoding == OBJ_ENCODING_LISTPACK && intern_state.enabled &&
+        len <= INTERN_PACK_MAX_STRING && len <= server.set_max_listpack_value &&
+        server.set_max_listpack_entries) {
+        if (!lpFirst(objectGetVal(set)))
+            set->encoding = OBJ_ENCODING_INTERNPACK;
+        else
+            internPackTryEncode(set);
+    }
+    if (set->encoding == OBJ_ENCODING_INTERNPACK) {
+        size_t limit = min(INTERN_PACK_MAX_ITEMS, server.set_max_listpack_entries);
+        if (limit && !internPackExceeds(set, limit - 1) &&
+            len <= INTERN_PACK_MAX_STRING && len <= server.set_max_listpack_value) {
+            return !internPackSet(set, str, len, NULL);
+        }
+        internPackMaterialize(set);
+    }
+    if (set->encoding == OBJ_ENCODING_HASHTABLE && intern_state.enabled && intern_is_main && !server.in_fork_child && len <= INTERN_MEMBER_MAX)
+        internSetWrap(set);
+    if (set->encoding == OBJ_ENCODING_INTERNSET) return internIdSetAdd(set, str, len, str_is_sds);
+    serverAssert(set->encoding == OBJ_ENCODING_INTSET || set->encoding == OBJ_ENCODING_LISTPACK || set->encoding == OBJ_ENCODING_HASHTABLE);
+    return setTypeAddNative(set, str, len, llval, str_is_sds, intern_state.enabled);
+}
+
+int internSetAdd(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) {
+    if (unlikely(intern_state.enabled)) internPartsTryStart(set);
+    if (set->encoding != OBJ_ENCODING_INTERNPARTS) return internSetAddSingle(set, str, len, llval, str_is_sds);
+    char buf[LONG_STR_SIZE];
+    if (!str) {
+        len = ll2string(buf, sizeof(buf), llval);
+        str = buf;
+        str_is_sds = 0;
+    }
+    internPartsStep(set);
+    if (internPartsFind(set, str, len)) return 0;
+    if (internPartsLength(set) >= server.set_max_listpack_entries || len > server.set_max_listpack_value ||
+        !internPartsSafeToAdd(set, len)) {
+        setTypeConvert(set, OBJ_ENCODING_HASHTABLE);
+        return internSetAddSingle(set, str, len, llval, str_is_sds);
+    }
+    internPart *p = internPartsAppend(set);
+    int ret = internSetAddSingle(p->object, str, len, llval, str_is_sds);
+    internPartsRefresh(set, p);
+    internPartsCount(set, p, ret);
+    return ret;
+}
+
+int internSetAddArgs(robj *set, robj **argv, int argc) {
+    int added = 0;
+    for (int i = 0; i < argc; i++) {
+        sds member = objectGetVal(argv[i]);
+        added += internSetAdd(set, member, sdslen(member), 0, 1);
+    }
+    return added;
+}
+
+void internSetCopyMembers(hashtable *ht, setTypeIterator *si) {
+    sds element;
+    while ((element = setTypeNextObject(si)) != NULL) serverAssert(hashtableAdd(ht, internOffer(element)));
+}

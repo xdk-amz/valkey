@@ -52,6 +52,7 @@ typedef struct internState {
         size_t hits, hot_hits, promotions, sampled, deferred;
     } stats;
     uint64_t hot_used[INTERN_HOT_SLOTS / 64]; /* hot cache slots in use */
+    int parse_mode;                          /* atomically published when the cache warms or empties */
     uint32_t hot_count;                       /* hot cache slots in use; written on main only */
 } internState;
 
@@ -122,7 +123,6 @@ int internApplyConfig(const char **err);
 int internApplyConverge(const char **err);
 void internWalkKeyspaceChanged(void);
 void internWalkReclaimTable(struct hashtable *table);
-void internRampInitDb(struct serverDb *db);
 bool internAllowLiveMiss(void);
 int64_t internWalkCredit(int64_t credit, uint64_t elapsed, unsigned rate);
 bool internSliceExpired(void);
@@ -192,26 +192,12 @@ INTERN_COLD sds internDupSds(const_sds s);
  * references when it collects the read with internReadCollected(). */
 typedef struct internPending internPending;
 extern __thread int intern_is_main;
-/* Arguments are shared only from the hot cache, which stays empty while
- * interning is off, so the parser and the argv release test only this. */
-static inline int internParseReady(void) {
-    return __atomic_load_n(&intern_state.hot_count, __ATOMIC_RELAXED) != 0;
-}
-/* parseMultibulk() calls this for argument `argc`, the c->bulklen bytes at
- * c->querybuf + c->qb_pos, once internParseReady(): returns the argument as a
- * shared string object, or as a new string object when it is not shared. */
+/* The RESP parser selects its loop once per batch, then resolves the command
+ * name once when it becomes available (also when resuming a partial argv). */
 struct client;
-INTERN_COLD struct serverObject *internParseBulk(struct client *c, struct serverObject **argv, int argc);
-/* parseInlineBuffer() calls this for argv[j] once internParseReady(): returns
- * the argument object. It takes over argv[j], and frees it when the argument
- * is shared. */
-INTERN_COLD struct serverObject *internParseInline(struct client *c, sds *argv, int j);
-/* freeClientArgv() calls this once internParseReady(), before it frees the
- * arguments or hands them to an IO thread: it releases the shared strings that
- * arguments shared at parse time point at, and clears those arguments. Their
- * headers are in cache here, while an IO thread would have to send each
- * release back to the main thread. */
-INTERN_COLD void internReleaseSharedArgs(int argc, struct serverObject **argv);
+INTERN_COLD bool internBulkCommand(struct serverObject *command);
+INTERN_COLD struct serverObject *internParseBulk(struct client *c, int *flags);
+INTERN_COLD void internParseInlineArgs(struct client *c, sds *argv, int argc);
 void internFreePending(internPending *pending);
 /* Outside dataset loading, request parsing shares only arguments of these
  * commands: SET, SETEX, PSETEX, SETNX, GETSET, MSET, MSETNX, HSET, HSETNX,
@@ -257,7 +243,7 @@ void internEpochTick(void);
 
 /* beforeSleep() calls this once interning has been on: applies the releases
  * other threads queued and advances the read epochs. */
-INTERN_COLD void internBeforeSleep(void);
+INTERN_COLD int internBeforeSleep(void);
 
 /* Bio jobs that free keyspace data run between these two calls, so their
  * releases are coalesced into one message for the main thread. */

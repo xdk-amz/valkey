@@ -224,8 +224,6 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
         debugServerAssertWithInfo(NULL, key, kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key)) == NULL);
     }
 
-    if (unlikely(intern_state.enabled && db->intern_generation != intern_state.generation)) internRampInitDb(db);
-
     /* Not existing. Convert val to valkey object and insert. */
     robj *val = *valref;
     val = objectSetKeyAndExpire(val, objectGetVal(key), -1);
@@ -429,54 +427,6 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
     dbSetValue(db, key, valref, 0, NULL);
 }
 
-/* Replacing the keyed allocation releases the space used by an embedded
- * first copy. Keep the DB and expiry tables pointing to the same owner. */
-static void dbInternStringAt(serverDb *db, robj **valref, void **location) {
-    robj *old = *valref;
-    /* A queued command may have parsed a hot hit before CONFIG disabled
-     * sharing. Its new database owner must receive private bytes. */
-    if (!intern_state.enabled) {
-        if (old->type == OBJ_STRING && old->encoding == OBJ_ENCODING_RAW && sdsIsShared(objectGetVal(old)))
-            internUnshareStringObject(old);
-        return;
-    }
-    sds name = objectGetKey(old);
-    void **expiry = NULL;
-    if (location && objectGetExpire(old) != EXPIRY_NONE) {
-        int slot = getKVStoreIndexForKey(name);
-        expiry = hashtableFindRefNoRehash(kvstoreGetHashtable(db->expires, slot), name);
-        if (!expiry) return; /* An unusually long chain can keep its private owner. */
-        serverAssert(*expiry == old);
-    }
-    sds shared = internOfferStoredString(db, old);
-    if (!shared) return;
-    robj *val = createObject(OBJ_STRING, shared);
-    val = objectSetKeyAndExpire(val, objectGetKey(old), objectGetExpire(old));
-    objectSetLRU(val, objectGetLRU(old));
-    objectCopyMetadata(val, old);
-    bgIteration_updateDbEntryPtr(old, val);
-    int slot = getKVStoreIndexForKey(name);
-    void **ref = location ? location : kvstoreHashtableFindRef(db->keys, slot, name);
-    serverAssert(ref && *ref == old);
-    *ref = val;
-    if (objectGetExpire(old) != EXPIRY_NONE) {
-        ref = location ? expiry : kvstoreHashtableFindRef(db->expires, slot, name);
-        serverAssert(ref && *ref == old);
-        *ref = val;
-    }
-    *valref = val;
-    decrRefCount(old);
-}
-
-void dbInternStoredString(serverDb *db, robj **valref) {
-    dbInternStringAt(db, valref, NULL);
-}
-
-void dbInternResidentString(serverDb *db, void **location) {
-    robj *val = *location;
-    dbInternStringAt(db, &val, location);
-}
-
 /* High level Set operation. This function can be used in order to set
  * a key, whatever it was existing or not, to a new object.
  *
@@ -492,7 +442,7 @@ void dbInternResidentString(serverDb *db, void **location) {
  * All the new keys in the database should be created via this interface.
  * The client 'c' argument may be set to NULL if the operation is performed
  * in a context where there is no clear client performing the operation. */
-void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+static inline __attribute__((always_inline)) void setKeyImpl(client *c, serverDb *db, robj *key, robj **valref, int flags, bool aware) {
     int keyfound = 0;
 
     if (flags & SETKEY_ALREADY_EXIST)
@@ -509,10 +459,24 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
     } else {
         dbSetValue(db, key, valref, 1, NULL);
     }
-    if (unlikely(intern_state.active)) dbInternStoredString(db, valref);
+    if (aware && unlikely(intern_state.active)) dbInternStoredString(db, valref);
     bgIteration_dbEntryModified(*valref);
     if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
+}
+
+void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+    setKeyImpl(c, db, key, valref, flags, true);
+}
+
+static void setKeyPlain(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+    setKeyImpl(c, db, key, valref, flags, false);
+}
+
+/* Module notifications can run a nested command between stores. In that
+ * case consult the current mode again when each new DB owner is installed. */
+dbSetKeyFunc *dbBatchSetter(void) {
+    return intern_state.active || moduleCount() ? setKey : setKeyPlain;
 }
 
 /* Return a random key, in form of an Object.

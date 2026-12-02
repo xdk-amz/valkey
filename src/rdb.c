@@ -501,7 +501,7 @@ void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr) {
     }
 
     /* Allocate our target according to the uncompressed size. */
-    intern = intern_load_ready && (flags & RDB_LOAD_INTERN) && !plain && internLoadWants(len, sds);
+    intern = (flags & RDB_LOAD_INTERN) && !plain && internLoadWants(len, sds);
     if (plain) {
         val = ztrymalloc(len);
     } else if (intern) {
@@ -642,7 +642,7 @@ void *rdbGenericLoadStringObject(rio *rdb, int flags, size_t *lenptr) {
         }
     }
 
-    if (intern_load_ready && (flags & RDB_LOAD_INTERN) && !plain && internLoadWants(len, sds))
+    if ((flags & RDB_LOAD_INTERN) && !plain && internLoadWants(len, sds))
         return internLoadString(rdb, len, sds, lenptr);
 
     if (plain || sds) {
@@ -2216,6 +2216,179 @@ int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int al
     return ret;
 }
 
+static inline __attribute__((always_inline)) robj *rdbLoadSetMembers(rio *rdb, uint64_t len, bool share) {
+    robj *o;
+    /* Use a regular set when there are too many entries. */
+    size_t max_entries = server.set_max_intset_entries;
+    if (max_entries >= 1 << 30) max_entries = 1 << 30;
+    if (len > max_entries) {
+        o = createSetObject();
+        /* It's faster to expand the dict to the right size asap in order
+         * to avoid rehashing */
+        if (!share && !hashtableTryExpand(objectGetVal(o), len)) {
+            rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+            decrRefCount(o);
+            return NULL;
+        }
+    } else {
+        o = createIntsetObject();
+    }
+
+    /* Load every single element of the set */
+    size_t maxelelen = 0, sumelelen = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        long long llval;
+        sds sdsele;
+        if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
+            decrRefCount(o);
+            return NULL;
+        }
+        size_t elelen = sdslen(sdsele);
+        sumelelen += elelen;
+        if (elelen > maxelelen) maxelelen = elelen;
+
+        if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
+            /* Fetch integer value from element. */
+            if (isSdsRepresentableAsLongLong(sdsele, &llval) == C_OK) {
+                uint8_t success;
+                objectSetVal(o, intsetAdd(objectGetVal(o), llval, &success));
+                if (!success) {
+                    rdbReportCorruptRDB("Duplicate set members detected");
+                    decrRefCount(o);
+                    sdsfree(sdsele);
+                    return NULL;
+                }
+            } else if (setTypeSize(o) < server.set_max_listpack_entries &&
+                       maxelelen <= server.set_max_listpack_value && lpSafeToAdd(NULL, sumelelen)) {
+                /* We checked if it's safe to add one large element instead
+                 * of many small ones. It's OK since lpSafeToAdd doesn't
+                 * care about individual elements, only the total size. */
+                setTypeConvert(o, OBJ_ENCODING_LISTPACK);
+            } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
+                rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+                sdsfree(sdsele);
+                decrRefCount(o);
+                return NULL;
+            }
+        }
+
+        /* This will also be called when the set was just converted
+         * to a listpack encoded set. */
+        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+            if (setTypeSize(o) < server.set_max_listpack_entries && elelen <= server.set_max_listpack_value &&
+                lpSafeToAdd(objectGetVal(o), elelen)) {
+                unsigned char *p = lpFirst(objectGetVal(o));
+                if (p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0)) {
+                    rdbReportCorruptRDB("Duplicate set members detected");
+                    decrRefCount(o);
+                    sdsfree(sdsele);
+                    return NULL;
+                }
+                objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)sdsele, elelen));
+            } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
+                rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
+                sdsfree(sdsele);
+                decrRefCount(o);
+                return NULL;
+            }
+        }
+
+        /* This will also be called when the set was just converted
+         * to a regular hash table encoded set. */
+        if (share && o->encoding == OBJ_ENCODING_HASHTABLE && elelen <= INTERN_MEMBER_MAX)
+            internSetWrap(o);
+        if (share && o->encoding == OBJ_ENCODING_INTERNSET) {
+            int added = internIdSetAdd(o, sdsele, elelen, 1);
+            sdsfree(sdsele);
+            if (!added) {
+                rdbReportCorruptRDB("Duplicate set members detected");
+                decrRefCount(o);
+                return NULL;
+            }
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+            if (share) sdsele = internOffer(sdsele);
+            if (!hashtableAdd((hashtable *)objectGetVal(o), sdsele)) {
+                rdbReportCorruptRDB("Duplicate set members detected");
+                decrRefCount(o);
+                sdsfree(sdsele);
+                return NULL;
+            }
+        } else {
+            sdsfree(sdsele);
+        }
+    }
+    return o;
+}
+
+static inline __attribute__((always_inline)) int rdbLoadHashEntries(rio *rdb, robj *o, sds key, int dbid,
+                                                                   int rdbtype, int rdbflags, mstime_t now,
+                                                                   uint64_t len, bool share) {
+    sds field, value;
+    if (share) internHashAllowSymbols(objectGetVal(o));
+    /* Load remaining fields and values into the hash table */
+    while (len > 0) {
+        len--;
+        /* Load encoded strings */
+        if ((field = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
+            decrRefCount(o);
+            return C_ERR;
+        }
+        if ((value = rdbGenericLoadStringObject(rdb, share ? RDB_LOAD_SDS | RDB_LOAD_INTERN : RDB_LOAD_SDS, NULL)) == NULL) {
+            sdsfree(field);
+            decrRefCount(o);
+            return C_ERR;
+        }
+
+        /* Also load the entry expiry */
+        long long itemexpiry = EXPIRY_NONE;
+        if (rdbtype == RDB_TYPE_HASH_2) {
+            itemexpiry = rdbLoadMillisecondTime(rdb, RDB_VERSION);
+            if (itemexpiry < EXPIRY_NONE || rioGetReadError(rdb)) {
+                sdsfree(field);
+                sdsfree(value);
+                decrRefCount(o);
+                return C_ERR;
+            }
+        }
+
+        /* If this is a non-preamble RDB being loaded on the primary, and this
+         * field is already expired relative to 'now', skip it. */
+        if (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && now != 0 &&
+            itemexpiry != EXPIRY_NONE && itemexpiry < now) {
+            /* Emit HDEL to replicas. */
+            if ((rdbflags & RDBFLAGS_FEED_REPL) && server.repl_backlog) {
+                robj keyobj, fieldobj;
+                initStaticStringObject(keyobj, key);
+                initStaticStringObject(fieldobj, field);
+                robj *argv[3];
+                argv[0] = shared.hdel;
+                argv[1] = &keyobj;
+                argv[2] = &fieldobj;
+                replicationFeedReplicas(dbid, argv, 3);
+            }
+            sdsfree(field);
+            sdsfree(value);
+            continue;
+        }
+
+        /* Add pair to hash table */
+        entry *entry = share ? entryCreate(field, value, itemexpiry) : entryCreatePlain(field, value, itemexpiry);
+        sdsfree(field);
+        if (!hashtableAdd((hashtable *)objectGetVal(o), entry)) {
+            rdbReportCorruptRDB("Duplicate hash fields detected");
+            entryFree(entry);
+            decrRefCount(o);
+            return C_ERR;
+        }
+
+        if (rdbtype == RDB_TYPE_HASH_2 && itemexpiry != EXPIRY_NONE) {
+            hashTypeTrackEntry(o, entry);
+        }
+    }
+
+    return C_OK;
+}
+
 /* Load an Object of the specified type from the specified file.
  * On success a newly allocated object is returned; otherwise, NULL.
  * When the function returns NULL and if 'error' is not NULL, the
@@ -2223,14 +2396,13 @@ int lpValidateIntegrityAndDups(unsigned char *lp, size_t size, int pairs, int al
 robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rdbflags, mstime_t now) {
     robj *o = NULL, *ele, *dec;
     uint64_t len;
-    unsigned int i;
 
     /* Set default error of load object, it will be set to 0 on success. */
     if (error) *error = RDB_LOAD_ERR_OTHER;
 
     if (rdbtype == RDB_TYPE_STRING) {
         /* Read string value */
-        if ((o = rdbGenericLoadStringObject(rdb, RDB_LOAD_ENC | RDB_LOAD_INTERN, NULL)) == NULL) return NULL;
+        if ((o = rdbGenericLoadStringObject(rdb, intern_load_ready ? RDB_LOAD_ENC | RDB_LOAD_INTERN : RDB_LOAD_ENC, NULL)) == NULL) return NULL;
         o = tryObjectEncodingEx(o, 0);
     } else if (rdbtype == RDB_TYPE_LIST) {
         /* Read list value */
@@ -2257,105 +2429,8 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         if ((len = rdbLoadLen(rdb, NULL)) == RDB_LENERR) return NULL;
         if (len == 0) goto emptykey;
 
-        /* Use a regular set when there are too many entries. */
-        size_t max_entries = server.set_max_intset_entries;
-        if (max_entries >= 1 << 30) max_entries = 1 << 30;
-        if (len > max_entries) {
-            o = createSetObject();
-            /* It's faster to expand the dict to the right size asap in order
-             * to avoid rehashing */
-            if (!intern_load_ready && !hashtableTryExpand(objectGetVal(o), len)) {
-                rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                decrRefCount(o);
-                return NULL;
-            }
-        } else {
-            o = createIntsetObject();
-        }
-
-        /* Load every single element of the set */
-        size_t maxelelen = 0, sumelelen = 0;
-        for (i = 0; i < len; i++) {
-            long long llval;
-            sds sdsele;
-            if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            size_t elelen = sdslen(sdsele);
-            sumelelen += elelen;
-            if (elelen > maxelelen) maxelelen = elelen;
-
-            if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
-                /* Fetch integer value from element. */
-                if (isSdsRepresentableAsLongLong(sdsele, &llval) == C_OK) {
-                    uint8_t success;
-                    objectSetVal(o, intsetAdd(objectGetVal(o), llval, &success));
-                    if (!success) {
-                        rdbReportCorruptRDB("Duplicate set members detected");
-                        decrRefCount(o);
-                        sdsfree(sdsele);
-                        return NULL;
-                    }
-                } else if (setTypeSize(o) < server.set_max_listpack_entries &&
-                           maxelelen <= server.set_max_listpack_value && lpSafeToAdd(NULL, sumelelen)) {
-                    /* We checked if it's safe to add one large element instead
-                     * of many small ones. It's OK since lpSafeToAdd doesn't
-                     * care about individual elements, only the total size. */
-                    setTypeConvert(o, OBJ_ENCODING_LISTPACK);
-                } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
-                    rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                    sdsfree(sdsele);
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            /* This will also be called when the set was just converted
-             * to a listpack encoded set. */
-            if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
-                if (setTypeSize(o) < server.set_max_listpack_entries && elelen <= server.set_max_listpack_value &&
-                    lpSafeToAdd(objectGetVal(o), elelen)) {
-                    unsigned char *p = lpFirst(objectGetVal(o));
-                    if (p && lpFind(objectGetVal(o), p, (unsigned char *)sdsele, elelen, 0)) {
-                        rdbReportCorruptRDB("Duplicate set members detected");
-                        decrRefCount(o);
-                        sdsfree(sdsele);
-                        return NULL;
-                    }
-                    objectSetVal(o, lpAppend(objectGetVal(o), (unsigned char *)sdsele, elelen));
-                } else if (setTypeConvertAndExpand(o, OBJ_ENCODING_HASHTABLE, len, 0) != C_OK) {
-                    rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
-                    sdsfree(sdsele);
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            /* This will also be called when the set was just converted
-             * to a regular hash table encoded set. */
-            if (intern_load_ready && o->encoding == OBJ_ENCODING_HASHTABLE && elelen <= INTERN_MEMBER_MAX)
-                internSetWrap(o);
-            if (o->encoding == OBJ_ENCODING_INTERNSET) {
-                int added = internIdSetAdd(o, sdsele, elelen, 1);
-                sdsfree(sdsele);
-                if (!added) {
-                    rdbReportCorruptRDB("Duplicate set members detected");
-                    decrRefCount(o);
-                    return NULL;
-                }
-            } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
-                sdsele = internAdmit(sdsele);
-                if (!hashtableAdd((hashtable *)objectGetVal(o), sdsele)) {
-                    rdbReportCorruptRDB("Duplicate set members detected");
-                    decrRefCount(o);
-                    sdsfree(sdsele);
-                    return NULL;
-                }
-            } else {
-                sdsfree(sdsele);
-            }
-        }
+        o = unlikely(intern_load_ready) ? rdbLoadSetMembers(rdb, len, true) : rdbLoadSetMembers(rdb, len, false);
+        if (!o) return NULL;
     } else if (rdbtype == RDB_TYPE_ZSET_2 || rdbtype == RDB_TYPE_ZSET) {
         /* Read sorted set value. */
         uint64_t zsetlen;
@@ -2587,67 +2662,12 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             }
         }
 
-        /* Load remaining fields and values into the hash table */
-        while (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE && len > 0) {
-            len--;
-            /* Load encoded strings */
-            if ((field = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
-                decrRefCount(o);
-                return NULL;
-            }
-            if ((value = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS | RDB_LOAD_INTERN, NULL)) == NULL) {
-                sdsfree(field);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            /* Also load the entry expiry */
-            long long itemexpiry = EXPIRY_NONE;
-            if (rdbtype == RDB_TYPE_HASH_2) {
-                itemexpiry = rdbLoadMillisecondTime(rdb, RDB_VERSION);
-                if (itemexpiry < EXPIRY_NONE || rioGetReadError(rdb)) {
-                    sdsfree(field);
-                    sdsfree(value);
-                    decrRefCount(o);
-                    return NULL;
-                }
-            }
-
-            /* If this is a non-preamble RDB being loaded on the primary, and this
-             * field is already expired relative to 'now', skip it. */
-            if (iAmPrimary() && !(rdbflags & RDBFLAGS_AOF_PREAMBLE) && now != 0 &&
-                itemexpiry != EXPIRY_NONE && itemexpiry < now) {
-                /* Emit HDEL to replicas. */
-                if ((rdbflags & RDBFLAGS_FEED_REPL) && server.repl_backlog) {
-                    robj keyobj, fieldobj;
-                    initStaticStringObject(keyobj, key);
-                    initStaticStringObject(fieldobj, field);
-                    robj *argv[3];
-                    argv[0] = shared.hdel;
-                    argv[1] = &keyobj;
-                    argv[2] = &fieldobj;
-                    replicationFeedReplicas(dbid, argv, 3);
-                }
-                sdsfree(field);
-                sdsfree(value);
-                continue;
-            }
-
-            /* Add pair to hash table */
-            entry *entry = entryCreate(field, value, itemexpiry);
-            sdsfree(field);
-            if (!hashtableAdd((hashtable *)objectGetVal(o), entry)) {
-                rdbReportCorruptRDB("Duplicate hash fields detected");
-                entryFree(entry);
-                decrRefCount(o);
-                return NULL;
-            }
-
-            if (rdbtype == RDB_TYPE_HASH_2 && itemexpiry != EXPIRY_NONE) {
-                hashTypeTrackEntry(o, entry);
-            }
+        if (len && o->encoding == OBJ_ENCODING_HASHTABLE) {
+            int rc = unlikely(intern_load_ready) ? rdbLoadHashEntries(rdb, o, key, dbid, rdbtype, rdbflags, now, len, true)
+                                                 : rdbLoadHashEntries(rdb, o, key, dbid, rdbtype, rdbflags, now, len, false);
+            if (rc == C_ERR) return NULL;
+            len = 0;
         }
-
         /* All pairs should be read by now */
         serverAssert(len == 0);
 
