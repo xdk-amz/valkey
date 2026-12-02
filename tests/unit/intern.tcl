@@ -705,3 +705,17 @@ start_server {tags {"intern external:skip"} overrides {string-interning-enabled 
         wait_intern_released
     }
 }
+
+start_server {tags {intern needs:debug} overrides {string-interning-enabled no rdbcompression no replica-lazy-flush no}} {
+    test {A load with unique RAW strings bounds its singleton directory} {
+        for {set i 0} {$i < 10000} {incr i} {r set k$i [format {%0299d} $i]}
+        set digest [debug_digest]
+        r config set string-interning-enabled yes
+        r debug reload
+        assert_equal $digest [debug_digest]
+        assert_morethan [intern_stat intern_load_directory_peak] 0
+        assert_lessthan [intern_stat intern_load_directory_peak] 40000
+        assert_equal 0 [intern_stat intern_load_growth_peak]
+        assert_equal 0 [intern_stat intern_singletons]
+    }
+}

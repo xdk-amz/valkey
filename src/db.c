@@ -310,6 +310,7 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
             dbInternStoredString(db, &val);
         else
             internOfferValue(val);
+        internLoadCountKey(val);
     }
 
     /* Track hash objects containing volatile items, created by rdbLoadObject (which lacks DB context). */

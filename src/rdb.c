@@ -36,6 +36,7 @@
 #include "internset.h"
 #include "server.h"
 #include "intern.h"
+#include "internset.h"
 #include "ordered_index.h"
 #include "lzf.h" /* LZF compression library */
 #include "zipmap.h"
@@ -2264,7 +2265,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
             o = createSetObject();
             /* It's faster to expand the dict to the right size asap in order
              * to avoid rehashing */
-            if (!hashtableTryExpand(objectGetVal(o), len)) {
+            if (!intern_load_ready && !hashtableTryExpand(objectGetVal(o), len)) {
                 rdbReportCorruptRDB("OOM in hashtableTryExpand %llu", (unsigned long long)len);
                 decrRefCount(o);
                 return NULL;
@@ -2278,10 +2279,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
         for (i = 0; i < len; i++) {
             long long llval;
             sds sdsele;
-            int eflags = RDB_LOAD_SDS;
-            if (unlikely(intern_load_ready) && objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) eflags |= RDB_LOAD_INTERN;
-
-            if ((sdsele = rdbGenericLoadStringObject(rdb, eflags, NULL)) == NULL) {
+            if ((sdsele = rdbGenericLoadStringObject(rdb, RDB_LOAD_SDS, NULL)) == NULL) {
                 decrRefCount(o);
                 return NULL;
             }
@@ -2337,7 +2335,17 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
 
             /* This will also be called when the set was just converted
              * to a regular hash table encoded set. */
-            if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+            if (intern_load_ready && o->encoding == OBJ_ENCODING_HASHTABLE && elelen <= INTERN_MEMBER_MAX)
+                internSetWrap(o);
+            if (o->encoding == OBJ_ENCODING_INTERNSET) {
+                int added = internIdSetAdd(o, sdsele, elelen, 1);
+                sdsfree(sdsele);
+                if (!added) {
+                    rdbReportCorruptRDB("Duplicate set members detected");
+                    decrRefCount(o);
+                    return NULL;
+                }
+            } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
                 sdsele = internAdmit(sdsele);
                 if (!hashtableAdd((hashtable *)objectGetVal(o), sdsele)) {
                     rdbReportCorruptRDB("Duplicate set members detected");
@@ -3490,6 +3498,7 @@ void updateLoadingFileName(char *filename) {
 
 /* Loading finished */
 void stopLoading(int success) {
+    server.stat_peak_memory = max(server.stat_peak_memory, zmalloc_used_memory());
     server.loading = 0;
     server.async_loading = 0;
     internLoadEnd();

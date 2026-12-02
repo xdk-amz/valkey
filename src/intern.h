@@ -119,6 +119,7 @@ int internApplyConfig(const char **err);
 
 /* A dataset load has its own first-sighting index. Main thread only. */
 void internLoadBegin(void);
+void internLoadCountKey(struct serverObject *o);
 void internLoadEnd(void);
 
 /* RDB loading. The loader reads a candidate

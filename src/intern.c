@@ -27,7 +27,7 @@ typedef struct internHdr {
 #define INTERN_SHORT_SYMBOL 5
 #define INTERN_IN_INDEX 1
 #define INTERN_IN_PROBATION 2
-#define INTERN_IN_LOAD 4 /* in the load map, if it was not freed since */
+#define INTERN_LOAD_LINK 128 /* the remaining 63 prefix bits hold the next singleton */
 #define INTERN_RETIRED 3 /* dead or revived, freed or released by internEpochTick() */
 
 /* A string at this many references is not shared further. */
@@ -44,28 +44,28 @@ static size_t private_first_sightings;
 internState intern_state __attribute__((aligned(4096)));
 int intern_load_ready = 0;
 
-/* While the server loads a dataset, every string is offered and a miss becomes
- * a singleton in the load map, which has no size bound, so a value repeated
- * anywhere in the load is shared however far apart its copies are. A miss whose
- * shareable copy needs a bigger allocation than a private one is only made a
- * singleton once load_seen says its hash was seen before. Both are freed when
- * the load ends; singletons left in the map stay as unindexed strings.
- *
- * The map is an open-addressed array of hash and string, so a lookup touches a
- * string only when the hashes match, and growing it needs no string at all. */
-typedef struct loadSlot {
-    uint64_t hash;
-    sds s; /* NULL when free */
-} loadSlot;
+/* Directory nodes cover two hash bits. A slot holds either an aligned child
+ * node or an odd SDS pointer (all shareable SDS headers have odd length).
+ * The allocation list lets load end detach everything without visiting keys. */
+#define LOAD_FANOUT 4
+#define LOAD_CHAIN_LIMIT 64
+#define LOAD_BOOTSTRAP 4096
+#define LOAD_FILTER_BYTES 2048
+#define SDS_AUX_LOAD_SLOT 1
+#define SDS_AUX_LOAD_GROWTH 3
+#define SDS_AUX_LOAD_EMBED 2
 
+typedef struct loadNode {
+    struct loadNode *next;
+    void *slots[LOAD_FANOUT];
+} loadNode;
+static loadNode *load_root, *load_nodes, *load_nodes_tail, *load_garbage;
 static int intern_loading;
-static int load_index_check; /* the index was not empty when the load started */
-static loadSlot *load_map;
-static size_t load_cap, load_used, load_singletons;
-static uint64_t *load_seen;
+static size_t load_singletons, load_private_bytes, load_dir_bytes, load_growth;
+static size_t load_dir_peak, load_growth_peak, load_filter_peak, load_scratch_peak;
+static unsigned char *load_seen;
 static char *load_scratch;
 static size_t load_scratch_cap;
-#define LOAD_SEEN_BITS (1u << 24)
 
 /* Set on the main thread at init; a forked child inherits it for its only thread. */
 __thread int intern_is_main;
@@ -98,7 +98,30 @@ typedef struct probSlot {
     sds s;
 } probSlot;
 
+/* At some class boundaries a two-byte slot fits before the SDS but a full
+ * prefix does not. Keep those prefixes in sparse pages. The slot and page
+ * remain stable until final release, including IO epoch retirement. */
+#define LOAD_HDR_PAGES 64
+#define LOAD_HDR_SLOTS 64
+typedef struct loadHdrPage {
+    internHdr headers[LOAD_HDR_SLOTS];
+} loadHdrPage;
+static loadHdrPage *load_hdr_pages[LOAD_HDR_PAGES];
+static uint64_t load_hdr_slots[LOAD_HDR_PAGES];
+static uint64_t load_hdr_space = UINT64_MAX;
+static size_t load_hdr_bytes, load_key_holders, load_key_private;
+
+static uint16_t loadHdrSlot(const_sds s) {
+    uint16_t slot;
+    memcpy(&slot, s - sdsHdrSize(sdsType(s)) - sizeof(slot), sizeof(slot));
+    return slot;
+}
+
 static inline internHdr *internHdrOf(const_sds s) {
+    if (unlikely(sdsGetAuxBit(s, SDS_AUX_LOAD_SLOT))) {
+        uint16_t slot = loadHdrSlot(s);
+        return &load_hdr_pages[slot / LOAD_HDR_SLOTS]->headers[slot % LOAD_HDR_SLOTS];
+    }
     return (internHdr *)((char *)s - sdsHdrSize(sdsType(s)) - sizeof(internHdr));
 }
 
@@ -334,16 +357,20 @@ static inline int shareableFits(size_t len, size_t priv_size) {
 void internLoadBegin(void) {
     if (!intern_state.enabled) return;
     intern_loading = 1;
-    load_index_check = hashtableSize(intern_index) != 0;
+    load_dir_peak = load_filter_peak = load_scratch_peak = 0;
+    load_growth_peak = load_growth + load_hdr_bytes;
 }
 
 void internLoadEnd(void) {
     if (!intern_loading) return;
     intern_loading = 0;
     if (!intern_load_busy) internLoadAbort();
-    zfree(load_map);
-    load_map = NULL;
-    load_cap = load_used = load_singletons = 0;
+    if (load_nodes) {
+        load_nodes_tail->next = load_garbage;
+        load_garbage = load_nodes;
+    }
+    load_root = load_nodes = load_nodes_tail = NULL;
+    load_singletons = load_private_bytes = load_key_holders = load_key_private = 0;
     zfree(load_seen);
     load_seen = NULL;
 }
@@ -356,9 +383,23 @@ void internLoadEnd(void) {
  * Only freeShareable() frees a shareable allocation. */
 static size_t live_allocations;
 
-static void freeShareable(internHdr *h) {
-    zfree(h);
-    if (--live_allocations == 0 && !intern_state.enabled && !internIdSetLive())
+static void freeShareable(sds s) {
+    if (sdsGetAuxBit(s, SDS_AUX_LOAD_SLOT)) {
+        uint16_t slot = loadHdrSlot(s);
+        unsigned page = slot / LOAD_HDR_SLOTS;
+        loadHdrPage *p = load_hdr_pages[page];
+        load_hdr_slots[page] |= UINT64_C(1) << (slot % LOAD_HDR_SLOTS);
+        load_hdr_space |= UINT64_C(1) << page;
+        if (load_hdr_slots[page] == UINT64_MAX) {
+            load_hdr_pages[page] = NULL;
+            load_hdr_bytes -= zmalloc_size(p);
+            zfree(p);
+        }
+        zfree(s - sdsHdrSize(sdsType(s)) - sizeof(slot));
+    } else {
+        zfree(internHdrOf(s));
+    }
+    if (--live_allocations == 0 && !intern_state.enabled && !internIdSetLive() && !load_garbage)
         __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
 }
 
@@ -521,124 +562,214 @@ static sds indexFind(const char *buf, size_t len, uint64_t h) {
     return found;
 }
 
-#define LOAD_MIN_CAP 4096
+/* The next SDS is odd, so its address needs only 63 bits. Encoding into the
+ * fields explicitly also works with big-endian bitfield layout. A detached
+ * singleton can keep its old link: only chains reached from load_root are
+ * traversed. No SDS flag visible to readers changes during promotion. */
+static sds loadNext(sds s) {
+    internHdr *hdr = internHdrOf(s);
+    uint64_t bits = hdr->refcount | ((uint64_t)hdr->size << 32) | ((uint64_t)(hdr->where & ~INTERN_LOAD_LINK) << 56);
+    return bits ? (sds)(uintptr_t)((bits << 1) | 1) : NULL;
+}
 
-/* Returns the slot holding bytes equal to buf[0..len), or NULL. */
-static loadSlot *loadFind(uint64_t h, const char *buf, size_t len) {
-    if (load_used == 0) return NULL;
-    size_t mask = load_cap - 1;
-    for (size_t i = h & mask;; i = (i + 1) & mask) {
-        loadSlot *e = &load_map[i];
-        if (e->s == NULL) return NULL;
-        if (e->hash == h && sdslen(e->s) == len && memcmp(e->s, buf, len) == 0) return e;
+static void loadSetNext(sds s, sds next) {
+    internHdr *hdr = internHdrOf(s);
+    uint64_t bits = (uintptr_t)next >> 1;
+    hdr->refcount = bits;
+    hdr->size = bits >> 32;
+    hdr->where = INTERN_LOAD_LINK | (bits >> 56);
+}
+
+/* Only the prefix contributes extra bytes on an out-of-line miss. An inline
+ * owner starting a separate allocation charges its full usable size. */
+static size_t loadGrowth(sds s) {
+    size_t base = sdsGetAuxBit(s, SDS_AUX_LOAD_EMBED) ? 0 : allocClass(privateSize(sdslen(s)));
+    size_t actual = internSharedAllocSize(s);
+    return actual > base ? actual - base : 0;
+}
+
+static bool loadCanSpend(size_t bytes) {
+    /* Loaded keys include private first sightings. Standalone container
+     * admission can instead substantiate the budget with its linked SDSes. */
+    size_t budget = LOAD_BOOTSTRAP + min(max(load_singletons, load_key_holders) * 4,
+                                         max(load_private_bytes, load_key_private) / 100);
+    return load_growth + load_hdr_bytes + load_dir_bytes + (load_seen ? LOAD_FILTER_BYTES : 0) + bytes <= budget;
+}
+
+void internLoadCountKey(robj *o) {
+    if (intern_loading && o->type == OBJ_STRING && sdsEncodedObject(o)) {
+        size_t len = sdslen(objectGetVal(o));
+        if (len < INTERN_MIN_LEN || len > INTERN_MAX_LEN) return;
+        load_key_holders++;
+        if (!o->hasembval) load_key_private += allocClass(privateSize(len));
     }
 }
 
-/* Returns the slot holding exactly `s`, found by the hash of `content`. */
-static loadSlot *loadFindPtr(const_sds content, sds s) {
-    if (load_used == 0) return NULL;
-    size_t mask = load_cap - 1;
-    for (size_t i = hashtableGenHashFunction(content, sdslen(content)) & mask;; i = (i + 1) & mask) {
-        if (load_map[i].s == NULL) return NULL;
-        if (load_map[i].s == s) return &load_map[i];
+static sds loadNewSlotString(const char *buf, size_t len, size_t base) {
+    char type = sdsReqType(len);
+    if (type == SDS_TYPE_5) type = SDS_TYPE_8;
+    size_t bytes = sizeof(uint16_t) + sdsReqSize(len, type);
+    if (!load_hdr_space || allocClass(bytes) > base) return NULL;
+    unsigned page = __builtin_ctzll(load_hdr_space);
+    loadHdrPage *p = load_hdr_pages[page];
+    if (!p) {
+        if (!loadCanSpend(allocClass(sizeof(*p))) || !(p = ztrymalloc(sizeof(*p)))) return NULL;
+        load_hdr_slots[page] = UINT64_MAX;
+        load_hdr_pages[page] = p;
+        load_hdr_bytes += zmalloc_size(p);
+        load_growth_peak = max(load_growth_peak, load_hdr_bytes + load_growth);
+    }
+    unsigned index = __builtin_ctzll(load_hdr_slots[page]);
+    load_hdr_slots[page] &= ~(UINT64_C(1) << index);
+    if (!load_hdr_slots[page]) load_hdr_space &= ~(UINT64_C(1) << page);
+    uint16_t slot = page * LOAD_HDR_SLOTS + index;
+    char *allocation = zmalloc(bytes);
+    memcpy(allocation, &slot, sizeof(slot));
+    sds s = sdswrite(allocation + sizeof(slot), bytes - sizeof(slot), type, buf, len);
+    sdsSetAuxBit(s, SDS_AUX_SHARED, 1);
+    sdsSetAuxBit(s, SDS_AUX_LOAD_SLOT, 1);
+    live_allocations++;
+    return s;
+}
+
+static loadNode *loadNewNode(void) {
+    if (!loadCanSpend(allocClass(sizeof(loadNode)))) return NULL;
+    loadNode *node = ztrycalloc(sizeof(*node));
+    if (!node) return NULL;
+    node->next = load_nodes;
+    if (!load_nodes) load_nodes_tail = node;
+    load_nodes = node;
+    load_dir_bytes += zmalloc_size(node);
+    load_dir_peak = max(load_dir_peak, load_dir_bytes);
+    return node;
+}
+
+static void loadDrainNode(void) {
+    if (!load_garbage) return;
+    loadNode *node = load_garbage;
+    load_garbage = node->next;
+    load_dir_bytes -= zmalloc_size(node);
+    zfree(node);
+}
+
+/* Limit the bytes hashed while redistributing one bounded chain. Only the
+ * directory uses this hash; equality always checks the full string. */
+static uint64_t loadHash(const char *s, size_t len) {
+    if (len <= 256) return hashtableGenHashFunction(s, len);
+    return mix(hashtableGenHashFunction(s, 128), hashtableGenHashFunction(s + len - 128, 128) ^ len);
+}
+
+static void **loadBucket(uint64_t hash, unsigned *shift) {
+    loadNode *node = load_root;
+    if (!node) return NULL;
+    for (*shift = 0;; *shift += 2) {
+        void **slot = &node->slots[(hash >> *shift) & (LOAD_FANOUT - 1)];
+        if (!*slot || ((uintptr_t)*slot & 1)) return slot;
+        node = *slot;
     }
 }
 
-static void loadPut(uint64_t h, sds s) {
-    size_t mask = load_cap - 1;
-    size_t i = h & mask;
-    while (load_map[i].s) i = (i + 1) & mask;
-    load_map[i].hash = h;
-    load_map[i].s = s;
+static void loadUnlink(void **head, sds prev, sds s) {
+    if (prev)
+        loadSetNext(prev, loadNext(s));
+    else
+        *head = loadNext(s);
+    load_singletons--;
+    load_private_bytes -= allocClass(privateSize(sdslen(s)));
 }
 
-static void loadInsert(uint64_t h, sds s) {
-    if ((load_used + 1) * 2 > load_cap) {
-        loadSlot *old = load_map;
-        size_t old_cap = load_cap;
-        load_cap = old_cap ? old_cap * 2 : LOAD_MIN_CAP;
-        load_map = zcalloc(load_cap * sizeof(loadSlot));
-        for (size_t i = 0; i < old_cap; i++) {
-            if (old[i].s) loadPut(old[i].hash, old[i].s);
+static void loadCounted(sds s) {
+    *internHdrOf(s) = (internHdr){.refcount = 1, .size = internSharedAllocSize(s)};
+}
+
+static void loadDetach(sds s) {
+    if (load_root) {
+        unsigned shift;
+        void **head = loadBucket(loadHash(s, sdslen(s)), &shift);
+        sds prev = NULL;
+        for (sds c = *head; c; c = loadNext(c)) {
+            if (c == s) {
+                loadUnlink(head, prev, c);
+                break;
+            }
+            prev = c;
         }
-        zfree(old);
     }
-    loadPut(h, s);
-    load_used++;
+    loadCounted(s);
 }
 
-/* Frees a slot, moving later entries of its probe run back over the hole. */
-static void loadDelete(loadSlot *e) {
-    size_t mask = load_cap - 1;
-    size_t i = e - load_map, j = i;
-    load_used--;
-    for (;;) {
-        load_map[i].s = NULL;
-        for (;;) {
-            j = (j + 1) & mask;
-            if (load_map[j].s == NULL) return;
-            size_t k = load_map[j].hash & mask;
-            /* An entry whose home lies cyclically in (i, j] stays where it is. */
-            if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
-            break;
-        }
-        load_map[i] = load_map[j];
-        i = j;
+static bool loadSeen(uint64_t h) {
+    if (!load_seen) {
+        if (!loadCanSpend(LOAD_FILTER_BYTES) || !(load_seen = ztrycalloc(LOAD_FILTER_BYTES))) return false;
+        load_filter_peak = zmalloc_size(load_seen);
     }
-}
-
-/* Removes `s` from the load map if it is still there. */
-static void loadForget(sds s) {
-    loadSlot *e = loadFindPtr(s, s);
-    if (e) {
-        if (internHdrOf(s)->where == INTERN_IN_LOAD) load_singletons--;
-        loadDelete(e);
+    bool seen = true;
+    for (unsigned i = 0; i < 4; i++, h >>= 16) {
+        unsigned bit = h & (LOAD_FILTER_BYTES * 8 - 1);
+        unsigned mask = 1u << (bit % 8);
+        if (!(load_seen[bit / 8] & mask)) seen = false;
+        load_seen[bit / 8] |= mask;
     }
-}
-
-/* Returns non-zero if the hash was seen before by this load, and marks it. */
-static int loadSeen(uint64_t h) {
-    if (load_seen == NULL) load_seen = zcalloc(LOAD_SEEN_BITS / 8);
-    uint64_t bit = (h >> 8) & (LOAD_SEEN_BITS - 1);
-    uint64_t mask = 1ull << (bit & 63);
-    int seen = (load_seen[bit >> 6] & mask) != 0;
-    load_seen[bit >> 6] |= mask;
     return seen;
 }
 
-/* A miss while loading: takes the singleton made earlier in the load for equal
- * bytes, or makes buf[0..len) one. Returns NULL when the value stays private. */
-__attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len, size_t priv_size) {
+static sds loadAdmit(const char *buf, size_t len, size_t priv_size) {
     uint64_t h = hashtableGenHashFunction(buf, len);
-    loadSlot *e = loadFind(h, buf, len);
-    if (e) {
-        sds c = e->s;
-        internHdr *ch = internHdrOf(c);
-        if (ch->where == INTERN_IN_INDEX) {
-            if (ch->refcount >= INTERN_REFS_MAX) return NULL;
-            return takeIndexed(c, NULL);
+    sds found = indexFind(buf, len, h);
+    if (found) return internHdrOf(found)->refcount < INTERN_REFS_MAX ? takeIndexed(found, NULL) : NULL;
+    loadDrainNode();
+    if (!load_root && !(load_root = loadNewNode())) return NULL;
+    uint64_t route = len <= 256 ? h : loadHash(buf, len);
+    unsigned shift, count = 0;
+    void **head = loadBucket(route, &shift);
+    sds prev = NULL;
+    for (sds c = *head; c; c = loadNext(c)) {
+        if (sdslen(c) == len && !memcmp(c, buf, len)) {
+            loadUnlink(head, prev, c);
+            loadCounted(c);
+            return promoteCand(c, h, buf, len);
         }
-        /* A singleton of this load. It stays in the map once indexed, so the
-         * map is the only table a load looks in. */
-        load_singletons--;
-        ch->where = 0;
-        sds r = promoteCand(c, h, buf, len);
-        if (ch->where != INTERN_IN_INDEX) loadDelete(e);
-        return r;
+        prev = c;
+        count++;
     }
-    if (load_index_check) {
-        /* The index held strings when this load started. */
-        sds found = indexFind(buf, len, h);
-        if (found && internHdrOf(found)->refcount < INTERN_REFS_MAX) {
-            loadInsert(h, found);
-            return takeIndexed(found, NULL);
+    size_t base = priv_size ? allocClass(privateSize(len)) : 0;
+    size_t size = allocClass(shareableSize(len));
+    if (size > base && !loadSeen(h)) return NULL;
+    if (count >= LOAD_CHAIN_LIMIT) {
+        if (shift >= 62) return NULL;
+        loadNode *node = loadNewNode();
+        if (!node) return NULL;
+        shift += 2;
+        for (sds c = *head; c;) {
+            sds next = loadNext(c);
+            void **slot = &node->slots[(loadHash(c, sdslen(c)) >> shift) & (LOAD_FANOUT - 1)];
+            loadSetNext(c, *slot);
+            *slot = c;
+            c = next;
         }
+        *head = node;
+        head = &node->slots[(route >> shift) & (LOAD_FANOUT - 1)];
     }
-    if (!shareableFits(len, priv_size) && !loadSeen(h)) return NULL;
-    sds sh = newShareable(buf, len);
-    internHdrOf(sh)->where = INTERN_IN_LOAD;
-    loadInsert(h, sh);
+    sds sh = size > base ? loadNewSlotString(buf, len, base) : NULL;
+    if (!sh) {
+        if (size > base && !loadCanSpend(size - base)) return NULL;
+        sh = newShareable(buf, len);
+    }
+    if (!sdsGetAuxBit(sh, SDS_AUX_LOAD_SLOT) && internSharedAllocSize(sh) > base) {
+        sdsSetAuxBit(sh, SDS_AUX_LOAD_EMBED, !priv_size);
+        size_t extra = loadGrowth(sh);
+        if (!loadCanSpend(extra)) {
+            sdsfree(sh);
+            return NULL;
+        }
+        sdsSetAuxBit(sh, SDS_AUX_LOAD_GROWTH, 1);
+        load_growth += extra;
+        load_growth_peak = max(load_growth_peak, load_growth + load_hdr_bytes);
+    }
+    loadSetNext(sh, *head);
+    *head = sh;
     load_singletons++;
+    load_private_bytes += allocClass(privateSize(len));
     return sh;
 }
 
@@ -707,10 +838,14 @@ char *internLoadScratch(size_t len) {
     serverAssert(!intern_load_busy && len <= INTERN_LOAD_MAX);
     if (len > load_scratch_cap) {
         size_t usable;
-        char *p = ztryrealloc_usable(load_scratch, len, &usable);
-        if (!p) return NULL;
-        load_scratch = p;
+        /* The previous reader released its bytes. Drop them before growing
+         * so even the transitory allocation stays within INTERN_LOAD_MAX. */
+        zfree(load_scratch);
+        load_scratch_cap = 0;
+        load_scratch = ztrymalloc_usable(len, &usable);
+        if (!load_scratch) return NULL;
         load_scratch_cap = usable;
+        load_scratch_peak = max(load_scratch_peak, usable);
     }
     intern_load_busy = 1;
     return load_scratch;
@@ -761,9 +896,6 @@ __attribute__((cold, noinline)) static void indexHeld(sds s) {
     uint64_t hash = hashtableGenHashFunction(s, len);
     if (h->where == INTERN_IN_PROBATION) {
         probRemove(s);
-    } else if (h->where == INTERN_IN_LOAD && intern_loading && loadFindPtr(s, s)) {
-        /* Only a singleton from the current load is in its map. */
-        load_singletons--;
     }
     h->where = 0;
     memo_key = s;
@@ -771,10 +903,7 @@ __attribute__((cold, noinline)) static void indexHeld(sds s) {
     int added = hashtableAdd(intern_index, s);
     memo_key = NULL;
     /* An equal copy is already indexed; this one stays outside. */
-    if (!added) {
-        if (intern_loading) loadForget(s);
-        return;
-    }
+    if (!added) return;
     h->where = INTERN_IN_INDEX;
     size_t sz = internSize(s);
     st.refs += h->refcount;
@@ -788,6 +917,7 @@ __attribute__((noinline, cold)) sds internDupSds(const_sds s) {
     if (!intern_state.enabled || !intern_is_main) return sdsdup(s);
     if (sdsIsShared(s)) {
         internHdr *h = internHdrOf(s);
+        if (h->where & INTERN_LOAD_LINK) loadDetach((sds)s);
         if (h->refcount < INTERN_REFS_MAX) {
             h->refcount++;
             if (h->where == INTERN_IN_INDEX) {
@@ -879,6 +1009,8 @@ static void retire(sds s);
 
 static void releaseOnMain(sds s, uint32_t n) {
     internHdr *h = internHdrOf(s);
+    if (load_garbage) loadDrainNode();
+    if (h->where & INTERN_LOAD_LINK) loadDetach(s);
     serverAssert(h->refcount >= n);
     if (h->where == INTERN_IN_INDEX) {
         size_t sz = internSize(s);
@@ -893,7 +1025,6 @@ static void releaseOnMain(sds s, uint32_t n) {
     if (h->where == INTERN_SHORT_SYMBOL) symbolForget(s);
     if (h->where == INTERN_IN_INDEX) {
         hotForget(s);
-        if (intern_loading) loadForget(s);
         uint64_t hash = hashtableGenHashFunction(s, sdslen(s));
         memo_key = s;
         memo_hash = hash;
@@ -906,12 +1037,12 @@ static void releaseOnMain(sds s, uint32_t n) {
         }
     } else if (h->where == INTERN_IN_PROBATION) {
         probRemove(s);
-    } else if (h->where == INTERN_IN_LOAD) {
-        loadForget(s);
+
     } else if (h->where == INTERN_RETIRED) {
         return; /* freed by internEpochTick() */
     }
-    freeShareable(h);
+    if (sdsGetAuxBit(s, SDS_AUX_LOAD_GROWTH)) load_growth -= loadGrowth(s);
+    freeShareable(s);
 }
 
 /* Releases made off the main thread are counted per string in a thread-local map
@@ -1083,14 +1214,15 @@ size_t internDrainDeferred(void) {
 static bool retiredReady(void);
 
 __attribute__((noinline, cold)) int internDrainPending(void) {
-    return internIdSetPending() || retiredReady() || drain_msg != NULL || atomic_load_explicit(&defer_head, memory_order_relaxed) != NULL;
+    return load_garbage || internIdSetPending() || retiredReady() || drain_msg != NULL || atomic_load_explicit(&defer_head, memory_order_relaxed) != NULL;
 }
 
 __attribute__((noinline, cold)) void internBeforeSleep(void) {
+    loadDrainNode();
     internIdSetDrain();
     internDrainDeferred();
     internEpochTick();
-    if (!intern_state.enabled && !live_allocations && !internIdSetLive())
+    if (!intern_state.enabled && !live_allocations && !internIdSetLive() && !load_garbage)
         __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
 }
 
@@ -1304,9 +1436,11 @@ void internEpochTick(void) {
     for (unsigned i = 0; i < RETIRE_BLOCK && retiredReady(); i++) {
         retireBlock *b = retired_head;
         internHdr *h = internHdrOf(b->items[b->first++].s);
-        if (h->refcount == 0)
-            freeShareable(h);
-        else
+        if (h->refcount == 0) {
+            sds s = b->items[b->first - 1].s;
+            if (sdsGetAuxBit(s, SDS_AUX_LOAD_GROWTH)) load_growth -= loadGrowth(s);
+            freeShareable(s);
+        } else
             h->where = 0;
         if (b->first == b->end) {
             retired_head = b->next;
@@ -1336,7 +1470,14 @@ static void releaseHook(sds s) {
  *----------------------------------------------------------------------------*/
 
 sds internDefragShared(sds s, void *(*defragfn)(void *)) {
+    if (sdsGetAuxBit(s, SDS_AUX_LOAD_SLOT)) return NULL;
     internHdr *h = internHdrOf(s);
+    if (h->where & INTERN_LOAD_LINK) {
+        /* Active chains retain their pointers. After teardown the stale link
+         * can be discarded without looking up its successor. */
+        if (load_root) return NULL;
+        loadCounted(s);
+    }
     if (h->refcount != 1) return NULL;
     /* The retire list holds the address, and IO threads may be reading an
      * indexed string: moving it frees the old copy. */
@@ -1350,10 +1491,6 @@ sds internDefragShared(sds s, void *(*defragfn)(void *)) {
     uint8_t where = ((internHdr *)np)->where;
     if (where == INTERN_IN_INDEX) {
         serverAssert(hashtableReplaceReallocatedEntry(intern_index, s, ns));
-        if (intern_loading) {
-            loadSlot *e = loadFindPtr(ns, s);
-            if (e) e->s = ns;
-        }
         size_t set = hotSet(hotMix(ns, sdslen(ns)));
         for (size_t i = set; i < set + 2; i++) {
             if (hot[i].s == s) __atomic_store_n(&hot[i].s, ns, __ATOMIC_RELEASE);
@@ -1362,9 +1499,6 @@ sds internDefragShared(sds s, void *(*defragfn)(void *)) {
         /* The old copy is freed; hash the moved one. */
         probSlot *slot = probFind(ns, s);
         if (slot) slot->s = ns;
-    } else if (where == INTERN_IN_LOAD) {
-        loadSlot *e = loadFindPtr(ns, s);
-        if (e) e->s = ns;
     }
     return ns;
 }
@@ -1436,7 +1570,7 @@ void internSetEnabled(int enabled) {
         zfree(symbol_names);
         zfree(symbol_values);
         symbol_names = symbol_values = NULL;
-        if (!live_allocations && !internIdSetLive()) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
+        if (!live_allocations && !internIdSetLive() && !load_garbage) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
     }
 }
 
@@ -1453,11 +1587,13 @@ void internUnshareStringObject(robj *o) {
 }
 
 size_t internSharedAllocSize(const_sds s) {
+    if (sdsGetAuxBit(s, SDS_AUX_LOAD_SLOT))
+        return zmalloc_size((char *)s - sdsHdrSize(sdsType(s)) - sizeof(uint16_t)) + sizeof(internHdr);
     return zmalloc_size(internHdrOf(s));
 }
 
 uint32_t internSharedRefcount(const_sds s) {
-    return internHdrOf(s)->refcount;
+    return (internHdrOf(s)->where & INTERN_LOAD_LINK) ? 1 : internHdrOf(s)->refcount;
 }
 
 void internGetInfo(internInfo *info) {
@@ -1473,8 +1609,7 @@ void internGetInfo(internInfo *info) {
     if (intern_index) {
         info->table_bytes += hashtableMemUsage(intern_index) + prob_nsets * PROB_WAYS * sizeof(probSlot);
     }
-    info->table_bytes += load_cap * sizeof(loadSlot);
-    if (load_seen) info->table_bytes += LOAD_SEEN_BITS / 8;
+    info->table_bytes += load_hdr_bytes + load_dir_bytes + (load_seen ? zmalloc_size(load_seen) : 0);
     info->hits = st.hits;
     info->hot_hits = st.hot_hits;
     info->promotions = st.promotions;
@@ -1489,6 +1624,7 @@ sds internCatInfo(sds info) {
     internInfo ii;
     internGetInfo(&ii);
     info = internIdSetInfo(info);
+    info = sdscatprintf(info, "intern_load_directory_peak:%zu\r\nintern_load_growth_peak:%zu\r\nintern_load_filter_peak:%zu\r\nintern_load_scratch_peak:%zu\r\n", load_dir_peak, load_growth_peak, load_filter_peak, load_scratch_peak);
     info = sdscatprintf(info, "intern_weak_bytes:%zu\r\nintern_private_first_sightings:%zu\r\n", probation_bytes, private_first_sightings);
     return sdscatprintf(info,
                         "intern_symbols:%zu\r\n"

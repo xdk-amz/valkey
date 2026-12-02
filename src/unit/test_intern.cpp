@@ -541,3 +541,24 @@ TEST_F(InternTest, LargeSetSaturatedRecordUsesPrivateMember) {
     decrRefCount(b);
     decrRefCount(a);
 }
+
+TEST_F(InternTest, LoadLinksDoNotCrossGenerations) {
+    char buf[96] = {};
+    internLoadBegin();
+    sds old = loadValue(buf, 1234);
+    EXPECT_EQ(internSharedRefcount(old), 1u);
+    internLoadEnd();
+    internLoadBegin();
+    sds current = loadValue(buf, 1234);
+    ASSERT_NE(current, old);
+    sdsfree(old);
+    sds dup = internDupSds(current);
+    ASSERT_EQ(dup, current);
+    sds again = loadValue(buf, 1234);
+    EXPECT_EQ(again, current);
+    EXPECT_EQ(internSharedRefcount(current), 3u);
+    sdsfree(again);
+    internLoadEnd();
+    sdsfree(current);
+    sdsfree(dup);
+}
