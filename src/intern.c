@@ -23,7 +23,7 @@
  * space and is never grown. */
 typedef struct internHdr {
     uint32_t refcount;
-    uint32_t size : 24; /* usable bytes of the whole allocation, as used_memory counts them */
+    uint32_t size : 24; /* allocation charge: shared while in probation, private once indexed */
     uint32_t where : 8; /* INTERN_IN_INDEX, INTERN_IN_PROBATION or INTERN_IN_LOAD (possibly gone since) or 0 */
 } internHdr;
 
@@ -47,12 +47,13 @@ static size_t private_first_sightings;
 internState intern_state __attribute__((aligned(4096)));
 int intern_load_ready = 0;
 
-/* Directory nodes cover two hash bits. A slot holds either an aligned child
- * node or an odd SDS pointer (all shareable SDS headers have odd length).
- * The allocation list lets load end detach everything without visiting keys. */
+/* Directory nodes cover two hash bits. Slots hold aligned child nodes,
+ * odd SDS pointers, or RAW key records tagged in the second bit. */
 #define LOAD_FANOUT 4
 #define LOAD_CHAIN_LIMIT 64
 #define LOAD_BOOTSTRAP 4096
+#define LOAD_OWNER_BOOTSTRAP (32 * 1024)
+#define LOAD_OWNER_TAG 2u
 #define LOAD_FILTER_BYTES 2048
 #define SDS_AUX_LOAD_SLOT 1
 #define SDS_AUX_LOAD_GROWTH 3
@@ -62,7 +63,13 @@ typedef struct loadNode {
     struct loadNode *next;
     void *slots[LOAD_FANOUT];
 } loadNode;
-static loadNode *load_root, *load_nodes, *load_nodes_tail, *load_garbage;
+typedef struct {
+    serverDb *db;
+    uint64_t hash;
+    sds key;
+} loadOwner;
+static loadNode *load_root, *load_raw_root, *load_nodes, *load_nodes_tail, *load_garbage;
+static size_t load_saved;
 static int intern_loading;
 static size_t load_singletons, load_private_bytes, load_dir_bytes, load_growth;
 static size_t load_dir_peak, load_growth_peak, load_filter_peak, load_scratch_peak;
@@ -343,7 +350,8 @@ static inline size_t allocClass(size_t size) {
 #if defined(USE_JEMALLOC)
     return je_nallocx(size, 0);
 #else
-    return (size + 15) & ~(size_t)15;
+    /* There is no portable size-class query for a future allocation. */
+    return size;
 #endif
 }
 
@@ -356,7 +364,7 @@ static inline size_t shareableSize(size_t len) {
 /* True if a shareable copy of a len-byte string is no bigger than a private
  * allocation of priv_size bytes. */
 static inline int shareableFits(size_t len, size_t priv_size) {
-    return allocClass(shareableSize(len)) <= allocClass(priv_size);
+    return shareableSize(len) <= priv_size;
 }
 
 void internLoadBegin(void) {
@@ -374,7 +382,8 @@ void internLoadEnd(void) {
         load_nodes_tail->next = load_garbage;
         load_garbage = load_nodes;
     }
-    load_root = load_nodes = load_nodes_tail = NULL;
+    load_root = load_raw_root = load_nodes = load_nodes_tail = NULL;
+    load_saved = 0;
     load_singletons = load_private_bytes = load_key_holders = load_key_private = 0;
     zfree(load_seen);
     load_seen = NULL;
@@ -415,12 +424,11 @@ static sds newShareable(const char *buf, size_t len) {
     if (type == SDS_TYPE_5) type = SDS_TYPE_8;
     int hdrlen = sdsHdrSize(type);
     size_t size = sizeof(internHdr) + hdrlen + len + 1;
-    size_t usable;
-    char *p = zmalloc_usable(size, &usable);
+    char *p = zmalloc(size);
     internHdr *h = (internHdr *)p;
     live_allocations++;
     h->refcount = 1;
-    h->size = usable;
+    h->size = zmalloc_size(p);
     h->where = 0;
     sds s = sdswrite(p + sizeof(internHdr), hdrlen + len + 1, type, buf, len);
     s[-1] |= (char)(1 << (SDS_TYPE_BITS + SDS_AUX_SHARED));
@@ -550,6 +558,20 @@ static inline size_t privateSize(size_t len) {
     return sdsHdrSize(sdsReqType(len)) + len + 1;
 }
 
+/* Charge a duplicate for the allocation its private SDS would have used.
+ * Keep this measurement off the hit path by caching it in the indexed header. */
+static size_t privateAllocSize(size_t len) {
+    size_t bytes = privateSize(len);
+#ifdef USE_JEMALLOC
+    return allocClass(bytes);
+#else
+    void *p = zmalloc(bytes);
+    size_t actual = zmalloc_size(p);
+    zfree(p);
+    return actual;
+#endif
+}
+
 /* Moves the singleton `cand`, which a new holder of buf[0..len) is taking, into
  * the index. */
 static sds promoteCand(sds cand, uint64_t h, const char *buf, size_t len) {
@@ -562,10 +584,10 @@ static sds promoteCand(sds cand, uint64_t h, const char *buf, size_t len) {
     /* An equal string already in the index has reached INTERN_REFS_MAX. */
     if (!added) return cand;
     ch->where = INTERN_IN_INDEX;
-    size_t sz = internSize(cand);
+    ch->size = privateAllocSize(len);
     st.refs += ch->refcount;
-    st.shared_bytes += sz;
-    st.saved_bytes += (size_t)(ch->refcount - 1) * sz;
+    st.shared_bytes += internSharedAllocSize(cand);
+    st.saved_bytes += (size_t)(ch->refcount - 1) * ch->size;
     st.promotions++;
     hotStore(buf, len, cand);
     return cand;
@@ -624,6 +646,10 @@ static bool loadCanSpend(size_t bytes) {
      * admission can instead substantiate the budget with its linked SDSes. */
     size_t budget = LOAD_BOOTSTRAP + min(max(load_singletons, load_key_holders) * 4,
                                          max(load_private_bytes, load_key_private) / 100);
+    /* A directory of private owners uses more space per first sighting
+     * than intrusive links. Verified savings can finance further entries. */
+    if (load_raw_root || load_seen || load_saved) budget = max(budget, LOAD_OWNER_BOOTSTRAP);
+    budget += min(load_saved, st.saved_bytes);
     return load_growth + load_hdr_bytes + load_dir_bytes + (load_seen ? LOAD_FILTER_BYTES : 0) + bytes <= budget;
 }
 
@@ -640,11 +666,19 @@ static sds loadNewSlotString(const char *buf, size_t len, size_t base) {
     char type = sdsReqType(len);
     if (type == SDS_TYPE_5) type = SDS_TYPE_8;
     size_t bytes = sizeof(uint16_t) + sdsReqSize(len, type);
-    if (!load_hdr_space || allocClass(bytes) > base) return NULL;
+    if (!load_hdr_space || bytes > base) return NULL;
+    char *allocation = ztrymalloc(bytes);
+    if (!allocation || zmalloc_size(allocation) > base) {
+        zfree(allocation);
+        return NULL;
+    }
     unsigned page = __builtin_ctzll(load_hdr_space);
     loadHdrPage *p = load_hdr_pages[page];
     if (!p) {
-        if (!loadCanSpend(allocClass(sizeof(*p))) || !(p = ztrymalloc(sizeof(*p)))) return NULL;
+        if (!loadCanSpend(allocClass(sizeof(*p))) || !(p = ztrymalloc(sizeof(*p)))) {
+            zfree(allocation);
+            return NULL;
+        }
         load_hdr_slots[page] = UINT64_MAX;
         load_hdr_pages[page] = p;
         load_hdr_bytes += zmalloc_size(p);
@@ -654,7 +688,6 @@ static sds loadNewSlotString(const char *buf, size_t len, size_t base) {
     load_hdr_slots[page] &= ~(UINT64_C(1) << index);
     if (!load_hdr_slots[page]) load_hdr_space &= ~(UINT64_C(1) << page);
     uint16_t slot = page * LOAD_HDR_SLOTS + index;
-    char *allocation = zmalloc(bytes);
     memcpy(allocation, &slot, sizeof(slot));
     sds s = sdswrite(allocation + sizeof(slot), bytes - sizeof(slot), type, buf, len);
     sdsSetAuxBit(s, SDS_AUX_SHARED, 1);
@@ -679,6 +712,14 @@ static void loadDrainNode(void) {
     if (!load_garbage) return;
     loadNode *node = load_garbage;
     load_garbage = node->next;
+    for (unsigned i = 0; i < LOAD_FANOUT; i++) {
+        uintptr_t link = (uintptr_t)node->slots[i];
+        if ((link & 3) == LOAD_OWNER_TAG) {
+            loadOwner *owner = (void *)(link - LOAD_OWNER_TAG);
+            load_dir_bytes -= zmalloc_size(owner);
+            zfree(owner);
+        }
+    }
     load_dir_bytes -= zmalloc_size(node);
     zfree(node);
 }
@@ -744,10 +785,71 @@ static bool loadSeen(uint64_t h) {
     return seen;
 }
 
-static sds loadAdmit(const char *buf, size_t len, size_t priv_size) {
+/* A tightly sized RAW cannot carry the directory link for free. Remember
+ * its key until actual sharing can pay for prefixes. Resolve it afresh on
+ * a hit: defrag, replacement and async flush can all detach the old value. */
+static sds loadRawCandidate(serverDb *db, robj *owner, const char *buf, size_t len, uint64_t h) {
+    if (!load_raw_root && (!owner || !(load_raw_root = loadNewNode()))) return NULL;
+    loadNode *node = load_raw_root;
+    for (unsigned shift = 0; shift < 64; shift += 2) {
+        void **slot = &node->slots[(h >> shift) & (LOAD_FANOUT - 1)];
+        uintptr_t link = (uintptr_t)*slot;
+        if (!link) {
+            if (owner) {
+                sds key = objectGetKey(owner);
+                size_t keylen = sdslen(key);
+                char type = sdsReqType(keylen);
+                size_t bytes = sdsReqSize(keylen, type);
+                if (!loadCanSpend(sizeof(loadOwner) + bytes)) return NULL;
+                loadOwner *entry = ztrymalloc(sizeof(*entry) + bytes);
+                if (!entry) return NULL;
+                entry->db = db;
+                entry->hash = h;
+                entry->key = sdswrite((char *)(entry + 1), bytes, type, key, keylen);
+                *slot = (void *)((uintptr_t)entry | LOAD_OWNER_TAG);
+                load_dir_bytes += zmalloc_size(entry);
+                load_dir_peak = max(load_dir_peak, load_dir_bytes);
+            }
+            return NULL;
+        }
+        if (!(link & LOAD_OWNER_TAG)) {
+            node = *slot;
+            continue;
+        }
+        loadOwner *entry = (void *)(link - LOAD_OWNER_TAG);
+        if (entry->hash == h) {
+            int index = getKVStoreIndexForKey(entry->key);
+            hashtable *ht = kvstoreGetHashtable(entry->db->keys, index);
+            void **ref = ht ? hashtableFindRefNoRehash(ht, entry->key) : NULL;
+            robj *first = ref ? *ref : NULL;
+            if (!first || first == owner || first->type != OBJ_STRING || first->encoding != OBJ_ENCODING_RAW ||
+                first->refcount != 1 || bgIteration_isEntryInuse(first)) return NULL;
+            sds value = objectGetVal(first);
+            if (sdsIsShared(value) || value == buf || sdslen(value) != len || memcmp(value, buf, len)) return NULL;
+            sds sh = newShareable(buf, len);
+            *slot = NULL;
+            load_dir_bytes -= zmalloc_size(entry);
+            zfree(entry);
+            objectSetVal(first, sh);
+            sdsfree(value);
+            load_saved += internSize(sh);
+            return promoteCand(sh, h, sh, len);
+        }
+        if (!owner || shift == 62 || !(node = loadNewNode())) return NULL;
+        node->slots[(entry->hash >> (shift + 2)) & (LOAD_FANOUT - 1)] = *slot;
+        *slot = node;
+    }
+    return NULL;
+}
+
+static sds loadAdmit(const char *buf, size_t len, size_t priv_size, serverDb *db, robj *owner) {
     uint64_t h = hashtableGenHashFunction(buf, len);
     sds found = indexFind(buf, len, h);
-    if (found) return internHdrOf(found)->refcount < INTERN_REFS_MAX ? takeIndexed(found, NULL) : NULL;
+    if (found) {
+        if (internHdrOf(found)->refcount == INTERN_REFS_MAX) return NULL;
+        load_saved += internSize(found);
+        return takeIndexed(found, NULL);
+    }
     loadDrainNode();
     if (!load_root && !(load_root = loadNewNode())) return NULL;
     uint64_t route = len <= 256 ? h : loadHash(buf, len);
@@ -758,14 +860,24 @@ static sds loadAdmit(const char *buf, size_t len, size_t priv_size) {
         if (sdslen(c) == len && !memcmp(c, buf, len)) {
             loadUnlink(head, prev, c);
             loadCounted(c);
+            load_saved += internSize(c);
             return promoteCand(c, h, buf, len);
         }
         prev = c;
         count++;
     }
-    size_t base = priv_size ? allocClass(privateSize(len)) : 0;
+    size_t base = priv_size;
     size_t size = allocClass(shareableSize(len));
-    if (size > base && !loadSeen(h)) return NULL;
+    /* On allocators without a size-class query, the input SDS is the
+     * reliable measurement. Keeping its owner also covers a tightly sized
+     * allocator where no out-of-line first copy has space for the prefix. */
+    bool keep_owner = owner && base && size > base && size - base <= sizeof(internHdr);
+    bool remember_key = keep_owner && !load_saved;
+    if (load_raw_root || remember_key) {
+        found = loadRawCandidate(db, remember_key ? owner : NULL, buf, len, h);
+        if (found || remember_key) return found;
+    }
+    if (size > base && !keep_owner && !loadSeen(h)) return NULL;
     if (count >= LOAD_CHAIN_LIMIT) {
         if (shift >= 62) return NULL;
         loadNode *node = loadNewNode();
@@ -808,16 +920,10 @@ static void indexHeld(sds s);
 
 /* A first-sighting slot is weak. Only an equal string in an index can supply
  * bytes. An evicted singleton stays owned by its original holder. */
-static sds admitBytes(const char *buf, size_t len, size_t private_size, bool seed_misfit) {
+static sds admitBytes(const char *buf, size_t len, size_t private_size, serverDb *db, robj *owner) {
     if (unlikely(!intern_index)) createTables();
     st.sampled++;
-    if (unlikely(intern_loading)) return loadAdmit(buf, len, private_size);
-#ifndef USE_JEMALLOC
-    /* libc cannot predict the size class of a future allocation. Preserve a
-     * first out-of-line holder within the gross weak-allocation budget. An
-     * embedded owner still needs repeat evidence before allocating an SDS. */
-    if (private_size) seed_misfit = true;
-#endif
+    if (unlikely(intern_loading)) return loadAdmit(buf, len, private_size, db, owner);
     sds found = hotFind(buf, len);
     if (found) {
         if (internHdrOf(found)->refcount >= INTERN_REFS_MAX) return NULL;
@@ -840,19 +946,25 @@ static sds admitBytes(const char *buf, size_t len, size_t private_size, bool see
     probSlot *slot = &prob[h & (PROB_SETS * PROB_WAYS - 1)];
     bool repeated = slot->seen == h;
     slot->seen = h;
-    if (probation_bytes + allocClass(shareableSize(len)) > PROB_BYTES_MAX ||
-        (!seed_misfit && (!private_size || !shareableFits(len, private_size)))) {
-        if (!repeated) {
-            private_first_sightings++;
-            return NULL;
-        }
-        if (!internAllowLiveMiss()) return NULL;
-        sds sh = newShareable(buf, len);
-        indexHeld(sh);
-        return sh;
+    /* A bounded first sighting can pay for its prefix when sharing a pair
+     * will recover the cost. Check the actual allocation against both limits. */
+    bool seed = private_size && probation_bytes + shareableSize(len) <= PROB_BYTES_MAX;
+    if (!seed && !repeated) {
+        private_first_sightings++;
+        return NULL;
     }
     if (!internAllowLiveMiss()) return NULL;
     sds sh = newShareable(buf, len);
+    size_t size = internSize(sh);
+    if (!seed || probation_bytes + size > PROB_BYTES_MAX || size / 2 >= private_size) {
+        if (!repeated) {
+            freeShareable(sh);
+            private_first_sightings++;
+            return NULL;
+        }
+        indexHeld(sh);
+        return sh;
+    }
     probInsert(h, sh);
     return sh;
 }
@@ -863,7 +975,7 @@ static bool eligible(size_t len) {
 
 sds internAdmitSlow(sds s) {
     if (!intern_state.enabled || !eligible(sdslen(s))) return s;
-    sds sh = admitBytes(s, sdslen(s), sdsAllocSize(s), true);
+    sds sh = admitBytes(s, sdslen(s), zmalloc_size(sdsAllocPtr(s)), NULL, NULL);
     if (!sh) return s;
     sdsfree(s);
     return sh;
@@ -908,7 +1020,7 @@ void internLoadAbort(void) {
 }
 
 int internLoadWants(size_t len, int sds) {
-    return internLoadReady(len) && shareableFits(len, privateSize(len)) && (sds || !stringObjectWouldEmbed(len));
+    return internLoadReady(len) && shareableFits(len, allocClass(privateSize(len))) && (sds || !stringObjectWouldEmbed(len));
 }
 
 void *internLoadString(rio *rdb, size_t len, int sds, size_t *lenptr) {
@@ -945,10 +1057,10 @@ __attribute__((cold, noinline)) static void indexHeld(sds s) {
     /* An equal copy is already indexed; this one stays outside. */
     if (!added) return;
     h->where = INTERN_IN_INDEX;
-    size_t sz = internSize(s);
+    h->size = privateAllocSize(len);
     st.refs += h->refcount;
-    st.shared_bytes += sz;
-    st.saved_bytes += (size_t)(h->refcount - 1) * sz;
+    st.shared_bytes += internSharedAllocSize(s);
+    st.saved_bytes += (size_t)(h->refcount - 1) * h->size;
     st.promotions++;
     hotStore(s, len, s);
 }
@@ -990,7 +1102,7 @@ __attribute__((noinline, cold)) sds internOffer(sds s) {
  * hit or a repeated fingerprint justifies storing an external pointer. */
 sds internOfferInline(sds value) {
     if (sdsIsShared(value) || !eligible(sdslen(value))) return value;
-    sds shared = admitBytes(value, sdslen(value), 0, false);
+    sds shared = admitBytes(value, sdslen(value), 0, NULL, NULL);
     if (!shared) return value;
     sdsfree(value);
     return shared;
@@ -998,11 +1110,12 @@ sds internOfferInline(sds value) {
 
 /* Only exclusive RAW owners can replace an SDS in place. The caller installs
  * a new keyed object when an embedded value gains an external owner. */
-sds internOfferStoredString(robj *val) {
+sds internOfferStoredString(serverDb *db, robj *val) {
     if (val->type != OBJ_STRING || val->refcount != 1 || !sdsEncodedObject(val)) return NULL;
     sds s = objectGetVal(val);
     if (sdsIsShared(s) || !eligible(sdslen(s))) return NULL;
-    sds sh = admitBytes(s, sdslen(s), val->hasembval ? 0 : sdsAllocSize(s), false);
+    size_t size = val->hasembval ? 0 : zmalloc_size(sdsAllocPtr(s));
+    sds sh = admitBytes(s, sdslen(s), size, db, val);
     if (sh && !val->hasembval) {
         objectSetVal(val, sh);
         sdsfree(s);
@@ -1036,7 +1149,13 @@ __attribute__((noinline, cold)) sds internSetMember(sds sdsval, const char *str,
 }
 
 static sds internAdmitBufSlow(const char *buf, size_t len) {
-    sds sh = intern_state.enabled && eligible(len) ? admitBytes(buf, len, privateSize(len), true) : NULL;
+    if (!intern_state.enabled || !eligible(len)) return sdsnewlen(buf, len);
+#ifndef USE_JEMALLOC
+    /* Measure the actual private allocation when the loader cannot query its
+     * size in advance. The returned SDS remains the owner's copy on a miss. */
+    if (intern_loading) return internAdmitSlow(sdsnewlen(buf, len));
+#endif
+    sds sh = admitBytes(buf, len, allocClass(privateSize(len)), NULL, NULL);
     return sh ? sh : sdsnewlen(buf, len);
 }
 
@@ -1057,7 +1176,7 @@ static void releaseOnMain(sds s, uint32_t n) {
         uint32_t left = h->refcount - n;
         st.refs -= n;
         st.saved_bytes -= (size_t)(h->refcount - 1) * sz - (left ? (size_t)(left - 1) * sz : 0);
-        if (left == 0) st.shared_bytes -= sz;
+        if (left == 0) st.shared_bytes -= internSharedAllocSize(s);
     }
     if (h->where == INTERN_SHORT_SYMBOL) symbol_refs -= n;
     h->refcount -= n;
@@ -1942,14 +2061,17 @@ void internGetInfo(internInfo *info) {
     info->singletons = prob_count + load_singletons;
     info->refs = st.refs;
     info->shared_bytes = st.shared_bytes;
-    info->saved_bytes = st.saved_bytes;
     info->table_bytes = symbol_bucket_bytes;
     if (symbol_names) info->table_bytes += zmalloc_size(symbol_names);
     if (symbol_values) info->table_bytes += zmalloc_size(symbol_values);
-    if (intern_index) {
-        info->table_bytes += hashtableMemUsage(intern_index) + prob_nsets * PROB_WAYS * sizeof(probSlot);
-    }
-    info->table_bytes += load_hdr_bytes + load_dir_bytes + (load_seen ? zmalloc_size(load_seen) : 0);
+    size_t index_bytes = intern_index ? hashtableMemUsage(intern_index) : 0;
+    size_t load_tables = load_hdr_bytes + load_dir_bytes + (load_seen ? zmalloc_size(load_seen) : 0);
+    info->table_bytes += index_bytes + load_tables;
+    if (prob) info->table_bytes += prob_nsets * PROB_WAYS * sizeof(probSlot);
+    /* The duplicate holders avoid full private allocations. The index, load
+     * directory and any growing prefixes spend part of those savings. */
+    size_t overhead = index_bytes + load_tables + load_growth;
+    info->saved_bytes = st.saved_bytes - min(st.saved_bytes, overhead);
     info->hits = st.hits;
     info->hot_hits = st.hot_hits;
     info->promotions = st.promotions;
@@ -1967,7 +2089,7 @@ sds internCatInfo(sds info) {
                         (unsigned long long)walk.max_unit_us, walk.max_unit ? walk.max_unit : "none");
     info = sdscatprintf(info, "intern_converge_running:%d\r\nintern_converge_passes:%zu\r\nintern_converge_keys:%zu\r\nintern_converge_units:%zu\r\nintern_converge_cpu_us:%llu\r\nintern_converge_wall_us:%llu\r\nintern_converge_step_max_us:%llu\r\nintern_converge_cpu_max_us:%llu\r\n", walk.running, walk.passes, walk.keys_visited, walk.units, (unsigned long long)walk.cpu_us, (unsigned long long)walk.wall_us, (unsigned long long)walk.max_us, (unsigned long long)walk.max_cpu_us);
     info = internIdSetInfo(info);
-    info = sdscatprintf(info, "intern_load_directory_peak:%zu\r\nintern_load_growth_peak:%zu\r\nintern_load_filter_peak:%zu\r\nintern_load_scratch_peak:%zu\r\n", load_dir_peak, load_growth_peak, load_filter_peak, load_scratch_peak);
+    info = sdscatprintf(info, "intern_load_directory_bytes:%zu\r\nintern_load_directory_peak:%zu\r\nintern_load_growth_peak:%zu\r\nintern_load_filter_peak:%zu\r\nintern_load_scratch_peak:%zu\r\n", load_dir_bytes, load_dir_peak, load_growth_peak, load_filter_peak, load_scratch_peak);
     info = sdscatprintf(info, "intern_weak_bytes:%zu\r\nintern_private_first_sightings:%zu\r\n", probation_bytes, private_first_sightings);
     return sdscatprintf(info,
                         "intern_symbols:%zu\r\n"

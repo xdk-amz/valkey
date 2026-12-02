@@ -123,9 +123,21 @@ start_server {tags {"intern"} overrides {string-interning-enabled yes}} {
 
     test {DEBUG RELOAD shares values bigger as a shared copy from the second holder} {
         r flushall sync
-        # A shared copy of 250 bytes needs the next allocation size class.
+        # Use the 250-byte RAW fixture when the prefix takes it into a larger
+        # allocation class. An embedded value always needs a separate allocation.
+        set probe [string repeat w 250]
+        r config set string-interning-enabled no
+        r set probe $probe
+        set private [r memory usage probe]
+        r flushall sync
+        r config set string-interning-enabled yes
+        r set probe $probe
+        r set other $probe
+        set size [expr {[r memory usage probe] > $private + 8 ? 250 : 16}]
+        r flushall sync
+        set pad [string repeat w $size]
         for {set g 0} {$g < 1000} {incr g} {
-            set v [string range "[string repeat w 250]$g" end-249 end]
+            set v [string range "$pad$g" end-[expr {$size - 1}] end]
             for {set j 0} {$j < 3} {incr j} {r set k$g:$j $v}
         }
         # A synchronous flush leaves no old copy for the load to share.
@@ -138,20 +150,31 @@ start_server {tags {"intern"} overrides {string-interning-enabled yes}} {
 
     test {intern_saved_bytes matches the memory saved} {
         set n 20000
-        r flushall sync
-        intern_fill_pairs r string $n 1024 0
-        r debug reload
-        set distinct [s used_memory]
-        r flushall sync
-        intern_fill_pairs r string $n 1024
-        r debug reload
-        wait_for_condition 50 100 {
-            [intern_stat intern_refs] == $n / 2 && [s lazyfree_pending_objects] == 0
-        } else {
-            fail "references did not settle: [r info memory]"
+        foreach dup {0 1} {
+            # Load into a fresh reader in each case. Reusing the heap that built
+            # the dataset can change libc's usable sizes for the same requests.
+            start_server {overrides {string-interning-enabled yes string-interning-converge no replica-lazy-flush no}} {
+                set writer [srv -1 client]
+                $writer flushall sync
+                intern_fill_pairs $writer string $n 1024 $dup
+                $writer save
+                set source [file join [lindex [$writer config get dir] 1] [lindex [$writer config get dbfilename] 1]]
+                set target [file join [lindex [r config get dir] 1] [lindex [r config get dbfilename] 1]]
+                # The external-server harness uses the same instance for both clients.
+                if {$source ne $target} {file copy -force $source $target}
+                r debug reload nosave
+                wait_for_condition 50 100 {
+                    [intern_stat intern_refs] == $dup * $n / 2 && [s lazyfree_pending_objects] == 0 &&
+                    [intern_stat intern_load_directory_bytes] == 0
+                } else {
+                    fail "reload did not settle: [r info memory]"
+                }
+                set info [r info memory]
+                set used($dup) [getInfoProperty $info used_memory]
+                set saved [getInfoProperty $info intern_saved_bytes]
+            }
         }
-        set saved [intern_stat intern_saved_bytes]
-        assert_range [expr {$distinct - [s used_memory]}] [expr {$saved * 0.97}] [expr {$saved * 1.03}]
+        assert_range [expr {$used(0) - $used(1)}] [expr {$saved * 0.97}] [expr {$saved * 1.03}]
     } {} {needs:debug}
 
     test {intern_saved_bytes counts whole allocations} {
@@ -203,13 +226,16 @@ start_server {tags {"intern"} overrides {string-interning-enabled yes}} {
     } {} {external:skip}
 
     test {Shared references are released when keys and hash fields expire} {
-        r flushall
+        r flushall sync
         set v [string repeat e 300]
+        # Snapshot the references before active expiry can run between writes.
+        r multi
         for {set i 0} {$i < 1000} {incr i} {
             r set k$i $v px 100
             r hsetex h$i px 100 fields 1 f $v
         }
-        assert_morethan [intern_stat intern_refs] 1500
+        r info memory
+        assert_morethan [getInfoProperty [lindex [r exec] end] intern_refs] 1500
         wait_for_condition 100 100 {
             [r dbsize] == 0
         } else {
@@ -710,7 +736,8 @@ start_server {tags {intern needs:debug} overrides {string-interning-enabled no r
     test {A load with unique RAW strings bounds its singleton directory} {
         for {set i 0} {$i < 10000} {incr i} {r set k$i [format {%0299d} $i]}
         set digest [debug_digest]
-        r config set string-interning-enabled yes
+        # Measure load singletons without a concurrent resident walk.
+        r config set string-interning-enabled yes string-interning-converge no
         r debug reload
         assert_equal $digest [debug_digest]
         assert_morethan [intern_stat intern_load_directory_peak] 0

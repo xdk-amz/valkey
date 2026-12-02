@@ -448,7 +448,7 @@ static void dbInternStringAt(serverDb *db, robj **valref, void **location) {
         if (!expiry) return; /* An unusually long chain can keep its private owner. */
         serverAssert(*expiry == old);
     }
-    sds shared = internOfferStoredString(old);
+    sds shared = internOfferStoredString(db, old);
     if (!shared) return;
     robj *val = createObject(OBJ_STRING, shared);
     val = objectSetKeyAndExpire(val, objectGetKey(old), objectGetExpire(old));

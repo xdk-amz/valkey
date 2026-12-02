@@ -84,7 +84,8 @@ static inline sds internAdmit(sds s) {
 
 void internForgetFirstSightings(void);
 INTERN_COLD sds internOfferInline(sds value);
-INTERN_COLD sds internOfferStoredString(struct serverObject *val);
+struct serverDb;
+INTERN_COLD sds internOfferStoredString(struct serverDb *db, struct serverObject *val);
 
 /* Offers the value of a key that RESTORE, COPY or a load just stored. Only an
  * unshared object is changed, so no other reference sees its value pointer
@@ -121,7 +122,6 @@ int internApplyConfig(const char **err);
 int internApplyConverge(const char **err);
 void internWalkKeyspaceChanged(void);
 void internWalkReclaimTable(struct hashtable *table);
-struct serverDb;
 void internRampInitDb(struct serverDb *db);
 bool internAllowLiveMiss(void);
 int64_t internWalkCredit(int64_t credit, uint64_t elapsed, unsigned rate);

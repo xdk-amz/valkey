@@ -15,6 +15,7 @@ int internIdSetAdd(robj *o, char *str, size_t len, int is_sds);
 int internIdSetRemove(robj *o, char *str, size_t len, int is_sds);
 int internIdSetContains(robj *o, char *str, size_t len, int is_sds);
 hashtable *internIdSetPrivateTable(const robj *o);
+hashtable *internIdSetDefragTables(robj *o, void *(*move)(void *));
 size_t internIdSetSize(const robj *o);
 size_t internIdSetMemUsage(const robj *o, size_t samples);
 void internIdSetFree(robj *o);

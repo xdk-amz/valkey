@@ -208,11 +208,10 @@ TEST_F(InternTest, FilterResizeKeepsStringsFindable) {
     zfree(s);
 }
 
-/* Values whose shared copy fits the allocation size class of a private one: 80
- * bytes need 84 bytes privately and 92 shared, both in the 96-byte class. */
+/* Exercise a private SDS with room for the shared prefix on every allocator. */
 static sds loadValue(char *buf, int i) {
     snprintf(buf, 96, "load-value-%010d-padding-padding-padding-padding-padding-padding-padding", i);
-    return internNewFrom(buf, 80);
+    return internAdmitSlow(sdsMakeRoomFor(sdsnewlen(buf, 80), 8));
 }
 
 /* While loading, a value is shared with its first copy however many other
@@ -246,14 +245,15 @@ TEST_F(InternTest, LoadSharesAcrossTheWholeLoad) {
 /* A value whose shared copy needs a bigger allocation stays private for its
  * first holder while loading, and is shared from the second holder on. */
 TEST_F(InternTest, LoadMisfitSharesFromSecondHolder) {
-    /* 40 bytes: 44 bytes privately in the 48-byte class, 52 shared in the 56. */
-    const char *val = "load-misfit-value-forty-bytes-long-xxxxx";
-    ASSERT_EQ(strlen(val), 40u);
+    /* Fill the private allocation so a prefixed copy needs more space. */
+    sds val = sdsnew("load-misfit-value-forty-bytes-long-xxxxx");
+    val = sdsgrowzero(val, sdsalloc(val));
     internLoadBegin();
-    sds a = internNewFrom(val, 40);
-    sds b = internNewFrom(val, 40);
-    sds c = internNewFrom(val, 40);
+    sds a = internNewFrom(val, sdslen(val));
+    sds b = internNewFrom(val, sdslen(val));
+    sds c = internNewFrom(val, sdslen(val));
     internLoadEnd();
+    sdsfree(val);
     EXPECT_FALSE(sdsIsShared(a));
     EXPECT_TRUE(sdsIsShared(b));
     EXPECT_EQ(b, c);

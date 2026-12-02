@@ -40,6 +40,7 @@
 
 #include "server.h"
 #include "intern.h"
+#include "internset.h"
 #include "ordered_index.h"
 #include "hashtable.h"
 #include "eval.h"
@@ -405,10 +406,8 @@ static void scanHashtableCallbackCountScanned(void *privdata, void *elemref) {
     server.stat_active_defrag_scanned++;
 }
 
-static void scanLaterSet(robj *ob, unsigned long *cursor) {
-    serverAssert(ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_HASHTABLE);
-    hashtable *ht = objectGetVal(ob);
-    *cursor = hashtableScanDefrag(ht, *cursor, activeDefragSdsHashtableCallback, NULL, activeDefragAlloc, HASHTABLE_SCAN_EMIT_REF);
+static unsigned long scanSetTable(hashtable *ht, unsigned long cursor) {
+    return hashtableScanDefrag(ht, cursor, activeDefragSdsHashtableCallback, NULL, activeDefragAlloc, HASHTABLE_SCAN_EMIT_REF);
 }
 
 static void scanLaterHash(robj *ob, unsigned long *cursor) {
@@ -475,19 +474,26 @@ static void defragHash(robj *ob) {
 }
 
 static void defragSet(robj *ob) {
-    serverAssert(ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_HASHTABLE);
-    hashtable *ht = objectGetVal(ob);
+    hashtable *ht;
+    if (ob->encoding == OBJ_ENCODING_INTERNSET) {
+        ht = internIdSetDefragTables(ob, activeDefragAlloc);
+        if (!ht) return;
+    } else {
+        ht = objectGetVal(ob);
+        hashtable *moved = hashtableDefragTables(ht, activeDefragAlloc);
+        if (moved) {
+            objectSetVal(ob, moved);
+            ht = moved;
+        }
+    }
     if (hashtableSize(ht) > server.active_defrag_max_scan_fields) {
         defragLater(ob);
     } else {
         unsigned long cursor = 0;
         do {
-            cursor = hashtableScanDefrag(ht, cursor, activeDefragSdsHashtableCallback, NULL, activeDefragAlloc, HASHTABLE_SCAN_EMIT_REF);
+            cursor = scanSetTable(ht, cursor);
         } while (cursor != 0);
     }
-    /* defrag the hashtable struct and tables */
-    hashtable *new_hashtable = hashtableDefragTables(ht, activeDefragAlloc);
-    if (new_hashtable) objectSetVal(ob, new_hashtable);
 }
 
 /* Defrag callback for radix tree iterator, called for each node,
@@ -695,12 +701,11 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
             serverPanic("Unknown list encoding");
         }
     } else if (ob->type == OBJ_SET) {
-        if (ob->encoding == OBJ_ENCODING_INTERNSET) return; /* Stable shared pages. */
         if (ob->encoding == OBJ_ENCODING_INTERNPARTS) {
             internPartsDefrag(ob, activeDefragAlloc);
             return;
         }
-        if (ob->encoding == OBJ_ENCODING_HASHTABLE) {
+        if (ob->encoding == OBJ_ENCODING_HASHTABLE || ob->encoding == OBJ_ENCODING_INTERNSET) {
             defragSet(ob);
         } else if (ob->encoding == OBJ_ENCODING_INTSET || ob->encoding == OBJ_ENCODING_LISTPACK || ob->encoding == OBJ_ENCODING_INTERNPACK) {
             void *newptr, *ptr = objectGetVal(ob);
@@ -786,7 +791,11 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, in
         if (ob->type == OBJ_LIST && ob->encoding == OBJ_ENCODING_QUICKLIST) {
             return scanLaterList(ob, cursor, endtime);
         } else if (ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_HASHTABLE) {
-            scanLaterSet(ob, cursor);
+            *cursor = scanSetTable(objectGetVal(ob), *cursor);
+        } else if (ob->type == OBJ_SET && ob->encoding == OBJ_ENCODING_INTERNSET) {
+            /* The resident walk may have drained the private table since scheduling. */
+            hashtable *ht = internIdSetPrivateTable(ob);
+            *cursor = ht ? scanSetTable(ht, *cursor) : 0;
         } else if (ob->type == OBJ_ZSET && ob->encoding == OBJ_ENCODING_BTREE) {
             scanLaterZset(ob, cursor);
         } else if (ob->type == OBJ_HASH && ob->encoding == OBJ_ENCODING_HASHTABLE) {

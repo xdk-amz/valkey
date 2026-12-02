@@ -699,6 +699,22 @@ hashtable *internIdSetPrivateTable(const robj *o) {
     return ((idSet *)objectGetVal(o))->private;
 }
 
+/* The ID pages are shared across sets. The wrapper and its fallback table
+ * belong to this set, and the caller can scan the latter like a native set. */
+hashtable *internIdSetDefragTables(robj *o, void *(*move)(void *)) {
+    idSet *s = objectGetVal(o);
+    idSet *moved = move(s);
+    if (moved) {
+        objectSetVal(o, moved);
+        s = moved;
+    }
+    if (s->private) {
+        hashtable *ht = hashtableDefragTables(s->private, move);
+        if (ht) s->private = ht;
+    }
+    return s->private;
+}
+
 size_t internIdSetSize(const robj *o) {
     idSet *s = objectGetVal(o);
     return (s->root ? s->root->count : 0) + privateCount(s) + (s->source ? setTypeSize(s->source) : 0);
