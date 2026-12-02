@@ -224,6 +224,8 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
         debugServerAssertWithInfo(NULL, key, kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key)) == NULL);
     }
 
+    if (unlikely(intern_state.enabled && db->intern_generation != intern_state.generation)) internRampInitDb(db);
+
     /* Not existing. Convert val to valkey object and insert. */
     robj *val = *valref;
     val = objectSetKeyAndExpire(val, objectGetVal(key), -1);
@@ -429,7 +431,7 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
 
 /* Replacing the keyed allocation releases the space used by an embedded
  * first copy. Keep the DB and expiry tables pointing to the same owner. */
-void dbInternStoredString(serverDb *db, robj **valref) {
+static void dbInternStringAt(serverDb *db, robj **valref, void **location) {
     robj *old = *valref;
     /* A queued command may have parsed a hot hit before CONFIG disabled
      * sharing. Its new database owner must receive private bytes. */
@@ -438,6 +440,14 @@ void dbInternStoredString(serverDb *db, robj **valref) {
             internUnshareStringObject(old);
         return;
     }
+    sds name = objectGetKey(old);
+    void **expiry = NULL;
+    if (location && objectGetExpire(old) != EXPIRY_NONE) {
+        int slot = getKVStoreIndexForKey(name);
+        expiry = hashtableFindRefNoRehash(kvstoreGetHashtable(db->expires, slot), name);
+        if (!expiry) return; /* An unusually long chain can keep its private owner. */
+        serverAssert(*expiry == old);
+    }
     sds shared = internOfferStoredString(old);
     if (!shared) return;
     robj *val = createObject(OBJ_STRING, shared);
@@ -445,18 +455,26 @@ void dbInternStoredString(serverDb *db, robj **valref) {
     objectSetLRU(val, objectGetLRU(old));
     objectCopyMetadata(val, old);
     bgIteration_updateDbEntryPtr(old, val);
-    sds name = objectGetKey(old);
     int slot = getKVStoreIndexForKey(name);
-    void **ref = kvstoreHashtableFindRef(db->keys, slot, name);
+    void **ref = location ? location : kvstoreHashtableFindRef(db->keys, slot, name);
     serverAssert(ref && *ref == old);
     *ref = val;
     if (objectGetExpire(old) != EXPIRY_NONE) {
-        ref = kvstoreHashtableFindRef(db->expires, slot, name);
+        ref = location ? expiry : kvstoreHashtableFindRef(db->expires, slot, name);
         serverAssert(ref && *ref == old);
         *ref = val;
     }
     *valref = val;
     decrRefCount(old);
+}
+
+void dbInternStoredString(serverDb *db, robj **valref) {
+    dbInternStringAt(db, valref, NULL);
+}
+
+void dbInternResidentString(serverDb *db, void **location) {
+    robj *val = *location;
+    dbInternStringAt(db, &val, location);
 }
 
 /* High level Set operation. This function can be used in order to set
@@ -720,6 +738,7 @@ long long emptyDbStructure(serverDb **dbarray, int dbnum, int async, void(callba
  * database(s). Otherwise, -1 is returned in the specific case the
  * DB number is out of range, and errno is set to EINVAL. */
 long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
+    internWalkKeyspaceChanged();
     int async = (flags & EMPTYDB_ASYNC);
     int with_functions = !(flags & EMPTYDB_NOFUNCTIONS);
     ValkeyModuleFlushInfoV1 fi = {VALKEYMODULE_FLUSHINFO_VERSION, !async, dbnum};
@@ -1624,6 +1643,7 @@ void shutdownCommand(client *c) {
 }
 
 void renameGenericCommand(client *c, int nx) {
+    internWalkKeyspaceChanged();
     robj *o;
     long long expire;
     int samekey = 0;
@@ -1671,6 +1691,7 @@ void renamenxCommand(client *c) {
 }
 
 void moveCommand(client *c) {
+    internWalkKeyspaceChanged();
     robj *o;
     serverDb *src, *dst;
     int srcid, dbid;
@@ -1911,6 +1932,7 @@ static void copyDbExpiry(serverDb *target, const serverDb *source) {
 int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
+    internWalkKeyspaceChanged();
     bgIteration_swapdb(id1, id2);
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
@@ -1957,6 +1979,7 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    internWalkKeyspaceChanged();
     /* The old main DB stops being the active keyspace here. Synchronously tear
      * down any background iterators (e.g. a forkless save) borrowing live
      * references into it, before the old keyspace is handed off to be freed. */

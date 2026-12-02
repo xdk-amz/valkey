@@ -317,6 +317,7 @@ struct hashtable {
     int8_t bucket_exp[2];      /* Exponent for num buckets (num = 1 << exp). */
     int16_t pause_rehash;      /* Non-zero = rehashing is paused */
     int16_t pause_auto_shrink; /* Non-zero = automatic resizing disallowed. */
+    bool walk_valid;           /* A bounded walk currently has a valid chain position. */
     size_t child_buckets[2];   /* Number of allocated child buckets. */
     iter *safe_iterators;      /* Head of linked list of safe iterators */
     void *metadata[];
@@ -487,6 +488,7 @@ static signed char nextBucketExp(size_t min_capacity) {
 
 /* This function swaps ht[0] and ht[1] in the hashtable. */
 static void swapTables(hashtable *ht) {
+    ht->walk_valid = false;
     assert(hashtableIsRehashing(ht));
 
     SWAP(ht->tables[0], ht->tables[1], bucket *);
@@ -600,6 +602,7 @@ static void dismissRehashedBucketsIfNeeded(hashtable *ht) {
  * to the new one, this function should be called immediately to
  * handle the cleanup of old buckets, such as clearing presence bits. */
 static void rehashStepFinalize(hashtable *ht) {
+    ht->walk_valid = false;
     size_t idx = ht->rehash_idx;
     /* Free child bucket. */
     bucket *b = getChildBucket(ht->tables[0] + idx);
@@ -713,6 +716,35 @@ static void rehashStepShrink(hashtable *ht) {
     rehashStepFinalize(ht);
 }
 
+/* The resident string index can hold large keys. Rehashing an entire bucket
+ * chain during a single admission would charge all of their hashes to one
+ * unit. Keep the partially drained chain searchable in the old table. */
+static void rehashOneEntry(hashtable *ht) {
+    bucket *root = ht->tables[0] + ht->rehash_idx;
+    bucket *child = getChildBucket(root);
+    bucket *b = child ? child : root;
+    if (b->presence) {
+        int pos = __builtin_ctz(b->presence);
+        void *entry = b->entries[pos];
+        bool shrink = ht->bucket_exp[1] < ht->bucket_exp[0];
+        uint64_t hash = shrink ? (uint64_t)ht->rehash_idx : hashKey(ht, entryGetKey(ht, entry));
+        rehashEntry(ht, entry, hash, b->hashes[pos]);
+        b->presence &= ~(1 << pos);
+    } else if (child) {
+        bucket *next = getChildBucket(child);
+        if (next)
+            root->entries[ENTRIES_PER_BUCKET - 1] = next;
+        else
+            root->chained = 0;
+        zfree(child);
+        ht->child_buckets[0]--;
+        if (ht->type->trackMemUsage) ht->type->trackMemUsage(ht, -sizeof(bucket));
+    } else {
+        rehashStepFinalize(ht);
+    }
+    ht->walk_valid = false;
+}
+
 /* Performs one step of incremental rehashing.
  *
  * Note that a rehashing step consists in moving a bucket and all its child buckets,
@@ -720,11 +752,13 @@ static void rehashStepShrink(hashtable *ht) {
  * old to the new hash table. */
 static void rehashStep(hashtable *ht) {
     assert(hashtableIsRehashing(ht));
-    if (ht->bucket_exp[1] < ht->bucket_exp[0]) {
+    if (ht->type->rehash_one_entry) {
+        rehashOneEntry(ht);
+    } else if (ht->bucket_exp[1] < ht->bucket_exp[0]) {
         rehashStepShrink(ht);
-        return;
+    } else {
+        rehashStepExpand(ht);
     }
-    rehashStepExpand(ht);
 }
 
 /* Called internally on lookup and other reads to the table. */
@@ -911,13 +945,9 @@ static int findKeyInBucketNeon(hashtable *ht, bucket *b, uint8_t h2, const void 
  *
  * If 'table_index' is provided, it is set to the index of the table (0 or 1)
  * the returned bucket belongs to. */
-static bucket *findBucket(hashtable *ht, uint64_t hash, const void *key, int *pos_in_bucket, int *table_index) {
-    if (hashtableSize(ht) == 0) return 0;
+static inline bucket *findBucketNoRehash(hashtable *ht, uint64_t hash, const void *key, int *pos_in_bucket, int *table_index, unsigned limit) {
     uint8_t h2 = highBits(hash);
     int table;
-
-    /* Do some incremental rehashing. */
-    rehashStepOnReadIfNeeded(ht);
 
     for (table = 0; table <= 1; table++) {
         if (ht->used[table] == 0) continue;
@@ -942,9 +972,23 @@ static bucket *findBucket(hashtable *ht, uint64_t hash, const void *key, int *po
             }
 #endif
             b = getChildBucket(b);
+            if (limit && !--limit) return NULL;
         } while (b != NULL);
     }
     return NULL;
+}
+
+static bucket *findBucket(hashtable *ht, uint64_t hash, const void *key, int *pos, int *table) {
+    if (!hashtableSize(ht)) return NULL;
+    rehashStepOnReadIfNeeded(ht);
+    return findBucketNoRehash(ht, hash, key, pos, table, 0);
+}
+
+void **hashtableFindRefNoRehash(hashtable *ht, const void *key) {
+    if (!ht || !hashtableSize(ht)) return NULL;
+    int pos;
+    bucket *b = findBucketNoRehash(ht, hashKey(ht, key), key, &pos, NULL, 8);
+    return b ? &b->entries[pos] : NULL;
 }
 
 /* Move an entry from one bucket to another. */
@@ -986,6 +1030,7 @@ static void bucketConvertToUnchained(bucket *b) {
  * This function needs the penultimate 'before_last' bucket in the chain, to be
  * able to update it when the last bucket is freed. */
 static void pruneLastBucket(hashtable *ht, bucket *before_last, bucket *last, int table_index) {
+    ht->walk_valid = false;
     assert(before_last->chained && getChildBucket(before_last) == last);
     assert(!last->chained);
     assert(last->presence == 0 || __builtin_popcount(last->presence) == 1);
@@ -1038,6 +1083,7 @@ static void compactBucketChain(hashtable *ht, size_t bucket_index, int table_ind
             /* Empty bucket in the middle of the chain. Remove it from the chain. */
             bucket *next_next = getChildBucket(next);
             b->entries[ENTRIES_PER_BUCKET - 1] = next_next;
+            ht->walk_valid = false;
             zfree(next);
             if (ht->type->trackMemUsage) ht->type->trackMemUsage(ht, -sizeof(bucket));
             ht->child_buckets[table_index]--;
@@ -1275,6 +1321,7 @@ hashtable *hashtableCreate(hashtableType *type) {
     ht->pause_rehash = 0;
     ht->pause_auto_shrink = 0;
     ht->safe_iterators = NULL;
+    ht->walk_valid = false;
     resetTable(ht, 0);
     resetTable(ht, 1);
     if (type->trackMemUsage) type->trackMemUsage(ht, alloc_size);
@@ -1284,6 +1331,7 @@ hashtable *hashtableCreate(hashtableType *type) {
 /* Deletes all the entries. If a callback is provided, it is called from time
  * to time to indicate progress. */
 void hashtableEmpty(hashtable *ht, void(callback)(hashtable *)) {
+    ht->walk_valid = false;
     if (hashtableIsRehashing(ht)) {
         /* Pretend rehashing completed. */
         if (ht->type->rehashingCompleted) ht->type->rehashingCompleted(ht);
@@ -1593,6 +1641,7 @@ bool hashtableRightsizeIfNeeded(hashtable *ht) {
  * making the 'ht' pointer invalid. */
 hashtable *hashtableDefragTables(hashtable *ht, void *(*defragfn)(void *)) {
     /* The hashtable struct */
+    ht->walk_valid = false;
     hashtable *ht1 = defragfn(ht);
     if (ht1 != NULL) ht = ht1;
     /* The tables */
@@ -2136,6 +2185,7 @@ size_t hashtableScanDefrag(hashtable *ht, size_t cursor, hashtableScanFunction f
 
     /* Flags. */
     int emit_ref = (flags & HASHTABLE_SCAN_EMIT_REF);
+    if (defragfn) ht->walk_valid = false;
 
     if (!hashtableIsRehashing(ht)) {
         /* Emit entries at the cursor index. */
@@ -2245,6 +2295,94 @@ size_t hashtableScanDefrag(hashtable *ht, size_t cursor, hashtableScanFunction f
     }
     hashtableResumeRehashing(ht);
     return cursor;
+}
+
+/* At most one entry or one empty bucket fragment per call. The caller
+ * resolves the current owner before resuming. A newly created, emptied or
+ * relocated table has walk_valid cleared. Removing/moving any child bucket
+ * clears it too, so an invalidated cursor restarts its current root bucket.
+ * No iterator is registered on a table that may be handed to lazyfree. */
+bool hashtableWalkStep(hashtable *ht, hashtableWalk *walk, void ***ref, hashtablePosition *where) {
+    *ref = NULL;
+    if (!ht || !hashtableSize(ht)) return false;
+    if (walk->owner != ht || walk->primary != ht->tables[0]) {
+        *walk = (hashtableWalk){.owner = ht, .primary = ht->tables[0]};
+    }
+    if (!ht->walk_valid) {
+        walk->chain = NULL;
+        walk->pos = 0;
+    }
+    if (walk->index >= numBuckets(ht->bucket_exp[walk->table])) {
+        if (walk->table || !ht->tables[1]) return false;
+        walk->table++;
+        walk->index = 0;
+        walk->chain = NULL;
+        walk->pos = 0;
+    }
+    bucket *b = walk->chain ? walk->chain : &ht->tables[walk->table][walk->index];
+    unsigned mask = b->presence & (~0u << walk->pos);
+    if (mask) {
+        unsigned pos = __builtin_ctz(mask);
+        *ref = &b->entries[pos];
+        if (where) *positionFromOpaque(where) = (position){.bucket = b, .pos_in_bucket = pos, .table_index = walk->table};
+        walk->pos = pos + 1;
+        if (mask & (mask - 1)) {
+            walk->chain = b;
+            ht->walk_valid = true;
+            return true;
+        }
+    }
+    walk->pos = 0;
+    walk->chain = getChildBucket(b);
+    if (!walk->chain) walk->index++;
+    ht->walk_valid = true;
+    return true;
+}
+
+/* Revalidate the saved slot before touching its bucket. Compaction,
+ * rehash, defrag and table replacement invalidate the saved address. */
+void **hashtableWalkCurrent(hashtable *ht, hashtableWalk *walk, hashtablePosition *where) {
+    if (!ht || !ht->walk_valid || walk->owner != ht || walk->primary != ht->tables[0]) return NULL;
+    position *p = positionFromOpaque(where);
+    return isPositionFilled(p->bucket, p->pos_in_bucket) ? &p->bucket->entries[p->pos_in_bucket] : NULL;
+}
+
+/* Remove the just-visited member without relocating the next bucket or
+ * starting a resize. The caller reclaims the empty source in bounded steps. */
+void hashtableWalkPop(hashtable *ht, hashtablePosition *where) {
+    position *p = positionFromOpaque(where);
+    assert(isPositionFilled(p->bucket, p->pos_in_bucket));
+    p->bucket->presence &= ~(1 << p->pos_in_bucket);
+    ht->used[p->table_index]--;
+}
+
+/* Prune one fragment of a detached, empty table. The caller can dispose of
+ * its backing arrays on a worker once there are no more linked buckets. */
+bool hashtablePruneEmptyStep(hashtable *ht, size_t *cursor) {
+    assert(!hashtableSize(ht));
+    size_t first = numBuckets(ht->bucket_exp[0]);
+    int table = *cursor >= first;
+    size_t idx = table ? *cursor - first : *cursor;
+    if (!ht->child_buckets[table]) {
+        *cursor = first;
+        return !table && ht->child_buckets[1];
+    }
+    assert(idx < numBuckets(ht->bucket_exp[table]));
+    bucket *root = ht->tables[table] + idx;
+    bucket *child = getChildBucket(root);
+    if (child) {
+        bucket *next = getChildBucket(child);
+        if (next)
+            root->entries[ENTRIES_PER_BUCKET - 1] = next;
+        else
+            bucketConvertToUnchained(root);
+        zfree(child);
+        ht->child_buckets[table]--;
+        if (ht->type->trackMemUsage) ht->type->trackMemUsage(ht, -sizeof(bucket));
+    } else {
+        (*cursor)++;
+    }
+    return true;
 }
 
 /* --- Iterator --- */

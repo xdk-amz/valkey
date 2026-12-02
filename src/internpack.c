@@ -312,6 +312,79 @@ void internPackTryEncode(robj *o) {
     o->encoding = OBJ_ENCODING_INTERNPACK;
 }
 
+/* One resident listpack can span event-loop turns. Both the source bytes
+ * and the partially built blocks belong to the walk. No pointer into the
+ * keyspace or borrowed symbol reference survives a yield. */
+typedef struct {
+    packBuilder builder;
+    size_t size;
+    int type;
+    unsigned char *next;
+    unsigned char snapshot[8192];
+} packWalk;
+static packWalk *building;
+
+void internPackWalkCancel(void) {
+    if (!building) return;
+    if (building->builder.lp) {
+        builderFlush(&building->builder);
+        robj *old = createObject(building->type, building->builder.lp);
+        old->encoding = OBJ_ENCODING_INTERNPACK;
+        lazyfreeScheduleObject(old);
+    }
+    zfree(building);
+    building = NULL;
+}
+
+/* A true return keeps the logical key as the continuation. */
+bool internPackWalk(robj *o, monotime deadline, size_t *units) {
+    unsigned char *lp = objectGetVal(o);
+    size_t size = lpBytes(lp);
+    unsigned arity = o->type == OBJ_HASH ? 2 : 1;
+    if (building && building->builder.lp && (building->type != o->type || size != building->size || memcmp(building->snapshot, lp, size))) {
+        internPackWalkCancel();
+        return true;
+    }
+    if (size > sizeof(building->snapshot) || lpCachedLength(lp) >= INTERN_PACK_MAX_ITEMS * arity) {
+        internPartsTryStart(o);
+        return o->encoding == OBJ_ENCODING_INTERNPARTS;
+    }
+    if (lpIsMetadata(lpStart(lp))) return false;
+    if (!building) building = zcalloc(sizeof(*building));
+    packBuilder *b = &building->builder;
+    if (!b->lp) {
+        memcpy(building->snapshot, lp, size);
+        building->size = size;
+        building->type = o->type;
+        building->next = lpFirst(building->snapshot);
+        b->lp = lpNew(0);
+    }
+    unsigned char kb[LP_INTBUF_SIZE], vb[LP_INTBUF_SIZE];
+    while (building->next) {
+        unsigned char *p = building->next;
+        int64_t n, vn = 0;
+        unsigned char *key = lpGet(p, &n, kb), *value = NULL;
+        if (arity == 2) {
+            p = lpNext(building->snapshot, p);
+            value = lpGet(p, &vn, vb);
+        }
+        if (n > INTERN_PACK_MAX_STRING || vn > INTERN_PACK_MAX_STRING || lpGetMetadata(building->snapshot, p)) {
+            internPackWalkCancel();
+            return false;
+        }
+        builderAdd(b, key, n, value, vn);
+        building->next = lpNext(building->snapshot, p);
+        (*units)++;
+        if (getMonotonicUs() >= deadline) return true;
+    }
+    builderFlush(b);
+    lpFree(lp);
+    objectSetVal(o, b->lp);
+    o->encoding = OBJ_ENCODING_INTERNPACK;
+    b->lp = NULL;
+    return false;
+}
+
 robj *internPackDup(robj *o) {
     if (!intern_is_main || !intern_state.enabled || server.in_fork_child) {
         robj *dup = createObject(o->type, internPackPlain(o));
@@ -454,17 +527,18 @@ void internPartsDrop(robj *o, internPart *part) {
 
 /* Detach at most one block, in place, and prepend it to the converted
  * suffix. Its original field order survives every intermediate state. */
-void internPartsStep(robj *o) {
+bool internPartsStep(robj *o) {
     internParts *parts = objectGetVal(o);
     internPart *source = parts->source;
-    if (!source || !intern_is_main || !intern_state.enabled || server.in_fork_child) return;
+    if (!source || !intern_is_main || !intern_state.enabled || server.in_fork_child) return false;
     robj *src = source->object;
     unsigned char *lp = objectGetVal(src);
-    if (src->encoding != OBJ_ENCODING_LISTPACK || lpIsMetadata(lpStart(lp))) return;
+    if (src->encoding != OBJ_ENCODING_LISTPACK || lpIsMetadata(lpStart(lp))) return false;
     unsigned char *end = lpLast(lp), *first = end;
     unsigned int n = 0, arity = o->type == OBJ_HASH ? 2 : 1;
     unsigned char kbuf[LP_INTBUF_SIZE], vbuf[LP_INTBUF_SIZE];
     while (end && n < BLOCK_ITEMS) {
+        if (n && internSliceExpired()) return true;
         int64_t len;
         lpGet(end, &len, vbuf);
         if (len > INTERN_PACK_MAX_STRING || lpGetMetadata(lp, end)) break;
@@ -480,10 +554,10 @@ void internPartsStep(robj *o) {
         /* A private field or member may be longer than a short token with
          * nondefault limits. Detach it in native form if its payload fits
          * one step, so it does not hide eligible items earlier in the LP. */
-        if (!end || lpGetMetadata(lp, end)) return;
+        if (!end || lpGetMetadata(lp, end)) return false;
         first = arity == 2 ? lpPrev(lp, end) : end;
         size_t size = lp + lpBytes(lp) - 1 - first;
-        if (size > 8192) return;
+        if (size > 8192) return false;
         unsigned char *literal = lpNew(size + LP_EMPTY_BYTES);
         for (unsigned char *e = first; e; e = lpNext(lp, e)) {
             int64_t len;
@@ -497,7 +571,7 @@ void internPartsStep(robj *o) {
         lpTruncateTail(lp, first, arity);
         internPartsRefresh(o, source);
         if (!lpFirst(lp)) internPartsDrop(o, source);
-        return;
+        return true;
     }
     packBuilder b = {.lp = lpNew(0)};
     unsigned char *p = first;
@@ -519,6 +593,7 @@ void internPartsStep(robj *o) {
     lpTruncateTail(lp, first, n * arity);
     internPartsRefresh(o, source);
     if (!lpFirst(lp)) internPartsDrop(o, source);
+    return true;
 }
 
 internPart *internPartsFind(const robj *o, const char *key, size_t len) {

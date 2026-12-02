@@ -981,6 +981,8 @@ typedef struct replBufBlock {
  * database. The database number is the 'id' field in the structure. */
 typedef struct serverDb {
     kvstore *keys;                        /* The keyspace for this DB */
+    uint64_t intern_generation;
+    unsigned intern_ramp_progress, intern_misses;
     kvstore *expires;                     /* Timeout of keys with a timeout set */
     kvstore *keys_with_volatile_items;    /* Keys with volatile items */
     dict *blocking_keys;                  /* Keys with clients waiting for data (BLPOP)*/
@@ -3014,6 +3016,8 @@ bool internPackDelete(robj *o, const char *key, size_t len);
 unsigned char *internPackPlain(const robj *o);
 void internPackMaterialize(robj *o);
 void internPackTryEncode(robj *o);
+bool internPackWalk(robj *o, monotime deadline, size_t *units);
+void internPackWalkCancel(void);
 void internPackFree(const robj *o);
 size_t internPackMemUsage(const robj *o);
 robj *internPackDup(robj *o);
@@ -3032,7 +3036,7 @@ typedef struct internParts {
     bool unknown_count; /* count excludes the native source while its header is saturated */
 } internParts;
 void internPartsTryStart(robj *o);
-void internPartsStep(robj *o);
+bool internPartsStep(robj *o);
 internPart *internPartsFind(const robj *o, const char *key, size_t len);
 internPart *internPartsAppend(robj *o);
 void internPartsDrop(robj *o, internPart *part);
@@ -4127,6 +4131,7 @@ int objectSetLRUOrLFU(robj *val, long long lfu_freq, long long lru_idle_secs);
 void dbAdd(serverDb *db, robj *key, robj **valref);
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref);
 void dbInternStoredString(serverDb *db, robj **valref);
+void dbInternResidentString(serverDb *db, void **location);
 void dbReplaceValue(serverDb *db, robj *key, robj **valref);
 
 #define SETKEY_KEEPTTL 1

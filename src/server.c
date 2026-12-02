@@ -3062,6 +3062,8 @@ serverDb *createDatabase(int id) {
     }
 
     serverDb *db = zmalloc(sizeof(serverDb));
+    db->intern_generation = 0;
+    db->intern_ramp_progress = db->intern_misses = 0;
     db->keys = kvstoreCreate(&kvstoreKeysHashtableType, slot_count_bits, flags);
     db->expires = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);
     db->keys_with_volatile_items = kvstoreCreate(&kvstoreExpiresHashtableType, slot_count_bits, flags);

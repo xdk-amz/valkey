@@ -7,6 +7,9 @@
 #include "internset.h"
 #include "server.h"
 #include "intern.h"
+#include "bgiteration.h"
+#include "bio.h"
+#include "entry.h"
 
 #include <stdatomic.h>
 
@@ -187,6 +190,7 @@ static int indexCompare(const void *a, const void *b) {
 static hashtableType internIndexType = {
     .hashFunction = indexHash,
     .keyCompare = indexCompare,
+    .rehash_one_entry = 1,
 };
 
 /*-----------------------------------------------------------------------------
@@ -240,7 +244,7 @@ static inline void hotStore(const char *p, size_t len, sds s) {
     __atomic_store_n(&hot[i].tag, m, __ATOMIC_RELAXED);
     __atomic_store_n(&hot[i].s, s, __ATOMIC_RELEASE);
     if (!hotUsed(i)) __atomic_store_n(&intern_state.hot_count, intern_state.hot_count + 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&hot_used[i >> 6], hot_used[i >> 6] | (1ull << (i & 63)), __ATOMIC_RELAXED);
+    __atomic_store_n(&hot_used[i >> 6], hot_used[i >> 6] | (1ull << (i & 63)), __ATOMIC_RELEASE);
 }
 
 static inline void hotForget(sds s) {
@@ -279,6 +283,7 @@ static inline probSlot *probSet(uint64_t h) {
 /* Fingerprints describe writes to the current keyspace. After FLUSHALL an
  * earlier private value is no longer evidence of a resident first copy. */
 void internForgetFirstSightings(void) {
+    if (!prob) return;
     for (size_t i = 0; i < PROB_SETS * PROB_WAYS; i++) prob[i].seen = 0;
 }
 
@@ -382,6 +387,8 @@ void internLoadEnd(void) {
 /* Includes evicted probation singletons and allocations awaiting IO collection.
  * Only freeShareable() frees a shareable allocation. */
 static size_t live_allocations;
+static bool walkPending(void);
+static void createTables(void);
 
 static void freeShareable(sds s) {
     if (sdsGetAuxBit(s, SDS_AUX_LOAD_SLOT)) {
@@ -399,7 +406,7 @@ static void freeShareable(sds s) {
     } else {
         zfree(internHdrOf(s));
     }
-    if (--live_allocations == 0 && !intern_state.enabled && !internIdSetLive() && !load_garbage)
+    if (--live_allocations == 0 && !intern_state.enabled && !internIdSetLive() && !load_garbage && !walkPending())
         __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
 }
 
@@ -430,6 +437,29 @@ static sds newShareable(const char *buf, size_t len) {
 static sds *symbol_buckets[SYMBOL_BUCKETS];
 static uint16_t *symbol_names, *symbol_values;
 static size_t symbol_count, symbol_refs, symbol_bucket_bytes;
+
+/* Capture whether this DB already has owners on its first write after an
+ * enable. A cold DB admits immediately. For a populated DB the first costly
+ * miss in each group is admitted, with the group shrinking as writes accrue.
+ * The deterministic live ramp is independent of resident-walk scheduling. */
+#define LIVE_RAMP_FULL 2048
+#define LIVE_RAMP_EMPTY UINT_MAX
+void internRampInitDb(serverDb *db) {
+    db->intern_generation = intern_state.generation;
+    db->intern_ramp_progress = kvstoreSize(db->keys) ? 0 : LIVE_RAMP_EMPTY;
+    db->intern_misses = 0;
+}
+
+bool internAllowLiveMiss(void) {
+    if (!intern_state.generation || !server.current_client || intern_loading) return true;
+    serverDb *db = server.current_client->db;
+    if (!db) return true;
+    if (db->intern_generation != intern_state.generation) internRampInitDb(db);
+    if (db->intern_ramp_progress >= LIVE_RAMP_FULL) return true;
+    unsigned mask = (1u << (3 - db->intern_ramp_progress / 512)) - 1;
+    db->intern_ramp_progress += intern_state.ramp_speed;
+    return !(db->intern_misses++ & mask);
+}
 
 sds internSymbolString(uint16_t id) {
     unsigned index = id - 1;
@@ -475,6 +505,7 @@ uint16_t internSymbolAcquire(const char *data, size_t len, bool name) {
         ++*slot;
         return 0;
     }
+    if (!internAllowLiveMiss()) return 0;
     if (!ways) {
         symbol_buckets[bucket] = ways = zcalloc(SYMBOL_WAYS * sizeof(sds));
         symbol_bucket_bytes += zmalloc_size(ways);
@@ -778,8 +809,15 @@ static void indexHeld(sds s);
 /* A first-sighting slot is weak. Only an equal string in an index can supply
  * bytes. An evicted singleton stays owned by its original holder. */
 static sds admitBytes(const char *buf, size_t len, size_t private_size, bool seed_misfit) {
+    if (unlikely(!intern_index)) createTables();
     st.sampled++;
     if (unlikely(intern_loading)) return loadAdmit(buf, len, private_size);
+#ifndef USE_JEMALLOC
+    /* libc cannot predict the size class of a future allocation. Preserve a
+     * first out-of-line holder within the gross weak-allocation budget. An
+     * embedded owner still needs repeat evidence before allocating an SDS. */
+    if (private_size) seed_misfit = true;
+#endif
     sds found = hotFind(buf, len);
     if (found) {
         if (internHdrOf(found)->refcount >= INTERN_REFS_MAX) return NULL;
@@ -808,10 +846,12 @@ static sds admitBytes(const char *buf, size_t len, size_t private_size, bool see
             private_first_sightings++;
             return NULL;
         }
+        if (!internAllowLiveMiss()) return NULL;
         sds sh = newShareable(buf, len);
         indexHeld(sh);
         return sh;
     }
+    if (!internAllowLiveMiss()) return NULL;
     sds sh = newShareable(buf, len);
     probInsert(h, sh);
     return sh;
@@ -1046,7 +1086,7 @@ static void releaseOnMain(sds s, uint32_t n) {
 }
 
 /* Releases made off the main thread are counted per string in a thread-local map
- * and published as one message. The main thread pops all messages and applies
+ * and published in bounded messages. The main thread pops all messages and applies
  * them, so the reference count and the tables are only written on main. */
 typedef struct deferEntry {
     sds s;
@@ -1137,15 +1177,22 @@ void internDeferPublish(void) {
     deferMap *m = &defer_map;
     m->open = 0;
     if (m->used == 0) return;
-    deferMsg *msg = zmalloc(sizeof(deferMsg) + m->used * sizeof(deferEntry));
-    msg->count = 0;
+    deferMsg *msg = NULL;
     for (size_t i = 0; i < m->cap; i++) {
-        if (m->tab[i].s) msg->e[msg->count++] = m->tab[i];
+        if (!m->tab[i].s) continue;
+        if (!msg) {
+            msg = zmalloc(sizeof(deferMsg) + min(m->used, (size_t)DEFER_RUN_MAX) * sizeof(deferEntry));
+            msg->count = 0;
+        }
+        msg->e[msg->count++] = m->tab[i];
+        if (--m->used == 0 || msg->count == DEFER_RUN_MAX) {
+            deferPush(msg);
+            msg = NULL;
+        }
     }
     zfree(m->tab);
     m->tab = NULL;
-    m->cap = m->used = 0;
-    deferPush(msg);
+    m->cap = 0;
 }
 
 static void deferRecord(sds s) {
@@ -1195,9 +1242,9 @@ size_t internDrainDeferred(void) {
         drain_pos = 0;
     }
     size_t applied = 0, budget = INTERN_DRAIN_SLICE;
-    while (drain_msg != NULL && budget > 0) {
+    while (drain_msg != NULL && budget > 0 && !internSliceExpired()) {
         deferMsg *msg = drain_msg;
-        for (; drain_pos < msg->count && budget > 0; drain_pos++, budget--) {
+        for (; drain_pos < msg->count && budget > 0 && !internSliceExpired(); drain_pos++, budget--) {
             releaseOnMain(msg->e[drain_pos].s, msg->e[drain_pos].n);
             applied += msg->e[drain_pos].n;
         }
@@ -1213,19 +1260,311 @@ size_t internDrainDeferred(void) {
 
 static bool retiredReady(void);
 
+/* Elapsed time controls scheduling only. A cursor advances in the same order
+ * at every speed. Credit is in thousandths of a microsecond, including debt
+ * and fractions earned between busy event-loop turns. */
+#define WALK_SLICE_US 200
+#define WALK_MIN_US 24
+static struct {
+    bool running, reset, again, on_enable;
+    int db, slot;
+    hashtableWalk keys, members;
+    hashtablePosition key_position;
+    uintptr_t owner;
+    unsigned encoding;
+    int64_t credit;
+    monotime start, last, due;
+    unsigned rate;
+    size_t units, passes, keys_visited;
+    uint64_t wall_us, cpu_us, max_us, max_cpu_us, max_unit_us;
+    const char *max_unit;
+} walk;
+/* Only one mixed owner is visited at a time. An empty source no longer
+ * participates in user operations and outlives cancellation of its walk. */
+static hashtable *walk_reclaim;
+static size_t walk_reclaim_index;
+static _Atomic bool walk_free_pending;
+
+void internWalkReclaimTable(hashtable *ht) {
+    serverAssert(!walk_reclaim && !hashtableSize(ht));
+    walk_reclaim = ht;
+    walk_reclaim_index = 0;
+}
+
+static void walkFreeTable(void *args[]) {
+    hashtableRelease(args[0]);
+    atomic_store_explicit(&walk_free_pending, false, memory_order_release);
+}
+
+static bool walkReclaimStep(void) {
+    if (hashtablePruneEmptyStep(walk_reclaim, &walk_reclaim_index)) return true;
+    if (hashtableBuckets(walk_reclaim) > 8192 / HASHTABLE_BUCKET_SIZE) {
+        /* Page reclamation can block inside the kernel even for a single
+         * madvise. Hand over only the empty native set's backing arrays.
+         * Limit the outstanding asynchronous disposal to one table. */
+        if (atomic_load_explicit(&walk_free_pending, memory_order_acquire)) return false;
+        atomic_store_explicit(&walk_free_pending, true, memory_order_relaxed);
+        bioCreateLazyFreeJob(walkFreeTable, 1, walk_reclaim);
+    } else {
+        hashtableRelease(walk_reclaim);
+    }
+    walk_reclaim = NULL;
+    return true;
+}
+
 __attribute__((noinline, cold)) int internDrainPending(void) {
-    return load_garbage || internIdSetPending() || retiredReady() || drain_msg != NULL || atomic_load_explicit(&defer_head, memory_order_relaxed) != NULL;
+    return (walk_reclaim && !walk.running) || load_garbage || internIdSetPending() || retiredReady() || drain_msg != NULL || atomic_load_explicit(&defer_head, memory_order_relaxed) != NULL;
+}
+
+static bool walkPending(void) {
+    return walk.running || walk.reset || walk_reclaim;
+}
+static bool walk_timer;
+static monotime slice_deadline;
+
+bool internSliceExpired(void) {
+    return slice_deadline && getMonotonicUs() >= slice_deadline;
+}
+
+int64_t internWalkCredit(int64_t credit, uint64_t elapsed, unsigned rate) {
+    return min((int64_t)max(WALK_SLICE_US, rate * 2u) * 1000, credit + (int64_t)min(elapsed, UINT64_C(1000000)) * rate);
+}
+
+static uint64_t walkCpuTime(void) {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+#endif
+    return getMonotonicUs();
+}
+
+static void walkDropKey(void) {
+    walk.owner = 0;
+    walk.members = (hashtableWalk){0};
+}
+
+static void walkRestart(void) {
+    walkDropKey();
+    internPackWalkCancel();
+    internIdSetWalkCancel();
+    walk.keys = (hashtableWalk){0};
+    walk.slot = walk.db = 0;
+}
+
+void internWalkKeyspaceChanged(void) {
+    if (walk.running) {
+        walk.again = true;
+        walk.on_enable = false;
+    }
+}
+
+/* Only publish intent in a configuration setter. Cursor cleanup and initial
+ * inspection of sparse DBs take place on the next event-loop turn. */
+int internApplyConverge(const char **err) {
+    UNUSED(err);
+    if (!server.el || !server.db) return 1;
+    walk.running = intern_state.enabled && intern_state.converge;
+    walk.reset = true;
+    walk.on_enable = false;
+    __atomic_store_n(&intern_state.active, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+/* Arm a wakeup while idle. Busy loops earn the same credit without waiting
+ * for the timer. The timer performs no conversions. */
+static long long walkWake(aeEventLoop *el, long long id, void *arg) {
+    UNUSED(el);
+    UNUSED(id);
+    UNUSED(arg);
+    if (!walk.running) {
+        walk_timer = false;
+        return AE_NOMORE;
+    }
+    if (walk.credit >= WALK_MIN_US * 1000) return 0; /* Consume earned credit on a fresh event-loop turn. */
+    return max(1, WALK_SLICE_US / (4 * intern_state.ramp_speed));
+}
+
+static monotime walkUnitEnd(monotime begin, const char *unit) {
+    monotime now = getMonotonicUs();
+    if (now - begin > walk.max_unit_us) {
+        walk.max_unit_us = now - begin;
+        walk.max_unit = unit;
+    }
+    return now;
+}
+
+static int walkOwner(serverDb *db, void **ref, monotime deadline, const char **unit) {
+    robj *o = *ref;
+    if (o->refcount != 1) return false;
+    if (o->type == OBJ_STRING) {
+        *unit = "string";
+        dbInternResidentString(db, ref);
+        return false;
+    }
+    if (o->type != OBJ_SET && o->type != OBJ_HASH) return false;
+    if (o->encoding == OBJ_ENCODING_LISTPACK) {
+        *unit = "listpack";
+        return internPackWalk(o, deadline, &walk.units);
+    }
+    if (o->encoding == OBJ_ENCODING_INTERNPARTS) {
+        *unit = "partition";
+        return internPartsStep(o);
+    }
+    if (o->type == OBJ_SET) {
+        *unit = "set";
+        if (o->encoding == OBJ_ENCODING_HASHTABLE) internSetWrap(o);
+        return o->encoding == OBJ_ENCODING_INTERNSET ? internIdSetWalk(o, &walk.members) : 0;
+    }
+    if (o->encoding == OBJ_ENCODING_HASHTABLE) {
+        *unit = "hash";
+        void **field;
+        if (!hashtableWalkStep(objectGetVal(o), &walk.members, &field, NULL)) return false;
+        if (field) *field = entryInternResident(*field);
+        return true;
+    }
+    return false;
+}
+
+static void walkSlice(monotime deadline) {
+    serverDb *db = NULL;
+    void **ref = NULL;
+    if (walk.owner) {
+        db = server.db[walk.db];
+        hashtable *keys = db ? kvstoreGetHashtable(db->keys, walk.slot) : NULL;
+        ref = hashtableWalkCurrent(keys, &walk.keys, &walk.key_position);
+        if (!ref || (uintptr_t)*ref != walk.owner || ((robj *)*ref)->encoding != walk.encoding) {
+            internPackWalkCancel();
+            walkDropKey();
+            ref = NULL;
+            walk.again = true;
+        }
+    }
+    const char *unit = "key";
+    for (monotime now = getMonotonicUs(); now < deadline; now = walkUnitEnd(now, unit)) {
+        walk.units++;
+        unit = "key";
+        if (walk_reclaim) {
+            unit = "reclaim";
+            if (!walkReclaimStep()) break;
+            continue;
+        }
+        if (!ref) {
+            if (walk.db >= server.dbnum) {
+                walk.passes++;
+                walkRestart();
+                walk.running = walk.again;
+                walk.again = false;
+                return;
+            }
+            db = server.db[walk.db];
+            /* An empty DB's first live write marks it before inserting the
+             * key. Such a DB had no resident owners at this enable. Explicit
+             * convergence requests still walk the current keyspace. */
+            if (!db || (walk.on_enable && db->intern_generation == intern_state.generation && db->intern_ramp_progress == LIVE_RAMP_EMPTY) ||
+                walk.slot >= kvstoreNumHashtables(db->keys)) {
+                walk.db++;
+                walk.slot = 0;
+                continue;
+            }
+            hashtable *keys = kvstoreGetHashtable(db->keys, walk.slot);
+            if (!hashtableWalkStep(keys, &walk.keys, &ref, &walk.key_position)) {
+                walk.slot++;
+                walk.keys = (hashtableWalk){0};
+                continue;
+            }
+            if (!ref) continue;
+            walk.keys_visited++;
+            if (((robj *)*ref)->type == OBJ_STRING && sdslen(objectGetKey(*ref)) > 4096) {
+                ref = NULL;
+                continue;
+            }
+        }
+        int result = walkOwner(db, ref, deadline, &unit);
+        if (result < 0) break;
+        if (!result) {
+            walkDropKey();
+            ref = NULL;
+        }
+    }
+    if (ref) {
+        robj *o = *ref;
+        walk.owner = (uintptr_t)o;
+        walk.encoding = o->encoding;
+    }
+}
+
+static void walkTick(monotime now) {
+    if (walk.reset) {
+        walkRestart();
+        walk.reset = walk.again = false;
+        walk.start = walk.last = now;
+        walk.credit = 0;
+        walk.due = now;
+        walk.rate = 0;
+        walk.units = walk.keys_visited = walk.passes = 0;
+        walk.wall_us = walk.cpu_us = walk.max_us = walk.max_cpu_us = 0;
+        walk.max_unit_us = 0;
+        walk.max_unit = NULL;
+    }
+    if (!walk.running) return;
+    if (server.loading || server.in_fork_child || bgIteration_iterationActive()) {
+        walk.credit = 0;
+        walk.last = now;
+        walk.rate = 0;
+        walk.due = now + 1000;
+        return;
+    }
+    if (!walk_timer) {
+        walk_timer = aeCreateTimeEvent(server.el, 1, walkWake, NULL, NULL) != AE_ERR;
+    }
+    unsigned rate = intern_state.ramp_speed * 4;
+    if (rate > 45 && getInstantaneousMetric(STATS_METRIC_COMMAND) >= 1000) rate = 45;
+    /* Reach the configured duty over the first half second. */
+    rate = max(1u, (unsigned)(rate * min(now - walk.start + 62500, UINT64_C(500000)) / 500000));
+    walk.rate = rate;
+    walk.credit = internWalkCredit(walk.credit, now - walk.last, rate);
+    walk.last = now;
+    if (walk.credit < WALK_MIN_US * 1000) return;
+    monotime begin = getMonotonicUs();
+    monotime end = min(slice_deadline, begin + walk.credit / 1000);
+    if (begin >= end) return;
+    walkSlice(end);
 }
 
 __attribute__((noinline, cold)) void internBeforeSleep(void) {
+    monotime now = getMonotonicUs();
+    /* Readers keep their epoch until collected. Advancing it and draining
+     * releases on a scheduled turn keeps them safe without charging a
+     * scheduler visit to every IO poll and exhausting the walk's credit. */
+    if (walk.running && !walk.reset && now < walk.due) return;
+    bool measuring = walk.running || walk.reset || internDrainPending();
+    uint64_t cpu_start = measuring ? walkCpuTime() : 0;
+    slice_deadline = now + WALK_SLICE_US;
     loadDrainNode();
     internIdSetDrain();
     internDrainDeferred();
-    internEpochTick();
-    if (!intern_state.enabled && !live_allocations && !internIdSetLive() && !load_garbage)
+    if (!internSliceExpired()) internEpochTick();
+    if (measuring) {
+        walkUnitEnd(now, "maintenance");
+        while (!walk.running && walk_reclaim && !internSliceExpired() && walkReclaimStep()) {
+        }
+        walkTick(now);
+        uint64_t cpu = walkCpuTime() - cpu_start;
+        uint64_t elapsed = getMonotonicUs() - now;
+        if (walk.running && walk.rate) {
+            walk.credit -= (int64_t)cpu * 1000;
+            int64_t needed = max(INT64_C(0), WALK_MIN_US * 1000 - walk.credit);
+            walk.due = now + (needed + walk.rate - 1) / walk.rate;
+        }
+        walk.cpu_us += cpu;
+        walk.wall_us += elapsed;
+        walk.max_cpu_us = max(walk.max_cpu_us, cpu);
+        walk.max_us = max(walk.max_us, elapsed);
+    }
+    slice_deadline = 0;
+    if (!intern_state.enabled && !live_allocations && !internIdSetLive() && !load_garbage && !walkPending())
         __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
 }
-
 
 /*-----------------------------------------------------------------------------
  * Parse-time sharing on IO threads. The IO thread reads the hot cache without
@@ -1265,9 +1604,10 @@ static robj *parseArgIO(internPending **pp, const char *buf, size_t len) {
     uint64_t m = hotMix(buf, len);
     size_t set = hotSet(m);
     /* A stale bit only misses a share or reads an empty slot. */
-    uint64_t used = __atomic_load_n(&hot_used[set >> 6], __ATOMIC_RELAXED) >> (set & 63);
+    uint64_t used = __atomic_load_n(&hot_used[set >> 6], __ATOMIC_ACQUIRE) >> (set & 63);
     if ((used & 3) == 0) return NULL;
     for (size_t i = set; i < set + 2; i++) {
+        if (!(used & (1u << (i - set)))) continue;
         hotSlotEntry *e = &hot[i];
         sds c = __atomic_load_n(&e->s, __ATOMIC_ACQUIRE);
         if (c && __atomic_load_n(&e->tag, __ATOMIC_RELAXED) == m && sdslen(c) == len && memcmp(c, buf, len) == 0) {
@@ -1427,13 +1767,13 @@ static void retire(sds s) {
 }
 
 void internEpochTick(void) {
-    if (intern_state.enabled && hashtableIsRehashing(intern_index)) hashtableRehashOneBucket(intern_index);
+    if (!internSliceExpired() && intern_state.enabled && intern_index && hashtableIsRehashing(intern_index)) hashtableRehashOneBucket(intern_index);
     while (read_oldest < read_epoch && read_inflight[read_oldest % READ_EPOCHS] == 0) read_oldest++;
     if (read_inflight[(read_epoch + 1) % READ_EPOCHS] == 0) {
         read_epoch++;
         if (reads_inflight == 0) read_oldest = read_epoch;
     }
-    for (unsigned i = 0; i < RETIRE_BLOCK && retiredReady(); i++) {
+    for (unsigned i = 0; i < RETIRE_BLOCK && retiredReady() && !internSliceExpired(); i++) {
         retireBlock *b = retired_head;
         internHdr *h = internHdrOf(b->items[b->first++].s);
         if (h->refcount == 0) {
@@ -1533,14 +1873,12 @@ static void startInterning(void) {
 /* Empties the hot cache. An IO thread may be reading it: a string it already
  * took from a slot stays allocated until its read is collected (see retire()). */
 static void hotClear(void) {
-    for (size_t i = 0; i < INTERN_HOT_SLOTS; i++) {
-        if (hotUsed(i)) __atomic_store_n(&hot[i].s, (sds)NULL, __ATOMIC_RELAXED);
-    }
-    for (size_t w = 0; w < INTERN_HOT_SLOTS / 64; w++) __atomic_store_n(&hot_used[w], 0, __ATOMIC_RELAXED);
+    for (size_t w = 0; w < INTERN_HOT_SLOTS / 64; w++) __atomic_store_n(&hot_used[w], 0, __ATOMIC_RELEASE);
     __atomic_store_n(&intern_state.hot_count, 0, __ATOMIC_RELAXED);
 }
 
 void internInit(void) {
+    if (!getMonotonicUs) monotonicInit();
     uint8_t *seed = hashtableGetHashFunctionSeed();
     uint64_t x;
     memcpy(&x, seed, sizeof(x));
@@ -1559,7 +1897,7 @@ void internSetEnabled(int enabled) {
     enabled = enabled != 0;
     if (enabled == intern_state.enabled) return;
     if (enabled) {
-        if (intern_index == NULL) createTables();
+        intern_state.generation++;
         startInterning();
     } else {
         /* Nothing is admitted or shared from now on. With the hot cache empty,
@@ -1570,8 +1908,10 @@ void internSetEnabled(int enabled) {
         zfree(symbol_names);
         zfree(symbol_values);
         symbol_names = symbol_values = NULL;
-        if (!live_allocations && !internIdSetLive() && !load_garbage) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
+        if (!live_allocations && !internIdSetLive() && !load_garbage && !walkPending()) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
     }
+    internApplyConverge(NULL);
+    walk.on_enable = enabled;
 }
 
 int internApplyConfig(const char **err) {
@@ -1623,6 +1963,9 @@ void internGetInfo(internInfo *info) {
 sds internCatInfo(sds info) {
     internInfo ii;
     internGetInfo(&ii);
+    info = sdscatprintf(info, "intern_converge_unit_max_us:%llu\r\nintern_converge_unit_max_kind:%s\r\n",
+                        (unsigned long long)walk.max_unit_us, walk.max_unit ? walk.max_unit : "none");
+    info = sdscatprintf(info, "intern_converge_running:%d\r\nintern_converge_passes:%zu\r\nintern_converge_keys:%zu\r\nintern_converge_units:%zu\r\nintern_converge_cpu_us:%llu\r\nintern_converge_wall_us:%llu\r\nintern_converge_step_max_us:%llu\r\nintern_converge_cpu_max_us:%llu\r\n", walk.running, walk.passes, walk.keys_visited, walk.units, (unsigned long long)walk.cpu_us, (unsigned long long)walk.wall_us, (unsigned long long)walk.max_us, (unsigned long long)walk.max_cpu_us);
     info = internIdSetInfo(info);
     info = sdscatprintf(info, "intern_load_directory_peak:%zu\r\nintern_load_growth_peak:%zu\r\nintern_load_filter_peak:%zu\r\nintern_load_scratch_peak:%zu\r\n", load_dir_peak, load_growth_peak, load_filter_peak, load_scratch_peak);
     info = sdscatprintf(info, "intern_weak_bytes:%zu\r\nintern_private_first_sightings:%zu\r\n", probation_bytes, private_first_sightings);

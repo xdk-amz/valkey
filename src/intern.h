@@ -36,6 +36,8 @@ typedef struct internState {
     /* Set while admission is enabled or any shared allocation still exists.
      * The lazyfree worker takes one atomic snapshot per job. */
     int active;
+    int converge, ramp_speed;
+    uint64_t generation; /* runtime enable generation, zero at startup */
     int config_enabled; /* string-interning-enabled */
     uint64_t k1, k2; /* hot cache hash secrets */
     struct hashtable *index;
@@ -116,6 +118,14 @@ void internInit(void);
 void internSetEnabled(int enabled);
 /* The apply function of string-interning-enabled. */
 int internApplyConfig(const char **err);
+int internApplyConverge(const char **err);
+void internWalkKeyspaceChanged(void);
+void internWalkReclaimTable(struct hashtable *table);
+struct serverDb;
+void internRampInitDb(struct serverDb *db);
+bool internAllowLiveMiss(void);
+int64_t internWalkCredit(int64_t credit, uint64_t elapsed, unsigned rate);
+bool internSliceExpired(void);
 
 /* A dataset load has its own first-sighting index. Main thread only. */
 void internLoadBegin(void);

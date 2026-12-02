@@ -562,3 +562,73 @@ TEST_F(InternTest, LoadLinksDoNotCrossGenerations) {
     sdsfree(current);
     sdsfree(dup);
 }
+
+TEST_F(InternTest, RampCreditRetainsFractionsAndChargesDebt) {
+    int64_t credit = 0;
+    for (int i = 0; i < 250; i++) credit = internWalkCredit(credit, 1, 4);
+    EXPECT_EQ(credit, 1000);
+    EXPECT_EQ(internWalkCredit(-1000, 25, 40), 0);
+    EXPECT_EQ(internWalkCredit(1000, 25, 200), 6000);
+    EXPECT_EQ(internWalkCredit(6000, 0, 40), 6000);
+    EXPECT_EQ(internWalkCredit(0, UINT64_MAX, 40), 200000);
+    EXPECT_EQ(internWalkCredit(0, UINT64_MAX, 400), 800000);
+}
+
+static uint64_t internTestBucket(const void *key) {
+    UNUSED(key);
+    return 1;
+}
+
+static size_t internTestRehashCalls;
+static uint64_t internTestRehashHash(const void *key) {
+    internTestRehashCalls++;
+    return internTestBucket(key);
+}
+
+TEST_F(InternTest, IndexRehashMovesOneEntryFromAChain) {
+    hashtableType type = {};
+    type.hashFunction = internTestRehashHash;
+    type.rehash_one_entry = 1;
+    hashtable *ht = hashtableCreate(&type);
+    ASSERT_TRUE(hashtableExpand(ht, 100));
+    for (uintptr_t i = 1; i <= 40; i++) ASSERT_TRUE(hashtableAdd(ht, (void *)i));
+    ASSERT_TRUE(hashtableExpand(ht, 300));
+    size_t hashes = 0;
+    while (hashtableIsRehashing(ht)) {
+        internTestRehashCalls = 0;
+        hashtableRehashOneBucket(ht);
+        ASSERT_LE(internTestRehashCalls, 1u);
+        hashes += internTestRehashCalls;
+    }
+    EXPECT_EQ(hashes, 40u);
+    for (uintptr_t i = 1; i <= 40; i++) EXPECT_TRUE(hashtableFind(ht, (void *)i, NULL));
+    hashtableRelease(ht);
+}
+
+TEST_F(InternTest, ReleasesAnEmptySourceOneFragmentAtATime) {
+    hashtableType type = {};
+    type.hashFunction = internTestBucket;
+    type.instant_rehashing = 1;
+    hashtable *ht = hashtableCreate(&type);
+    for (uintptr_t i = 1; i <= 80; i++) ASSERT_TRUE(hashtableAdd(ht, (void *)i));
+    size_t children = hashtableChainedBuckets(ht, 0);
+    ASSERT_GT(children, 1u);
+    size_t roots = hashtableBuckets(ht);
+    hashtableWalk walk = {};
+    hashtablePosition pos;
+    void **ref;
+    while (hashtableWalkStep(ht, &walk, &ref, &pos)) {
+        if (ref) hashtableWalkPop(ht, &pos);
+    }
+    ASSERT_EQ(hashtableSize(ht), 0u);
+    size_t cursor = 0, units = 0, remaining = children;
+    while (hashtablePruneEmptyStep(ht, &cursor)) {
+        size_t next = hashtableChainedBuckets(ht, 0);
+        ASSERT_LE(remaining - next, 1u);
+        remaining = next;
+        units++;
+    }
+    EXPECT_EQ(remaining, 0u);
+    EXPECT_LE(units, roots + children);
+    hashtableRelease(ht);
+}

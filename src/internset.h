@@ -8,6 +8,9 @@
  * handed back from lazyfree without resolving any IDs on the worker. */
 #define INTERN_MEMBER_MAX 64
 void internSetWrap(robj *o);
+/* Positive for more work, zero on completion, negative while waiting for BIO. */
+int internIdSetWalk(robj *o, hashtableWalk *walk);
+void internIdSetWalkCancel(void);
 int internIdSetAdd(robj *o, char *str, size_t len, int is_sds);
 int internIdSetRemove(robj *o, char *str, size_t len, int is_sds);
 int internIdSetContains(robj *o, char *str, size_t len, int is_sds);

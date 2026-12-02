@@ -36,7 +36,6 @@
 #include "internset.h"
 #include "server.h"
 #include "intern.h"
-#include "internset.h"
 #include "ordered_index.h"
 #include "lzf.h" /* LZF compression library */
 #include "zipmap.h"

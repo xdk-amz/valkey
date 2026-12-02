@@ -1,6 +1,7 @@
 /* Copyright Valkey Contributors. SPDX-License-Identifier: BSD-3-Clause */
 #include "internset.h"
 #include "intern.h"
+#include "bio.h"
 #include <stdatomic.h>
 #include "mt19937-64.h"
 #include "intset.h"
@@ -34,6 +35,95 @@ typedef struct pageGroup {
         uint16_t next;
     } slots[GROUP_SIZE];
 } pageGroup;
+
+/* A resident insertion may split a leaf in each of the two indexes. Reserve
+ * the allocations on BIO: even a small malloc on main can fault in allocator
+ * metadata. A foreground insertion continues to use the ordinary allocator.
+ * The worker only owns unpublished buffers and detached allocations. */
+static const size_t walk_sizes[] = {32, 48, 64, 96, 128, 160, 192, 256, 320, 384, sizeof(pageGroup), PAGE_BYTES};
+#define WALK_BINS (sizeof(walk_sizes) / sizeof(walk_sizes[0]))
+enum {
+    POOL_EMPTY,
+    POOL_READY,
+    POOL_FILLING,
+    POOL_CLEARING
+};
+static struct {
+    void *slots[WALK_BINS][8];
+    uint8_t count[WALK_BINS];
+    void *retired[64];
+    unsigned num_retired;
+    bool refill;
+    _Atomic int state;
+} walk_pool;
+static bool using_pool;
+
+static void serviceWalkPool(void *args[]) {
+    bool clear = args[0] != NULL;
+    while (walk_pool.num_retired) zfree(walk_pool.retired[--walk_pool.num_retired]);
+    for (unsigned i = 0; i < WALK_BINS; i++) {
+        unsigned count = walk_pool.count[i];
+        if (clear) {
+            while (count) zfree(walk_pool.slots[i][--count]);
+        } else {
+            unsigned capacity = i + 2 < WALK_BINS ? 8 : 1;
+            while (count < capacity) {
+                volatile unsigned char *p = zmalloc(walk_sizes[i]);
+                p[0] = p[walk_sizes[i] - 1] = 0; /* Fault in both ends on the worker. */
+                walk_pool.slots[i][count++] = (void *)p;
+            }
+        }
+        walk_pool.count[i] = count;
+    }
+    walk_pool.refill = false;
+    if (clear) {
+        atomic_store_explicit(&walk_pool.state, POOL_EMPTY, memory_order_release);
+    } else {
+        /* Cancellation can already have queued a clear behind this job. */
+        int filling = POOL_FILLING;
+        atomic_compare_exchange_strong_explicit(&walk_pool.state, &filling, POOL_READY, memory_order_release, memory_order_relaxed);
+    }
+}
+
+void internIdSetWalkCancel(void) {
+    int state = atomic_load_explicit(&walk_pool.state, memory_order_acquire);
+    if (state == POOL_EMPTY || state == POOL_CLEARING) return;
+    atomic_store_explicit(&walk_pool.state, POOL_CLEARING, memory_order_relaxed);
+    bioCreateLazyFreeJob(serviceWalkPool, 1, (void *)&walk_pool);
+}
+
+static bool walkPoolReady(void) {
+    int state = atomic_load_explicit(&walk_pool.state, memory_order_acquire);
+    if (state == POOL_FILLING || state == POOL_CLEARING) return false;
+    if (state == POOL_READY && !walk_pool.refill) return true;
+    atomic_store_explicit(&walk_pool.state, POOL_FILLING, memory_order_relaxed);
+    bioCreateLazyFreeJob(serviceWalkPool, 1, (void *)NULL);
+    return false;
+}
+
+static void *idAlloc(size_t size, bool zero) {
+    if (!using_pool) return zero ? zcalloc(size) : zmalloc(size);
+    unsigned bin = 0;
+    while (walk_sizes[bin] < size) bin++;
+    serverAssert(walk_pool.count[bin]);
+    unsigned left = --walk_pool.count[bin];
+    /* At most three allocations of a given small size per split: a branch,
+     * a small child and its growth, or two children and one growth. */
+    if (left < (bin + 2 < WALK_BINS ? 6u : 1u)) walk_pool.refill = true;
+    void *ptr = walk_pool.slots[bin][left];
+    if (zero) memset(ptr, 0, size);
+    return ptr;
+}
+
+static void idFree(void *ptr) {
+    if (!using_pool) {
+        zfree(ptr);
+        return;
+    }
+    serverAssert(walk_pool.num_retired < 64);
+    walk_pool.retired[walk_pool.num_retired++] = ptr;
+    if (walk_pool.num_retired >= 16) walk_pool.refill = true;
+}
 
 /* Vacant page numbers and record slots are recycled. Cold OFF never touches
  * these pages. Only populated groups have a second-level pointer table. */
@@ -84,7 +174,7 @@ static memberPage *newPage(unsigned kind) {
             n = group_high++;
         else
             return NULL;
-        g = zcalloc(sizeof(*g));
+        g = idAlloc(sizeof(*g), true);
         groups[n].group = g;
         g->number = n;
         g->free_slot = NO_SLOT;
@@ -95,7 +185,7 @@ static memberPage *newPage(unsigned kind) {
         g->free_slot = g->slots[idx].next;
     else
         idx = g->allocated++;
-    memberPage *p = zmalloc(PAGE_BYTES);
+    memberPage *p = idAlloc(PAGE_BYTES, false);
     g->slots[idx].page = p;
     if (++g->used == GROUP_SIZE) UNLINK(available_groups, g);
     p->number = g->number * GROUP_SIZE + idx;
@@ -232,7 +322,16 @@ static idLeaf *appendId(idLeaf *leaf, uint32_t id, uint8_t fp, size_t *bytes) {
         unsigned cap = n ? min(LEAF_MAX, n + max(2u, n / 4)) : 2;
         accountSlots(bytes, cap - n);
         if (leaf) *bytes -= zmalloc_size(leaf);
-        leaf = zrealloc(leaf, sizeof(*leaf) + 5 * cap);
+        if (using_pool) {
+            idLeaf *old = leaf;
+            leaf = idAlloc(sizeof(*leaf) + 5 * cap, false);
+            if (old) {
+                memcpy(leaf, old, sizeof(*old) + 5 * n);
+                idFree(old);
+            }
+        } else {
+            leaf = zrealloc(leaf, sizeof(*leaf) + 5 * cap);
+        }
         *bytes += zmalloc_size(leaf);
         if (n) memmove(leaf->ids + cap, leaf->ids + n, n);
         leaf->hdr.capacity = cap;
@@ -254,6 +353,38 @@ static unsigned side(uint64_t h, unsigned depth) {
     return (h >> (63 - depth)) & 1;
 }
 
+/* Partition a full leaf with one allocation per child. Growing both children
+ * one record at a time would put a succession of allocator calls in a single
+ * resident-walk unit. The existing fingerprint survives the split. */
+static idBranch *splitLeaf(idLeaf *leaf, unsigned depth, size_t *bytes) {
+    unsigned counts[2] = {0};
+    uint8_t sides[LEAF_MAX];
+    for (unsigned i = 0; i < leaf->hdr.count; i++) {
+        sides[i] = side(recordHash(leaf->ids[i]), depth);
+        counts[sides[i]]++;
+    }
+    idBranch *branch = idAlloc(sizeof(*branch), true);
+    branch->hdr.count = leaf->hdr.count;
+    *bytes += zmalloc_size(branch);
+    for (unsigned d = 0; d < 2; d++) {
+        if (!counts[d]) continue;
+        idLeaf *child = idAlloc(sizeof(*child) + 5 * counts[d], false);
+        child->hdr = (idNode){.capacity = counts[d]};
+        branch->child[d] = &child->hdr;
+        *bytes += zmalloc_size(child);
+    }
+    for (unsigned i = 0; i < leaf->hdr.count; i++) {
+        idLeaf *child = (idLeaf *)branch->child[sides[i]];
+        unsigned pos = child->hdr.count++;
+        child->ids[pos] = leaf->ids[i];
+        fingerprints(child)[pos] = fingerprints(leaf)[i];
+    }
+    /* The old and new leaves have the same total slot capacity. */
+    *bytes -= zmalloc_size(leaf);
+    idFree(leaf);
+    return branch;
+}
+
 static bool insertId(idNode **link, unsigned depth, uint64_t h, uint32_t id, size_t *bytes) {
     idNode *node = *link;
     if (!node || node->capacity) {
@@ -262,18 +393,7 @@ static bool insertId(idNode **link, unsigned depth, uint64_t h, uint32_t id, siz
             return true;
         }
         if (depth == 32) return false;
-        idLeaf *leaf = (idLeaf *)node;
-        idBranch *b = zcalloc(sizeof(*b));
-        *bytes += zmalloc_size(b);
-        b->hdr.count = node->count;
-        for (unsigned i = 0; i < node->count; i++) {
-            uint64_t hash = recordHash(leaf->ids[i]);
-            unsigned d = side(hash, depth);
-            b->child[d] = (idNode *)appendId((idLeaf *)b->child[d], leaf->ids[i], hash, bytes);
-        }
-        accountSlots(bytes, -(int)node->capacity);
-        *bytes -= zmalloc_size(node);
-        zfree(node);
+        idBranch *b = splitLeaf((idLeaf *)node, depth, bytes);
         *link = node = &b->hdr;
         /* A pathological prefix can require repeated splits. Limit this
          * insertion to one split, then use private storage on overflow. */
@@ -367,20 +487,21 @@ static bool hasPrivate(idSet *s, char *str, size_t len, int is_sds, bool remove)
     return found;
 }
 
-static int addMember(idSet *s, char *str, size_t len, int is_sds) {
-    if (hasPrivate(s, str, len, is_sds, false)) return 0;
+/* Returns -1 when private storage is needed. */
+static int addId(idSet *s, const char *str, size_t len) {
     uint32_t id;
     if (len <= INTERN_MEMBER_MAX) {
         uint64_t h = hashtableGenHashFunction(str, len);
         if (findId(s->root, h, str, len, &id)) return 0;
-        if (intern_state.enabled && s->root && s->root->count == UINT32_MAX) goto private;
-        if (!intern_state.enabled || !intern_is_main || server.in_fork_child) goto private;
+        if (intern_state.enabled && s->root && s->root->count == UINT32_MAX) return -1;
+        if (!intern_state.enabled || !intern_is_main || server.in_fork_child) return -1;
         bool existing = findId(directory, h, str, len, &id);
         if (!existing) {
-            if ((directory && directory->count == UINT32_MAX) || !makeRecord(str, len, &id)) goto private;
+            if (!internAllowLiveMiss()) return -1;
+            if ((directory && directory->count == UINT32_MAX) || !makeRecord(str, len, &id)) return -1;
             if (!insertId(&directory, 0, h, id, &index_bytes)) {
                 dropRecord(id);
-                goto private;
+                return -1;
             }
         }
         memberPage *p = pageOf(id);
@@ -390,7 +511,7 @@ static int addMember(idSet *s, char *str, size_t len, int is_sds) {
                 deleteId(&directory, 0, h, id, &index_bytes);
                 dropRecord(id);
             }
-            goto private;
+            return -1;
         }
         if (++*record >= 2) {
             shared_refs++;
@@ -405,8 +526,13 @@ static int addMember(idSet *s, char *str, size_t len, int is_sds) {
         memberships++;
         return 1;
     }
+    return -1;
+}
 
-  private:
+static int addMember(idSet *s, char *str, size_t len, int is_sds) {
+    if (hasPrivate(s, str, len, is_sds, false)) return 0;
+    int added = addId(s, str, len);
+    if (added >= 0) return added;
     if (!s->private) s->private = hashtableCreate(&setHashtableType);
     sds copy = intern_state.enabled && intern_is_main && len > INTERN_MEMBER_MAX ? internNewMember(str, len, is_sds) : sdsnewlen(str, len);
     serverAssert(hashtableAdd(s->private, copy));
@@ -416,9 +542,9 @@ static int addMember(idSet *s, char *str, size_t len, int is_sds) {
 /* Migration never reallocates the native prefix. In particular shrinking a
  * multi-megabyte intset/listpack at a size-class boundary could copy all of
  * it. A packed block already has an independent, bounded allocation. */
-static void sourceStep(idSet *s) {
+static bool sourceStep(idSet *s) {
     robj *source = s->source;
-    if (!source || !intern_state.enabled || !intern_is_main || server.in_fork_child) return;
+    if (!source || !intern_state.enabled || !intern_is_main || server.in_fork_child) return false;
     internPart *part = NULL;
     robj *chunk = source;
     if (source->encoding == OBJ_ENCODING_INTERNPARTS) {
@@ -431,7 +557,7 @@ static void sourceStep(idSet *s) {
     if (chunk->encoding == OBJ_ENCODING_INTSET) {
         intset *is = objectGetVal(chunk);
         unsigned n = intsetLen(is);
-        for (; moved < 8 && n; moved++) {
+        for (; moved < 8 && n && (!moved || !internSliceExpired()); moved++) {
             int64_t num;
             intsetGet(is, --n, &num);
             size_t len = ll2string(buf, sizeof(buf), num);
@@ -441,7 +567,7 @@ static void sourceStep(idSet *s) {
         empty = (n == 0);
     } else if (chunk->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = objectGetVal(chunk), *p;
-        for (; moved < 8 && (p = lpLast(lp)); moved++) {
+        for (; moved < 8 && (!moved || !internSliceExpired()) && (p = lpLast(lp)); moved++) {
             int64_t len;
             unsigned char *str = lpGet(p, &len, (unsigned char *)buf);
             if (len > 1024) break;
@@ -482,6 +608,7 @@ static void sourceStep(idSet *s) {
         else
             decrRefCount(source);
     }
+    return moved != 0 || empty;
 }
 
 int internIdSetAdd(robj *o, char *str, size_t len, int is_sds) {
@@ -489,6 +616,39 @@ int internIdSetAdd(robj *o, char *str, size_t len, int is_sds) {
     sourceStep(s);
     if (s->source && setTypeIsMemberAux(s->source, str, len, 0, is_sds)) return 0;
     return addMember(s, str, len, is_sds);
+}
+
+int internIdSetWalk(robj *o, hashtableWalk *walk) {
+    idSet *s = objectGetVal(o);
+    if (sourceStep(s)) return true;
+    if (s->private && hashtableSize(s->private) && !walkPoolReady()) return -1;
+    void **ref;
+    hashtablePosition pos;
+    if (hashtableWalkStep(s->private, walk, &ref, &pos)) {
+        if (ref) {
+            sds member = *ref;
+            size_t len = sdslen(member);
+            if (len <= INTERN_MEMBER_MAX) {
+                using_pool = true;
+                if (addId(s, member, len) == 1) {
+                    hashtableWalkPop(s->private, &pos);
+                    if (sdsIsShared(member))
+                        sdsfree(member);
+                    else
+                        idFree(sdsAllocPtr(member));
+                }
+                using_pool = false;
+            } else if (len > INTERN_MEMBER_MAX && len <= 4096 && !sdsIsShared(member)) {
+                *ref = internOffer(member);
+            }
+        }
+        return true;
+    }
+    if (s->private && !hashtableSize(s->private)) {
+        internWalkReclaimTable(s->private);
+        s->private = NULL;
+    }
+    return false;
 }
 
 static void releaseId(idSet *s, uint64_t h, uint32_t id) {
@@ -650,6 +810,10 @@ static sds sourceAt(robj *o, size_t rank) {
  * table. Snapshot one leaf because module callbacks can delete their member. */
 uint64_t internIdScan(robj *o, uint64_t cursor, hashtableScanFunction fn, void *ctx) {
     idSet *s = objectGetVal(o);
+    /* Native SSCAN cursors are bucket indexes. A native scan that crossed
+     * the representation change can safely restart in the mixed owner. */
+    const uint64_t marker = UINT64_C(1) << 62;
+    cursor = cursor & marker ? cursor & ~marker : 0;
     /* Scan the shrinking compact source backwards, before the growing ID
      * table. A deletion can repeat a rank but cannot skip a surviving item. */
     if (!cursor || (cursor & 3) == 3) {
@@ -663,17 +827,18 @@ uint64_t internIdScan(robj *o, uint64_t cursor, hashtableScanFunction fn, void *
                 fn(ctx, items[i]);
                 sdsfree(items[i]);
             }
-            return n ? ((uint64_t)n << 2) | 3 : 2;
+            return marker | (n ? ((uint64_t)n << 2) | 3 : 1);
         }
-        cursor = 2;
+        cursor = 1;
     }
     if (cursor & 1) {
         size_t next = s->private ? hashtableScan(s->private, cursor >> 2, fn, ctx) : 0;
-        return next ? ((uint64_t)next << 2) | 1 : 0;
+        if (next) return marker | ((uint64_t)next << 2) | 1;
+        cursor = 2;
     }
     uint64_t prefix = (cursor >> 2) & UINT32_MAX;
     idLeaf *leaf = scanLeaf(s, &prefix);
-    uint64_t next = prefix == PREFIX_END ? (s->private != NULL) : (prefix << 2) | 2;
+    uint64_t next = prefix == PREFIX_END ? 0 : marker | (prefix << 2) | 2;
     if (leaf) {
         sds members[LEAF_MAX];
         unsigned n = leaf->hdr.count;
@@ -707,7 +872,7 @@ void internIdSetFree(robj *o) {
             decrRefCount(s->source);
     }
     if (s->private) {
-        if (intern_is_main && !server.in_fork_child && privateCount(s) > LEAF_MAX) {
+        if (intern_is_main && !server.in_fork_child && (privateCount(s) > LEAF_MAX || hashtableBuckets(s->private) > LEAF_MAX)) {
             robj *native = createObject(OBJ_SET, s->private);
             native->encoding = OBJ_ENCODING_HASHTABLE;
             lazyfreeScheduleObject(native);
@@ -737,7 +902,7 @@ bool internIdSetPending(void) {
 }
 void internIdSetDrain(void) {
     if (!draining) draining = atomic_exchange_explicit(&detached, NULL, memory_order_acquire);
-    for (unsigned i = 0; draining && i < 32; i++) {
+    for (unsigned i = 0; draining && i < 32 && !internSliceExpired(); i++) {
         if (draining->root) {
             uint32_t id = rankedId(draining->root, 0);
             releaseId(draining, recordHash(id), id);

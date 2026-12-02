@@ -80,6 +80,8 @@ typedef struct {
     size_t (*getMetadataSize)(void);
     /* Flag to disable incremental rehashing */
     unsigned instant_rehashing : 1;
+    /* Bound a rehash increment to one entry or one empty bucket fragment. */
+    unsigned rehash_one_entry : 1;
 
 } hashtableType;
 
@@ -165,6 +167,20 @@ bool hashtableReplaceReallocatedEntry(hashtable *ht, const void *old_entry, void
 void hashtableIncrementalFindInit(hashtableIncrementalFindState *state, hashtable *ht, const void *key);
 bool hashtableIncrementalFindStep(hashtableIncrementalFindState *state);
 bool hashtableIncrementalFindGetResult(hashtableIncrementalFindState *state, void **found);
+
+/* One exclusive keyspace walk per table. Discard the cursor to cancel. */
+typedef struct {
+    hashtable *owner;
+    void *primary, *chain;
+    size_t index;
+    unsigned table, pos;
+} hashtableWalk;
+bool hashtableWalkStep(hashtable *ht, hashtableWalk *walk, void ***ref, hashtablePosition *where);
+void **hashtableWalkCurrent(hashtable *ht, hashtableWalk *walk, hashtablePosition *where);
+void hashtableWalkPop(hashtable *ht, hashtablePosition *where);
+bool hashtablePruneEmptyStep(hashtable *ht, size_t *cursor);
+/* Probe at most eight bucket fragments, without advancing rehash. */
+void **hashtableFindRefNoRehash(hashtable *ht, const void *key);
 
 /* Iteration & scan */
 size_t hashtableScan(hashtable *ht, size_t cursor, hashtableScanFunction fn, void *privdata);

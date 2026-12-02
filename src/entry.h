@@ -47,6 +47,7 @@ bool entryIsExpired(entry *entry);
 
 /* Frees the memory used by the entry (including field/value). */
 void entryFree(entry *entry);
+entry *entryInternResident(entry *e);
 
 /* Creates a new entry with the given field, value, and optional expiry. */
 entry *entryCreate(const_sds field, sds value, mstime_t expiry);

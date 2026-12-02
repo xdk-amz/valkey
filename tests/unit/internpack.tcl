@@ -113,7 +113,8 @@ start_server {tags {intern external:skip} overrides {string-interning-enabled ye
     }
 }
 
-start_server {tags {intern} overrides {string-interning-enabled no hash-max-listpack-entries 2048 set-max-listpack-entries 2048}} {
+# This fixture measures the work performed by one foreground write.
+start_server {tags {intern} overrides {string-interning-enabled no string-interning-converge no hash-max-listpack-entries 2048 set-max-listpack-entries 2048}} {
     test {Large native hashes and sets migrate in bounded blocks and preserve order and expiries} {
         for {set i 0} {$i < 512} {incr i} {
             r hset h field:$i common
@@ -278,4 +279,139 @@ start_server {tags {intern external:skip} overrides {string-interning-enabled ye
             assert_encoding hashtable ids
         }
     } {} {needs:debug}
+}
+
+start_server {tags {intern needs:debug} overrides {string-interning-enabled no string-interning-converge no}} {
+    test {Convergence converts resident owners across databases and preserves key metadata} {
+        set v [string repeat v 300]
+        for {set i 0} {$i < 300} {incr i} {
+            r set k$i $v
+            r hset h$i repeated-field $i another-field value
+            r sadd s$i read write edit
+        }
+        set olddb [r client info]
+        regexp {db=([0-9]+)} $olddb -> db
+        set next [expr {($db+1)%16}]
+        r select $next
+        for {set i 0} {$i < 300} {incr i} {r set other$i $v}
+        r select $db
+        r pexpire k1 600000
+        set expiry [r pexpiretime k1]
+        set digest [debug_digest]
+        set watcher [valkey_client]
+        $watcher select $db
+        $watcher watch k1 h1 s1
+        r config set string-interning-enabled yes
+        assert_equal 0 [s intern_converge_running]
+        assert_equal 0 [s intern_refs]
+        r config set string-interning-ramp-speed 1 string-interning-converge yes
+        r config set string-interning-ramp-speed 50
+        wait_for_condition 200 10 {[s intern_converge_passes] > 0} else {fail "resident walk did not finish"}
+        assert_morethan [s intern_refs] 500
+        assert_morethan [s intern_symbol_refs] 1000
+        assert_equal $expiry [r pexpiretime k1]
+        assert_equal $digest [debug_digest]
+        $watcher multi
+        $watcher ping
+        assert_equal PONG [$watcher exec]
+        $watcher close
+        assert_equal listpack [r object encoding h0]
+        assert_equal listpack [r object encoding s0]
+        r config set string-interning-ramp-speed 10
+        assert_error {*between*} {r config set string-interning-ramp-speed 0}
+        r flushall sync
+    }
+
+    test {A paused partially converted set survives scans, mutations, rename and asynchronous deletion} {
+        r config set string-interning-enabled no string-interning-converge no
+        set members {}
+        for {set i 0} {$i < 30000} {incr i} {lappend members m:$i}
+        r sadd big {*}$members
+        lassign [r sscan big 0 count 1] cursor page
+        set seen {}
+        foreach m $page {dict set seen $m 1}
+        r config set string-interning-ramp-speed 1 string-interning-enabled yes string-interning-converge yes
+        wait_for_condition 200 5 {[s intern_member_refs] > 0} else {fail "set walk did not start"}
+        r config set string-interning-converge no
+        assert_morethan [r scard big] [s intern_member_refs]
+        while {$cursor != 0} {
+            lassign [r sscan big $cursor count 64] cursor page
+            foreach m $page {dict set seen $m 1}
+        }
+        assert_equal 30000 [dict size $seen]
+        assert_equal 1 [r srem big m:123]
+        assert_equal 1 [r sadd big new]
+        set digest [debug_digest]
+        r config set string-interning-converge yes
+        r rename big renamed
+        r rename renamed big
+        r config set string-interning-ramp-speed 100
+        wait_for_condition 300 10 {[s intern_converge_running] == 0} else {fail "renamed walk did not finish"}
+        assert_equal $digest [debug_digest]
+        assert_equal 30000 [r scard big]
+        r config set string-interning-enabled no
+        r unlink big
+        wait_for_condition 200 10 {[s intern_member_refs] == 0} else {fail "set references still live"}
+    }
+}
+
+start_server {tags {intern external:skip} overrides {string-interning-enabled no string-interning-converge no set-max-listpack-entries 0}} {
+    test {Live miss ramp follows the knob and verified hits share immediately} {
+        set counts {}
+        foreach speed {1 50 1} {
+            r config set string-interning-enabled no
+            r flushall sync
+            wait_for_condition 200 10 {[s intern_member_records] == 0} else {fail "prior set records still live"}
+            r set marker loaded
+            r config set string-interning-ramp-speed $speed string-interning-enabled yes
+            set items {}
+            for {set i 0} {$i < 160} {incr i} {lappend items ramp:$i}
+            r sadd a {*}$items
+            lappend counts [s intern_member_records]
+            set first [s intern_member_refs]
+            r sadd b {*}$items
+            assert_morethan [s intern_member_refs] [expr {$first + [lindex $counts end] - 1}]
+            assert_equal 0 [s intern_converge_running]
+        }
+        assert_equal [lindex $counts 0] [lindex $counts 2]
+        assert_morethan [lindex $counts 1] [lindex $counts 0]
+    }
+}
+
+start_server {tags {intern} overrides {string-interning-enabled no string-interning-converge yes}} {
+    test {Enabling on an empty DB walks only owners present before live writes} {
+        # Put the writes in the same event-loop turn as the enable.
+        r multi
+        r config set string-interning-enabled yes
+        for {set i 0} {$i < 100} {incr i} {r set k$i [string repeat x 300]}
+        r exec
+        wait_for_condition 200 10 {[s intern_converge_passes] > 0} else {fail "enable walk did not finish"}
+        assert_equal 0 [s intern_converge_keys]
+        assert_morethan [s intern_refs] 90
+        r config set string-interning-converge no
+        r config set string-interning-converge yes
+        wait_for_condition 200 10 {[s intern_converge_passes] > 0 && [s intern_converge_keys] == 100} else {
+            fail "explicit walk did not visit the populated DB"
+        }
+    }
+}
+
+start_server {tags {intern external:skip} overrides {string-interning-enabled no string-interning-ramp-speed 1 io-threads 4 io-threads-always-active yes}} {
+    test {The resident walker earns credit during continuous IO reads} {
+        set members {}
+        for {set i 0} {$i < 30000} {incr i} {lappend members member:$i}
+        r sadd big {*}$members
+        set load [open "|[list $::VALKEY_BENCHMARK_BIN -h [srv 0 host] -p [srv 0 port] -c 4 -P 1 --duration 5 -q SISMEMBER big member:0]" r]
+        set reads [s io_threaded_reads_processed]
+        wait_for_condition 200 10 {[s io_threaded_reads_processed] > $reads + 500} else {fail "IO readers did not start"}
+        r config set string-interning-enabled yes
+        set reads [s io_threaded_reads_processed]
+        wait_for_condition 200 10 {[s io_threaded_reads_processed] > $reads + 1000} else {fail "IO readers stopped"}
+        set before [s intern_member_refs]
+        r config set string-interning-ramp-speed 50
+        wait_for_condition 300 10 {[s intern_member_refs] >= $before + 256} else {fail "IO polling starved the walk"}
+        read $load
+        close $load
+        assert_equal 30000 [r scard big]
+    }
 }

@@ -3510,6 +3510,8 @@ standardConfig static_configs[] = {
     createBoolConfig("import-mode", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.import_mode, 0, NULL, NULL),
     createBoolConfig("io-threads-always-active", NULL, MODIFIABLE_CONFIG | HIDDEN_CONFIG, server.io_threads_always_active, 0, NULL, NULL),
     createBoolConfig("string-interning-enabled", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, intern_state.config_enabled, 0, NULL, internApplyConfig),
+    createBoolConfig("string-interning-converge", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, intern_state.converge, 1, NULL, internApplyConverge),
+    createIntConfig("string-interning-ramp-speed", NULL, MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, 1, 100, intern_state.ramp_speed, 10, INTEGER_CONFIG, NULL, NULL),
 
     /* String Configs */
     createStringConfig("aclfile", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.acl_filename, "", NULL, NULL),

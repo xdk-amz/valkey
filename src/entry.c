@@ -423,6 +423,38 @@ entry *entryCreate(const_sds field, sds value, mstime_t expiry) {
     return entryConstruct(alloc_size, field, value, NULL, expiry, embed_value, embedded_field_sds_type, expiry_size, embedded_value_sds_size, embedded_field_sds_size);
 }
 
+/* A volatile entry is also referenced by the expiry index. Module-owned
+ * stringRefs retain their external lifetime. Neither changes allocation here. */
+entry *entryInternResident(entry *e) {
+    if (entryHasSymbolField(e) || entryHasStringRef(e)) return e;
+    size_t len;
+    char *value = entryGetValue(e, &len);
+    sds field = entryGetField(e);
+    if (!value || len > 4096 || sdslen(field) > 4096) return e;
+    if (!entryHasExpiry(e) && len <= INTERN_PACK_MAX_STRING && sdslen(field) <= INTERN_PACK_MAX_STRING) {
+        sds copy = sdsnewlen(value, len);
+        entry *shared = entryTrySymbol(field, copy, EXPIRY_NONE);
+        if (shared) {
+            entryFree(e);
+            return shared;
+        }
+        sdsfree(copy);
+    }
+    if (!entryHasEmbeddedValue(e)) {
+        sds *ref = entryGetSdsValueRef(e);
+        *ref = internOffer(*ref);
+    } else if (!entryHasExpiry(e) && len >= INTERN_MIN_LEN) {
+        sds copy = internOfferInline(sdsnewlen(value, len));
+        if (sdsIsShared(copy)) {
+            entry *shared = entryCreate(field, copy, EXPIRY_NONE);
+            entryFree(e);
+            return shared;
+        }
+        sdsfree(copy);
+    }
+    return e;
+}
+
 /* Sets the entry's value to a string reference object.
  * The reference points to the provided `buf` but does not assume ownership.
  * It is assumed that an external mechanism will handle releasing any memory which
