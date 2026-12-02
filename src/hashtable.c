@@ -1449,6 +1449,11 @@ void hashtableRehashingInfo(hashtable *ht, size_t *from_size, size_t *to_size) {
     *to_size = numBuckets(ht->bucket_exp[1]);
 }
 
+/* Advance an idle table by the same bounded unit as an ordinary lookup. */
+void hashtableRehashOneBucket(hashtable *ht) {
+    rehashStepOnReadIfNeeded(ht);
+}
+
 /* Performs incremental rehashing for the specified number of microseconds.
  * Returns the number of rehashed buckets chains. */
 int hashtableRehashMicroseconds(hashtable *ht, uint64_t us) {

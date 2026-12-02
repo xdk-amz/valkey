@@ -27,6 +27,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "internset.h"
 #include "server.h"
 #include "listpack.h"
 #include "hotkeys.h"
@@ -302,9 +303,14 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
     }
     robj *val = *valref;
     val = objectSetKeyAndExpire(val, key, -1);
-    if (unlikely(intern_state.enabled)) internOfferValue(val);
     kvstoreHashtableInsertAtPosition(db->keys, dict_index, val, &pos);
     initObjectLRUOrLFU(val);
+    if (unlikely(intern_state.enabled)) {
+        if (val->type == OBJ_STRING)
+            dbInternStoredString(db, &val);
+        else
+            internOfferValue(val);
+    }
 
     /* Track hash objects containing volatile items, created by rdbLoadObject (which lacks DB context). */
     dbTrackKeyWithVolatileItems(db, val);
@@ -420,6 +426,38 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
     dbSetValue(db, key, valref, 0, NULL);
 }
 
+/* Replacing the keyed allocation releases the space used by an embedded
+ * first copy. Keep the DB and expiry tables pointing to the same owner. */
+void dbInternStoredString(serverDb *db, robj **valref) {
+    robj *old = *valref;
+    /* A queued command may have parsed a hot hit before CONFIG disabled
+     * sharing. Its new database owner must receive private bytes. */
+    if (!intern_state.enabled) {
+        if (old->type == OBJ_STRING && old->encoding == OBJ_ENCODING_RAW && sdsIsShared(objectGetVal(old)))
+            internUnshareStringObject(old);
+        return;
+    }
+    sds shared = internOfferStoredString(old);
+    if (!shared) return;
+    robj *val = createObject(OBJ_STRING, shared);
+    val = objectSetKeyAndExpire(val, objectGetKey(old), objectGetExpire(old));
+    objectSetLRU(val, objectGetLRU(old));
+    objectCopyMetadata(val, old);
+    bgIteration_updateDbEntryPtr(old, val);
+    sds name = objectGetKey(old);
+    int slot = getKVStoreIndexForKey(name);
+    void **ref = kvstoreHashtableFindRef(db->keys, slot, name);
+    serverAssert(ref && *ref == old);
+    *ref = val;
+    if (objectGetExpire(old) != EXPIRY_NONE) {
+        ref = kvstoreHashtableFindRef(db->expires, slot, name);
+        serverAssert(ref && *ref == old);
+        *ref = val;
+    }
+    *valref = val;
+    decrRefCount(old);
+}
+
 /* High level Set operation. This function can be used in order to set
  * a key, whatever it was existing or not, to a new object.
  *
@@ -452,7 +490,7 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
     } else {
         dbSetValue(db, key, valref, 1, NULL);
     }
-    if (unlikely(intern_state.enabled)) internOfferSetKey(*valref);
+    if (unlikely(intern_state.active)) dbInternStoredString(db, valref);
     bgIteration_dbEntryModified(*valref);
     if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
@@ -692,7 +730,10 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     }
 
     /* bgIteration must be notified for flushall. */
-    if (dbnum == -1) bgIteration_flushall();
+    if (dbnum == -1) {
+        bgIteration_flushall();
+        if (unlikely(intern_state.enabled)) internForgetFirstSightings();
+    }
 
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
@@ -721,9 +762,6 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     }
 
     if (dbnum == -1) flushReplicaKeysWithExpireList(async);
-
-    /* The data that sampling learned from is gone. */
-    if (dbnum == -1) internResetSampling();
 
     if (with_functions) {
         serverAssert(dbnum == -1);
@@ -1092,6 +1130,15 @@ void keysScanCallback(void *privdata, void *entry, int didx) {
     addScanDataItem(data->result, (const char *)key, sdslen(key));
 }
 
+/* ID scan snapshots last only through the callback. Own matched reply bytes. */
+static void internSetScanCallback(void *ctx, void *entry) {
+    scanData *data = ctx;
+    sds member = entry;
+    data->sampled++;
+    if (data->pattern && !stringmatchlen(data->pattern, sdslen(data->pattern), member, sdslen(member), 0)) return;
+    addScanDataItem(data->result, sdsdup(member), sdslen(member));
+}
+
 /* Collect borrowed keys and values for SET and HASH hashtable scans. */
 void hashtableScanCallback(void *privdata, void *entry) {
     scanData *data = (scanData *)privdata;
@@ -1356,6 +1403,12 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
                                        use_zset_item_refs ? zsetScanReferenceCallback : hashtableScanCallback, &data);
             }
         } while (cursor && maxiterations-- && data.sampled < opts->count);
+    } else if (o->encoding == OBJ_ENCODING_INTERNSET) {
+        scanData data = {.result = &result, .pattern = opts->use_pattern ? opts->pat : NULL};
+        unsigned long steps = opts->count;
+        do {
+            cursor = internIdScan(o, cursor, internSetScanCallback, &data);
+        } while (cursor && --steps && data.sampled < opts->count);
     } else if (o->type == OBJ_SET) {
         char *str;
         char buf[LONG_STR_SIZE];
@@ -1774,7 +1827,12 @@ void copyCommand(client *c) {
     }
 
     dbAdd(dst, newkey, &newobj);
-    if (unlikely(intern_state.enabled)) internOfferValue(newobj);
+    if (unlikely(intern_state.enabled)) {
+        if (newobj->type == OBJ_STRING)
+            dbInternStoredString(dst, &newobj);
+        else
+            internOfferValue(newobj);
+    }
     if (expire != -1) newobj = setExpire(c, dst, newkey, expire);
 
     /* OK! key copied */

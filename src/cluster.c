@@ -301,7 +301,12 @@ void restoreCommand(client *c) {
 
     /* Create the key and set the TTL if any */
     dbAdd(c->db, key, &obj);
-    if (unlikely(intern_state.enabled)) internOfferValue(obj);
+    if (unlikely(intern_state.enabled)) {
+        if (obj->type == OBJ_STRING)
+            dbInternStoredString(c->db, &obj);
+        else
+            internOfferValue(obj);
+    }
     if (ttl) {
         obj = setExpire(c, c->db, key, ttl);
         if (!absttl) {

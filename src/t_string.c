@@ -33,6 +33,7 @@
  */
 
 #include "server.h"
+#include "intern.h"
 #include <math.h> /* isnan(), isinf() */
 #include <float.h>
 
@@ -520,6 +521,7 @@ void setrangeCommand(client *c) {
 
     objectSetVal(o, sdsgrowzero(objectGetVal(o), offset + sdslen(value)));
     memcpy((char *)objectGetVal(o) + offset, value, sdslen(value));
+    if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "setrange", c->argv[1], c->db->id);
     server.dirty++;
@@ -830,6 +832,7 @@ void incrbyfloatCommand(client *c) {
         dbReplaceValue(c->db, c->argv[1], &new);
     else
         dbAdd(c->db, c->argv[1], &new);
+    if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &new);
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, "incrbyfloat", c->argv[1], c->db->id);
     server.dirty++;
@@ -1079,6 +1082,7 @@ void increxCommand(client *c) {
         }
     }
 
+    if (unlikely(intern_state.enabled) && use_float) dbInternStoredString(c->db, &new);
     signalModifiedKey(c, c->db, c->argv[1]);
     notifyKeyspaceEvent(NOTIFY_STRING, use_float ? "incrbyfloat" : "incrby", c->argv[1], c->db->id);
     server.dirty++;
@@ -1121,11 +1125,13 @@ void appendCommand(client *c) {
              * object is not released when adding it to the database. */
             incrRefCount(val);
             dbAdd(c->db, c->argv[1], &val);
+            if (unlikely(intern_state.active)) dbInternStoredString(c->db, &val);
             rewriteClientCommandArgument(c, 2, val);
             totlen = stringObjectLen(val);
         } else {
             val = tryObjectEncoding(val);
             dbAdd(c->db, c->argv[1], &val);
+            if (unlikely(intern_state.active)) dbInternStoredString(c->db, &val);
             incrRefCount(val);
             c->argv[2] = val;
             totlen = stringObjectLen(val);
@@ -1143,6 +1149,7 @@ void appendCommand(client *c) {
         /* Append the value */
         o = dbUnshareStringValue(c->db, c->argv[1], o);
         objectSetVal(o, sdscatlen(objectGetVal(o), objectGetVal(append), sdslen(objectGetVal(append))));
+        if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
         totlen = sdslen(objectGetVal(o));
     }
     signalModifiedKey(c, c->db, c->argv[1]);

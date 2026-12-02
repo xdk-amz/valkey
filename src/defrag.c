@@ -695,6 +695,7 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
             serverPanic("Unknown list encoding");
         }
     } else if (ob->type == OBJ_SET) {
+        if (ob->encoding == OBJ_ENCODING_INTERNSET) return; /* Stable shared pages. */
         if (ob->encoding == OBJ_ENCODING_INTERNPARTS) {
             internPartsDefrag(ob, activeDefragAlloc);
             return;

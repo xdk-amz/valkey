@@ -35,6 +35,7 @@
  */
 
 #include "server.h"
+#include "intern.h"
 #include "intrinsics.h"
 
 #include <stdint.h>
@@ -1702,6 +1703,7 @@ void pfaddCommand(client *c) {
     hdr = objectGetVal(o);
     if (updated) {
         HLL_INVALIDATE_CACHE(hdr);
+        if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
         signalModifiedKey(c, c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_STRING, "pfadd", c->argv[1], c->db->id);
         server.dirty += updated;
@@ -1804,6 +1806,7 @@ void pfcountCommand(client *c) {
             signalModifiedKey(c, c->db, c->argv[1]);
             server.dirty++;
         }
+        if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
         addReplyLongLong(c, card);
     }
 }
@@ -1878,6 +1881,7 @@ void pfmergeCommand(client *c) {
     hdr = objectGetVal(o); /* o->ptr may be different now, as a side effect of
                      last hllSparseSet() call. */
     HLL_INVALIDATE_CACHE(hdr);
+    if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
 
     signalModifiedKey(c, c->db, c->argv[1]);
     /* We generate a PFADD event for PFMERGE for semantical simplicity

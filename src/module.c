@@ -55,6 +55,7 @@
  * replacements are done, such as the replacement of RM with ValkeyModule in
  * function names. For details, see the script src/modules/gendoc.rb.
  * -------------------------------------------------------------------------- */
+#include "internset.h"
 #include "server.h"
 #include "intern.h"
 #include "ordered_index.h"
@@ -215,6 +216,7 @@ struct ValkeyModuleKey {
     robj *value; /* Value object, or NULL if the key was not found. */
     void *iter;  /* Iterator. */
     int mode;    /* Opening mode. */
+    bool string_modified; /* A mutable string must be offered after DMA has finished. */
 
     union {
         struct {
@@ -4357,6 +4359,7 @@ static void moduleInitKey(ValkeyModuleKey *kp, ValkeyModuleCtx *ctx, robj *keyna
     kp->value = value;
     kp->iter = NULL;
     kp->mode = mode;
+    kp->string_modified = false;
     if (kp->value) moduleInitKeyTypeSpecific(kp);
 }
 
@@ -4444,6 +4447,8 @@ int VM_GetOpenKeyModesAll(void) {
 /* Destroy a ValkeyModuleKey struct (freeing is the responsibility of the caller). */
 static void moduleCloseKey(ValkeyModuleKey *key) {
     int signal = SHOULD_SIGNAL_MODIFIED_KEYS(key->ctx);
+    if (unlikely(intern_state.enabled) && key->string_modified && key->value && key->value->type == OBJ_STRING)
+        dbInternStoredString(key->db, &key->value);
     if ((key->mode & VALKEYMODULE_WRITE) && signal) signalModifiedKey(key->ctx->client, key->db, key->key);
     if (key->value) {
         if (key->iter) moduleFreeKeyIterator(key);
@@ -4713,6 +4718,7 @@ char *VM_StringDMA(ValkeyModuleKey *key, size_t *len, int mode) {
     if ((mode & VALKEYMODULE_WRITE) || objectGetEncoding(key->value) != OBJ_ENCODING_RAW)
         key->value = dbUnshareStringValue(key->db, key->key, key->value);
 
+    if (mode & VALKEYMODULE_WRITE) key->string_modified = true;
     *len = sdslen(objectGetVal(key->value));
     return objectGetVal(key->value);
 }
@@ -4756,6 +4762,7 @@ int VM_StringTruncate(ValkeyModuleKey *key, size_t newlen) {
                 objectSetVal(key->value, sdsRemoveFreeSpace(objectGetVal(key->value), 0));
         }
     }
+    key->string_modified = true;
     return VALKEYMODULE_OK;
 }
 
@@ -9541,7 +9548,14 @@ void VM_FreeThreadSafeContext(ValkeyModuleCtx *ctx) {
     zfree(ctx);
 }
 
+/* A module worker holding the GIL has the same exclusive access to the
+ * interning directories as the main thread. Restore its release mode before
+ * dropping the lock, including for modules that lock from the main thread. */
+static __thread int intern_before_gil;
+
 void moduleGILAfterLock(void) {
+    intern_before_gil = intern_is_main;
+    intern_is_main = 1;
     /* We should never get here if we already inside a module
      * code block which already opened a context. */
     serverAssert(server.execution_nesting == 0);
@@ -9593,6 +9607,7 @@ void moduleGILBeforeUnlock(void) {
 void VM_ThreadSafeContextUnlock(ValkeyModuleCtx *ctx) {
     UNUSED(ctx);
     moduleGILBeforeUnlock();
+    intern_is_main = intern_before_gil;
     moduleReleaseGIL();
 }
 
@@ -12457,9 +12472,9 @@ int VM_ScanKey(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, ValkeyModul
         o = snapshot;
     }
     int ret = 1;
-    if (ht) {
+    if (ht || o->encoding == OBJ_ENCODING_INTERNSET) {
         ScanKeyCBData data = {key, privdata, fn};
-        cursor->cursor = hashtableScan(ht, cursor->cursor, moduleScanKeyHashtableCallback, &data);
+        cursor->cursor = ht ? hashtableScan(ht, cursor->cursor, moduleScanKeyHashtableCallback, &data) : internIdScan(o, cursor->cursor, moduleScanKeyHashtableCallback, &data);
         if (cursor->cursor == 0) {
             cursor->done = 1;
             ret = 0;
@@ -12606,10 +12621,10 @@ int VM_ScanKeyRawBorrowed(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, 
         o = snapshot;
     }
     int ret = 1;
-    if (ht) {
+    if (ht || o->encoding == OBJ_ENCODING_INTERNSET) {
         /* hashtable-encoded set/hash, or btree-encoded zset: incremental. */
         ScanKeyRawBorrowedCBData data = {key, privdata, fn};
-        cursor->cursor = hashtableScan(ht, cursor->cursor, moduleScanKeyRawBorrowedHashtableCallback, &data);
+        cursor->cursor = ht ? hashtableScan(ht, cursor->cursor, moduleScanKeyRawBorrowedHashtableCallback, &data) : internIdScan(o, cursor->cursor, moduleScanKeyRawBorrowedHashtableCallback, &data);
         if (cursor->cursor == 0) {
             cursor->done = 1;
             ret = 0;

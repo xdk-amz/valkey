@@ -29,6 +29,7 @@
  */
 
 #include "hashtable.h"
+#include "internset.h"
 #include "server.h"
 #include "intern.h"
 #include "ordered_index.h"
@@ -515,7 +516,7 @@ robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
         ptr = o->val_ptr;
     } else if (objectGetType(o) == OBJ_STRING && objectGetEncoding(o) == OBJ_ENCODING_RAW) {
         /* Dup the string. A shared string takes one more reference instead. */
-        ptr = unlikely(intern_state.enabled) ? internDupSds(o->val_ptr) : sdsdup(o->val_ptr);
+        ptr = unlikely(intern_state.enabled) && sdsIsShared(o->val_ptr) ? internDupSds(o->val_ptr) : sdsdup(o->val_ptr);
     } else {
         serverAssert(objectGetType(o) != OBJ_STRING);
         /* There are multiple references to this non-string object. Most types
@@ -715,6 +716,10 @@ void freeListObject(robj *o) {
 }
 
 void freeSetObject(robj *o) {
+    if (o->encoding == OBJ_ENCODING_INTERNSET) {
+        internIdSetFree(o);
+        return;
+    }
     switch (objectGetEncoding(o)) {
     case OBJ_ENCODING_INTERNPARTS: internPartsFree(o); break;
     case OBJ_ENCODING_INTERNPACK: internPackFree(o); break;
@@ -840,6 +845,7 @@ void dismissListObject(robj *o, size_t size_hint) {
 
 /* See dismissObject() */
 void dismissSetObject(robj *o, size_t size_hint) {
+    if (o->encoding == OBJ_ENCODING_INTERNSET) return;
     if (o->encoding == OBJ_ENCODING_INTERNPARTS) return;
     if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         hashtable *ht = objectGetVal(o);
@@ -1320,6 +1326,7 @@ char *strEncoding(int encoding) {
     switch (encoding) {
     case OBJ_ENCODING_RAW: return "raw";
     case OBJ_ENCODING_INT: return "int";
+    case OBJ_ENCODING_INTERNSET:
     case OBJ_ENCODING_HASHTABLE: return "hashtable";
     case OBJ_ENCODING_QUICKLIST: return "quicklist";
     case OBJ_ENCODING_INTERNPARTS:
@@ -1368,7 +1375,9 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             serverPanic("Unknown list encoding");
         }
     } else if (objectGetType(o) == OBJ_SET) {
-        if (o->encoding == OBJ_ENCODING_INTERNPARTS) {
+        if (o->encoding == OBJ_ENCODING_INTERNSET) {
+            asize += internIdSetMemUsage(o, sample_size);
+        } else if (o->encoding == OBJ_ENCODING_INTERNPARTS) {
             asize += internPartsMemUsage(o);
         } else if (o->encoding == OBJ_ENCODING_INTERNPACK) {
             asize += internPackMemUsage(o);

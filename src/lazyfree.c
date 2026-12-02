@@ -1,3 +1,4 @@
+#include "internset.h"
 #include "server.h"
 #include "ordered_index.h"
 #include "bio.h"
@@ -143,6 +144,7 @@ void lazyfreeResetStats(void) {
  * For lists the function returns the number of elements in the quicklist
  * representing the list. */
 size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
+    if (obj->encoding == OBJ_ENCODING_INTERNSET) return internIdSetSize(obj);
     if (obj->encoding == OBJ_ENCODING_INTERNPARTS) {
         internParts *parts = objectGetVal(obj);
         return parts->unknown_count ? SIZE_MAX : parts->count;

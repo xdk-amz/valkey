@@ -296,7 +296,8 @@ void entryFree(entry *entry) {
     zfree(entryGetAllocPtr(entry));
 }
 
-static inline size_t entryReqSize(size_t field_len,
+static inline size_t entryReqSize(sds *value,
+                                  size_t field_len,
                                   size_t value_len,
                                   mstime_t expiry,
                                   bool *is_value_embedded,
@@ -314,7 +315,12 @@ static inline size_t entryReqSize(size_t field_len,
     size_t alloc_size = field_alloc_size + expiry_alloc_size;
     bool embed_value = false;
     if (value_len != SIZE_MAX) {
-        if (alloc_size + embedded_value_alloc_size <= EMBED_VALUE_MAX_ALLOC_SIZE) {
+        bool fits = alloc_size + embedded_value_alloc_size <= EMBED_VALUE_MAX_ALLOC_SIZE;
+        if (fits && unlikely(intern_state.enabled) && value && *value) {
+            *value = internOfferInline(*value);
+            fits = !sdsIsShared(*value);
+        }
+        if (fits) {
             /* Embed field and value. Value is fixed to SDS_TYPE_8. Unused
              * allocation space is recorded in the embedded value's SDS header.
              *
@@ -413,7 +419,7 @@ entry *entryCreate(const_sds field, sds value, mstime_t expiry) {
     int embedded_field_sds_type;
     size_t expiry_size, embedded_value_sds_size, embedded_field_sds_size;
     size_t value_len = value ? sdslen(value) : SIZE_MAX;
-    size_t alloc_size = entryReqSize(sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_sds_size, &expiry_size, &embedded_value_sds_size);
+    size_t alloc_size = entryReqSize(&value, sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_sds_size, &expiry_size, &embedded_value_sds_size);
     return entryConstruct(alloc_size, field, value, NULL, expiry, embed_value, embedded_field_sds_type, expiry_size, embedded_value_sds_size, embedded_field_sds_size);
 }
 
@@ -508,7 +514,7 @@ entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
     bool embed_value = false;
     int embedded_field_sds_type;
     size_t expiry_size, embedded_value_size, embedded_field_size;
-    size_t required_entry_size = entryReqSize(sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_size, &expiry_size, &embedded_value_size);
+    size_t required_entry_size = entryReqSize(update_value ? &value : NULL, sdslen(field), value_len, expiry, &embed_value, &embedded_field_sds_type, &embedded_field_size, &expiry_size, &embedded_value_size);
     size_t current_embedded_allocation_size = entryHasEmbeddedValue(e) ? entryMemUsage(e) : 0;
 
     bool expiry_add_remove = update_expiry && (curr_expiration_time == EXPIRY_NONE || expiry == EXPIRY_NONE); // In case we are toggling expiration

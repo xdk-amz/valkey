@@ -164,3 +164,118 @@ start_server {tags {intern} overrides {string-interning-enabled no hash-max-list
         wait_for_condition 100 10 {[s intern_symbol_refs] == 0} else {fail "segmented owners survived FLUSHALL"}
     } {} {needs:debug}
 }
+
+start_server {tags {intern external:skip} overrides {string-interning-enabled yes set-max-listpack-entries 0 set-max-intset-entries 0}} {
+    test {Large set directory keeps first owners across dispersed insertions} {
+        set members [list 0 -0 +1 01 000000001 9223372036854775807 -9223372036854775808 9223372036854775808 "a\x00b" "" [string repeat L 300]]
+        r sadd first {*}$members
+        for {set i 0} {$i < 20000} {incr i} {r sadd unrelated "member-$i"}
+        r sadd second {*}$members
+        assert_equal 20010 [s intern_member_records]
+        assert_equal 20020 [s intern_member_refs]
+        assert_equal 0 [r sadd second {*}$members]
+        assert_equal 20020 [s intern_member_refs]
+        assert_equal hashtable [r object encoding first]
+        assert_equal [lsort $members] [lsort [r sinter first second]]
+        assert_equal 20000 [r scard unrelated]
+        assert_equal [r dbsize] 3
+        assert_equal 1 [r copy first dup]
+        assert_equal 1 [r srem dup 01]
+        assert_equal 1 [r sismember first 01]
+        set digest [debug_digest]
+        set data [r dump first]
+        assert_equal 2 [scan [string index $data 0] %c]
+        r config set string-interning-enabled no
+        r del first
+        r restore first 0 $data
+        assert_equal $digest [debug_digest]
+        assert_equal 1 [r sadd second private]
+        r config set string-interning-enabled yes
+        assert_equal 0 [r sadd second private]
+        assert_equal 1 [r srem second private]
+        set cur 0
+        set seen {}
+        while 1 {
+            lassign [r sscan unrelated $cur count 8] cur items
+            foreach m $items {dict set seen $m 1}
+            if {$cur == 0} break
+        }
+        assert_equal 20000 [dict size $seen]
+        r unlink unrelated
+        r flushall async
+        wait_for_condition 100 50 {[s intern_member_records] == 0 && [s intern_member_refs] == 0} else {fail "member records still live"}
+    } {} {needs:debug}
+
+    test {Every eligible SET and in-place mutation is offered after a stream of misses} {
+        for {set i 0} {$i < 1000} {incr i} {r set u$i "[string repeat a 300]$i"}
+        set raw [string repeat a 300]
+        set before [s intern_sampled]
+        r mset a $raw b $raw
+        assert_morethan [s intern_sampled] $before
+        set embedded [string repeat b 50]
+        for {set i 0} {$i < 8} {incr i} {r set e$i $embedded px 600000}
+        assert_equal raw [r object encoding e7]
+        set ttl [r pexpiretime e7]
+        r set e7 $embedded keepttl
+        assert_equal $ttl [r pexpiretime e7]
+        r setrange e7 0 x
+        assert_equal $embedded [r get e6]
+        r append acc [string repeat a 299]
+        r append acc a
+        assert_equal $raw [r get acc]
+        r setbit b 0 1
+        assert_equal $raw [r get a]
+        r bitfield b set u1 0 0
+        assert_equal $raw [r get b]
+        set refs [s intern_refs]
+        set queued [valkey_client]
+        $queued multi
+        $queued set private-after-toggle $raw
+        r config set string-interning-enabled no
+        assert_equal OK [$queued exec]
+        $queued close
+        assert_equal $refs [s intern_refs]
+        assert_equal $raw [r get private-after-toggle]
+        r flushall
+    }
+
+    test {Small hashtable values and sparse HLL mutations share their final bytes} {
+        r config set string-interning-enabled yes hash-max-listpack-entries 0
+        set value [string repeat v 40]
+        for {set i 0} {$i < 12} {incr i} {r hset filled unique-$i $value}
+        assert_morethan [s intern_refs] 8
+        r hset filled unique-1 changed
+        assert_equal $value [r hget filled unique-2]
+        for {set i 0} {$i < 12} {incr i} {r pfadd sketch-$i one two}
+        set before [r get sketch-2]
+        r pfadd sketch-1 three
+        assert_equal $before [r get sketch-2]
+        assert_equal 2 [r pfcount sketch-2]
+        assert_equal 3 [r pfcount sketch-1]
+        r flushall
+    }
+}
+
+start_server {tags {intern external:skip} overrides {string-interning-enabled yes set-max-listpack-entries 8}} {
+    test {Rewritten AOF and MIGRATE preserve a mixed large set on a plain server} {
+        for {set i 0} {$i < 600} {incr i} {r sadd ids "id:$i"}
+        r sadd ids {} 00000001 -9223372036854775808 [binary format H* 00fa01] [string repeat X 300]
+        r config set string-interning-enabled no
+        r sadd ids private
+        set digest [r debug digest-value ids]
+        r config set aof-use-rdb-preamble no
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        r debug loadaof
+        assert_equal $digest [r debug digest-value ids]
+        r config set string-interning-enabled yes
+        r sadd ids indexed
+        set digest [r debug digest-value ids]
+        start_server {overrides {string-interning-enabled no}} {
+            set src [srv -1 client]
+            assert_equal OK [$src migrate [srv 0 host] [srv 0 port] ids 9 5000]
+            assert_equal $digest [r debug digest-value ids]
+            assert_encoding hashtable ids
+        }
+    } {} {needs:debug}
+}

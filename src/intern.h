@@ -14,29 +14,21 @@
  * reference, and sdsfree() releases one reference. Holders keep pointing at the
  * sds itself, so read paths are unchanged.
  *
- * A sampled write turns its value into a shareable singleton and remembers it in
+ * An eligible RAW write can turn its value into a singleton and remember it in
  * a small probation table. A later write of the same bytes finds it there or in
  * the index, takes a reference and frees its own copy. The first holder never
  * needs to be found again.
  *
- * Thread contract: admission, lookup and the index are main-thread only. A
- * release on any other thread is queued and applied by internDrainDeferred(). */
-
-typedef struct internGate {
-    uint32_t tick;   /* calls left before the next sampled call */
-    uint32_t period; /* sample one call in `period` */
-} internGate;
+ * Admission and lookup require exclusive keyspace access (the main thread
+ * or a module worker holding the GIL). Other threads queue releases for
+ * internDrainDeferred(). */
 
 #define INTERN_HOT_SLOTS 4096
 
 struct hashtable;
 struct probSlot;
 
-/* State that a sampled write reads, in one page-aligned object. Every write
- * touches the gate, so the page stays in the TLB for the writes that are
- * sampled. Fields after `offered` are private to intern.c. */
 typedef struct internState {
-    internGate gate;
     /* Non-zero while interning runs: string-interning-enabled is yes and the
      * tables exist. A hook in a command path tests it before anything else, so
      * with interning off the hook does no other work. */
@@ -45,18 +37,11 @@ typedef struct internState {
      * The lazyfree worker takes one atomic snapshot per job. */
     int active;
     int config_enabled; /* string-interning-enabled */
-    /* The private string internNewFrom(), internDupSds() or the loader last
-     * returned. It was already offered, so internAdmit() of it returns at once. */
-    const char *offered;
-
     uint64_t k1, k2; /* hot cache hash secrets */
-    uint64_t seed, salt, epoch, sel_mask;
     struct hashtable *index;
     struct probSlot *prob;
     size_t prob_nsets, prob_count;
-    uint32_t prob_victim, sel_floor_tick;
-    int level, sel_level;
-    uint32_t win_sel, win_benefit, win_evict, win_created, win_promoted;
+    uint32_t prob_victim;
     const char *memo_key, *probe_buf;
     uint64_t memo_hash;
     size_t probe_len;
@@ -66,8 +51,6 @@ typedef struct internState {
     } stats;
     uint64_t hot_used[INTERN_HOT_SLOTS / 64]; /* hot cache slots in use */
     uint32_t hot_count;                       /* hot cache slots in use; written on main only */
-    uint64_t *filter;                         /* fingerprints of indexed and probation strings */
-    uint64_t filter_mask;                     /* buckets in the filter, minus one */
 } internState;
 
 /* A nonzero code owns one reference to the immutable SDS. Release it with
@@ -76,9 +59,6 @@ uint16_t internSymbolAcquire(const char *data, size_t len, bool name);
 sds internSymbolString(uint16_t id);
 
 extern internState intern_state;
-#define intern_gate (intern_state.gate)
-#define intern_offered (intern_state.offered)
-
 sds internAdmitSlow(sds s);
 
 /* Hooks in hot command paths test one condition inline and leave the rest to a
@@ -100,12 +80,9 @@ static inline sds internAdmit(sds s) {
     return s;
 }
 
-/* setKey() calls this after it stores a value, once the value has its final
- * encoding: it counts the write against the sampling gate and offers the value
- * when the write is due. Values stored through setKey are not modified in place
- * afterwards, unlike objects some commands create with dbAdd and then write
- * into. Main thread only, while interning runs. */
-INTERN_COLD void internOfferSetKey(struct serverObject *val);
+void internForgetFirstSightings(void);
+INTERN_COLD sds internOfferInline(sds value);
+INTERN_COLD sds internOfferStoredString(struct serverObject *val);
 
 /* Offers the value of a key that RESTORE, COPY or a load just stored. Only an
  * unshared object is changed, so no other reference sees its value pointer
@@ -134,24 +111,17 @@ void internInit(void);
 
 /* Applies string-interning-enabled at runtime. Turning interning off stops all
  * new sharing at once; strings shared so far keep their holders and are
- * released as before. Turning it on starts sampling from the first write.
+ * released as before. Turning it on checks subsequent writes.
  * Main thread only, not while a dataset loads. */
 void internSetEnabled(int enabled);
 /* The apply function of string-interning-enabled. */
 int internApplyConfig(const char **err);
 
-/* Probes every write again. Called when the whole dataset is replaced, since
- * what was learned about the old data does not apply to the new. Main thread
- * only. */
-void internResetSampling(void);
-
-/* Called when a dataset load starts and ends. In between, every string is
- * offered and every repeated value is shared, whatever the sampling level would
- * be. Main thread only. */
+/* A dataset load has its own first-sighting index. Main thread only. */
 void internLoadBegin(void);
 void internLoadEnd(void);
 
-/* RDB loading. While every write is being probed, the loader reads a candidate
+/* RDB loading. The loader reads a candidate
  * string into the scratch buffer instead of a fresh allocation, so a string that
  * is already shared costs no allocation:
  *
@@ -163,7 +133,7 @@ void internLoadEnd(void);
  *   }
  *
  * The returned sds is either shared or a fresh private or singleton copy. A
- * later internAdmit() of it is a no-op. Main thread only. */
+ * shared result can be passed directly to its final owner. Main thread only. */
 #define INTERN_LOAD_MAX (64 * 1024)
 extern int intern_load_ready;
 /* Set while a loader holds the scratch buffer. Reading can process events, and
@@ -206,7 +176,7 @@ INTERN_COLD sds internDupSds(const_sds s);
  *
  * On the main thread the object holds a reference. The main thread shares
  * arguments of the commands internIOShares() accepts, and of every command
- * except sorted set ones while every write is being probed. On an IO thread
+ * except sorted set ones during a dataset load. On an IO thread
  * the object is recorded in *pending without one; the main thread takes the
  * references when it collects the read with internReadCollected(). */
 typedef struct internPending internPending;
@@ -232,7 +202,7 @@ INTERN_COLD struct serverObject *internParseInline(struct client *c, sds *argv, 
  * release back to the main thread. */
 INTERN_COLD void internReleaseSharedArgs(int argc, struct serverObject **argv);
 void internFreePending(internPending *pending);
-/* Below the probing level, request parsing shares only arguments of these
+/* Outside dataset loading, request parsing shares only arguments of these
  * commands: SET, SETEX, PSETEX, SETNX, GETSET, MSET, MSETNX, HSET, HSETNX,
  * HMSET and SADD, which store a value argument itself, or a reference to it
  * when it is shared. Other commands copy their arguments, so sharing those on
@@ -330,8 +300,8 @@ typedef struct internInfo {
     size_t promotions;   /* singletons that gained a second holder */
     size_t sampled;      /* writes that were hashed */
     size_t deferred;     /* releases applied from other threads */
-    int level;           /* sampling level, 0 = every write */
-    int sel_level;       /* singleton selection level, 0 = every missed value */
+    int level;           /* compatibility field, always zero */
+    int sel_level;       /* compatibility field, always zero */
 } internInfo;
 
 void internGetInfo(internInfo *info);

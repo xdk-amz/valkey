@@ -33,6 +33,7 @@
  */
 
 #include "hashtable.h"
+#include "internset.h"
 #include "server.h"
 #include "intern.h"
 #include "ordered_index.h"
@@ -778,7 +779,7 @@ int rdbGetObjectType(robj *o, int rdbver) {
     case OBJ_SET:
         if (objectGetEncoding(o) == OBJ_ENCODING_INTSET)
             return RDB_TYPE_SET_INTSET;
-        else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
+        else if (o->encoding == OBJ_ENCODING_INTERNSET || objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
             return RDB_TYPE_SET;
         else if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS)
             return RDB_TYPE_SET_LISTPACK;
@@ -983,7 +984,25 @@ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbt
         }
     } else if (objectGetType(o) == OBJ_SET) {
         /* Save a set value */
-        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+        if (o->encoding == OBJ_ENCODING_INTERNSET) {
+            if ((n = rdbSaveLen(rdb, setTypeSize(o))) == -1) return -1;
+            nwritten += n;
+            setTypeIterator *it = setTypeInitIterator(o);
+            char *str, buf[LONG_STR_SIZE];
+            size_t len;
+            int64_t num;
+            while (setTypeNext(it, &str, &len, &num) != -1) {
+                if (!str) {
+                    len = ll2string(buf, sizeof(buf), num);
+                    str = buf;
+                }
+                n = rdbSaveRawString(rdb, (unsigned char *)str, len);
+                if (n == -1) break;
+                nwritten += n;
+            }
+            setTypeReleaseIterator(it);
+            if (n == -1) return -1;
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
             hashtable *set = objectGetVal(o);
 
             if ((n = rdbSaveLen(rdb, hashtableSize(set))) == -1) {

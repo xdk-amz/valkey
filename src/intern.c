@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "internset.h"
 #include "server.h"
 #include "intern.h"
 
@@ -34,22 +35,13 @@ typedef struct internHdr {
 
 #define INTERN_MAX_LEN (512 * 1024)
 
-#define INTERN_LEVEL_MAX 6
-#define INTERN_LEVEL_START 0
-#define INTERN_WINDOW 64
-
 #define PROB_WAYS 4
-#define PROB_MIN_SETS 256
-#define PROB_MAX_SETS 16384
+#define PROB_SETS 1024
 
-#define FILTER_MIN_BUCKETS 256
-static uint64_t filter_min[FILTER_MIN_BUCKETS];
-
-internState intern_state __attribute__((aligned(4096))) = {
-    .gate = {1, 1},
-    .filter = filter_min,
-    .filter_mask = FILTER_MIN_BUCKETS - 1,
-};
+#define PROB_BYTES_MAX (64 * 1024)
+static size_t probation_bytes;
+static size_t private_first_sightings;
+internState intern_state __attribute__((aligned(4096)));
 int intern_load_ready = 0;
 
 /* While the server loads a dataset, every string is offered and a miss becomes
@@ -87,23 +79,11 @@ bool stringObjectWouldEmbed(size_t len) {
 }
 
 /* Names for the private fields of intern_state. */
-#define intern_seed (intern_state.seed)
 #define intern_index (intern_state.index)
 #define prob (intern_state.prob)
 #define prob_nsets (intern_state.prob_nsets)
 #define prob_count (intern_state.prob_count)
 #define prob_victim (intern_state.prob_victim)
-#define intern_level (intern_state.level)
-#define intern_sel_level (intern_state.sel_level)
-#define intern_sel_mask (intern_state.sel_mask)
-#define intern_salt (intern_state.salt)
-#define intern_epoch (intern_state.epoch)
-#define win_sel (intern_state.win_sel)
-#define win_benefit (intern_state.win_benefit)
-#define win_evict (intern_state.win_evict)
-#define win_created (intern_state.win_created)
-#define win_promoted (intern_state.win_promoted)
-#define sel_floor_tick (intern_state.sel_floor_tick)
 #define memo_key (intern_state.memo_key)
 #define memo_hash (intern_state.memo_hash)
 #define probe_buf (intern_state.probe_buf)
@@ -113,6 +93,7 @@ bool stringObjectWouldEmbed(size_t len) {
 #define K2 (intern_state.k2)
 
 typedef struct probSlot {
+    uint64_t seen; /* First-sighting fingerprint; never supplies bytes. */
     uint64_t hash;
     sds s;
 } probSlot;
@@ -126,7 +107,7 @@ static inline size_t internSize(const_sds s) {
 }
 
 /*-----------------------------------------------------------------------------
- * Mixing for the hot cache and sampling. The searchable tables use the
+ * Mixing for the hot cache. The searchable tables use the
  * server's keyed hash over the entire string.
  *----------------------------------------------------------------------------*/
 
@@ -265,91 +246,17 @@ static inline sds hotFind(const char *buf, size_t len) {
 }
 
 /*-----------------------------------------------------------------------------
- * Filter of the strings in the index or in probation, by hash. A bucket holds up
- * to seven 8-bit fingerprints in its low bytes and, in its top byte, a count of
- * the strings that did not fit. A lookup whose fingerprint is not in its bucket,
- * when that count is zero, skips both tables and their pages. A full count
- * stays full.
- *
- * The filter is sized from the strings it holds, so a full bucket stays rare
- * and the filter stays small enough to be cached. It is rebuilt at a new size
- * from internEpochTick(), a few index buckets at a time. While it is rebuilt,
- * added strings go into both filters and removed ones only leave the old one,
- * so the new filter holds every string at least once.
- *----------------------------------------------------------------------------*/
-
-#define FILTER_WAYS 7
-#define FILTER_LOW 0x0001010101010101ull
-#define FILTER_MAX_BUCKETS (1u << 22)
-#define FILTER_SCAN_STEPS 64
-
-static uint64_t *filter_next; /* the filter being built, or NULL */
-static uint64_t filter_next_mask;
-static size_t filter_cursor;
-
-static inline uint64_t *filterBucketIn(uint64_t *f, uint64_t mask, uint64_t h) {
-    return &f[(h >> 8) & mask];
-}
-
-static inline uint64_t *filterBucket(uint64_t h) {
-    return filterBucketIn(intern_state.filter, intern_state.filter_mask, h);
-}
-
-static inline uint64_t filterFp(uint64_t h) {
-    uint64_t f = (h >> 32) & 0xff;
-    return f ? f : 1;
-}
-
-static void filterAddTo(uint64_t *f, uint64_t mask, uint64_t h) {
-    uint64_t *b = filterBucketIn(f, mask, h);
-    for (int i = 0; i < FILTER_WAYS; i++) {
-        if (((*b >> (8 * i)) & 0xff) == 0) {
-            *b |= filterFp(h) << (8 * i);
-            return;
-        }
-    }
-    if ((*b >> 56) != 0xff) *b += 1ull << 56;
-}
-
-static void filterAdd(uint64_t h) {
-    filterAddTo(intern_state.filter, intern_state.filter_mask, h);
-    if (filter_next) filterAddTo(filter_next, filter_next_mask, h);
-}
-
-static void filterRemove(uint64_t h) {
-    uint64_t *b = filterBucket(h);
-    uint64_t fp = filterFp(h);
-    for (int i = 0; i < FILTER_WAYS; i++) {
-        if (((*b >> (8 * i)) & 0xff) == fp) {
-            *b &= ~(0xffull << (8 * i));
-            return;
-        }
-    }
-    uint64_t over = *b >> 56;
-    serverAssert(over != 0);
-    if (over != 0xff) *b -= 1ull << 56;
-}
-
-static inline int filterMayHave(uint64_t h) {
-    uint64_t b = *filterBucket(h);
-    if (b >> 56) return 1;
-    uint64_t x = b ^ (filterFp(h) * FILTER_LOW);
-    return ((x - FILTER_LOW) & ~x & (FILTER_LOW << 7)) != 0;
-}
-
-/* About two strings per bucket. */
-static uint64_t filterBucketsFor(size_t n) {
-    uint64_t nb = FILTER_MIN_BUCKETS;
-    while (nb < FILTER_MAX_BUCKETS && nb * 2 < n) nb *= 2;
-    return nb;
-}
-
-/*-----------------------------------------------------------------------------
  * Probation: a set-associative table of singletons waiting for a second holder.
  *----------------------------------------------------------------------------*/
 
 static inline probSlot *probSet(uint64_t h) {
     return prob + ((h >> 20) & (prob_nsets - 1)) * PROB_WAYS;
+}
+
+/* Fingerprints describe writes to the current keyspace. After FLUSHALL an
+ * earlier private value is no longer evidence of a resident first copy. */
+void internForgetFirstSightings(void) {
+    for (size_t i = 0; i < PROB_SETS * PROB_WAYS; i++) prob[i].seen = 0;
 }
 
 static sds probTake(uint64_t h, const char *buf, size_t len) {
@@ -359,7 +266,7 @@ static sds probTake(uint64_t h, const char *buf, size_t len) {
         if (c && set[w].hash == h && sdslen(c) == len && memcmp(c, buf, len) == 0) {
             set[w].s = NULL;
             prob_count--;
-            filterRemove(h);
+            probation_bytes -= internSize(c);
             internHdrOf(c)->where = 0;
             return c;
         }
@@ -378,13 +285,11 @@ static void probInsert(uint64_t h, sds s) {
          * cold, and release and defrag look the slot up before using it. */
         w = prob_victim++ & (PROB_WAYS - 1);
         prob_count--;
-        filterRemove(set[w].hash);
-        win_evict++;
     }
     set[w].hash = h;
     set[w].s = s;
     prob_count++;
-    filterAdd(h);
+    probation_bytes += internSize(s);
     internHdrOf(s)->where = INTERN_IN_PROBATION;
 }
 
@@ -399,52 +304,12 @@ static probSlot *probFind(const_sds content, sds s) {
 }
 
 static void probRemove(sds s) {
+    probation_bytes -= internSize(s);
     probSlot *slot = probFind(s, s);
     if (slot == NULL) return;
     slot->s = NULL;
     prob_count--;
-    filterRemove(slot->hash);
 }
-
-static void probResize(size_t nsets) {
-    probSlot *old = prob;
-    size_t old_slots = prob_nsets * PROB_WAYS;
-    prob = zcalloc(nsets * PROB_WAYS * sizeof(probSlot));
-    prob_nsets = nsets;
-    prob_count = 0;
-    for (size_t i = 0; i < old_slots; i++) {
-        if (old[i].s) {
-            internHdrOf(old[i].s)->where = 0;
-            filterRemove(old[i].hash);
-            probInsert(old[i].hash, old[i].s);
-        }
-    }
-    zfree(old);
-}
-
-/*-----------------------------------------------------------------------------
- * Sampling. At level L one call in 2^L is hashed, and a hashed value enters
- * probation when L bits of its salted hash are zero. Selecting by hash keeps
- * all sightings of a value in or out of the sample together during a window, so
- * duplicates are found at a low rate. The salt changes every window, so every
- * value is eventually selected. The level moves toward 0 while hashed writes
- * keep finding shared strings and back up when they do not.
- *----------------------------------------------------------------------------*/
-
-/* Singleton selection has its own level. Creating a singleton costs a copy and
- * a probation slot, which only pays off when the value is seen again, so the
- * selection rate follows how many singletons are promoted, not the hit rate of
- * already shared strings. At selection level S a missed value becomes a
- * singleton when S bits of its salted hash are zero. */
-#define INTERN_SEL_MAX 8
-
-/* About one missed value per INTERN_SEL_FLOOR writes becomes a singleton
- * whatever its hash, so a value that starts repeating is found even while
- * selection has backed off. Its first repeat after that promotes it. A sampled
- * miss stands for intern_gate.period writes, so the countdown steps by that.
- * The floor only picks values whose shareable copy fits the allocation size
- * class of the private copy, so a singleton that never repeats costs no memory. */
-#define INTERN_SEL_FLOOR 1024
 
 static inline size_t allocClass(size_t size) {
 #if defined(USE_JEMALLOC)
@@ -466,35 +331,8 @@ static inline int shareableFits(size_t len, size_t priv_size) {
     return allocClass(shareableSize(len)) <= allocClass(priv_size);
 }
 
-/* The floor's turn: select the value if its shareable copy fits. */
-__attribute__((cold, noinline)) static int selectByFloor(uint64_t h, size_t len, size_t priv_size) {
-    sel_floor_tick = INTERN_SEL_FLOOR;
-    if (shareableFits(len, priv_size)) return 1;
-    return (((h ^ intern_salt) >> 56) & intern_sel_mask) == 0;
-}
-
-static inline int selectSingleton(uint64_t h, size_t len, size_t priv_size) {
-    uint32_t step = intern_gate.period;
-    if (unlikely(sel_floor_tick <= step)) return selectByFloor(h, len, priv_size);
-    sel_floor_tick -= step;
-    return (((h ^ intern_salt) >> 56) & intern_sel_mask) == 0;
-}
-
-static void setLevel(int level) {
-    __atomic_store_n(&intern_level, level, __ATOMIC_RELAXED);
-    intern_load_ready = (level == 0);
-    intern_gate.period = 1u << level;
-    if (intern_gate.tick > intern_gate.period) intern_gate.tick = intern_gate.period;
-}
-
-static void setSelLevel(int level) {
-    intern_sel_level = level;
-    intern_sel_mask = (1ull << level) - 1;
-}
-
 void internLoadBegin(void) {
     if (!intern_state.enabled) return;
-    internResetSampling();
     intern_loading = 1;
     load_index_check = hashtableSize(intern_index) != 0;
 }
@@ -510,52 +348,6 @@ void internLoadEnd(void) {
     load_seen = NULL;
 }
 
-void internResetSampling(void) {
-    /* Loading stays plain while interning is off, and in the check tools, which
-     * load without internInit(). */
-    if (!intern_state.enabled) return;
-    setLevel(INTERN_LEVEL_START);
-    setSelLevel(INTERN_LEVEL_START);
-    win_sel = win_benefit = win_evict = win_created = win_promoted = 0;
-    sel_floor_tick = INTERN_SEL_FLOOR;
-    intern_gate.tick = intern_gate.period;
-}
-
-/* Ends a sampling window: moves the levels and changes the salt. */
-__attribute__((cold, noinline)) static void observeWindow(void) {
-    /* A load offers every string, so the levels stay at 0 until it ends. */
-    if (intern_loading) {
-        win_sel = win_benefit = win_evict = win_created = win_promoted = 0;
-        return;
-    }
-    if (win_benefit * 10 >= win_sel * 3) {
-        if (intern_level > 0) setLevel(intern_level - 1);
-        if (win_evict * 2 > win_sel && prob_nsets < PROB_MAX_SETS) probResize(prob_nsets * 2);
-    } else if (win_benefit * 100 < win_sel * 3 && intern_level < INTERN_LEVEL_MAX) {
-        setLevel(intern_level + 1);
-    }
-    /* Keep selecting while at least one singleton in four gets promoted; back
-     * off when fewer than one in sixteen does. A floor of the sampling level
-     * keeps the overall singleton rate at or below one in 2^(2L). */
-    if (win_created >= INTERN_WINDOW / 4) {
-        if (win_promoted * 4 >= win_created && intern_sel_level > intern_level) {
-            setSelLevel(intern_sel_level - 1);
-        } else if (win_promoted * 16 < win_created && intern_sel_level < INTERN_SEL_MAX) {
-            setSelLevel(intern_sel_level + 1);
-        }
-        win_created = win_promoted = 0;
-    }
-    if (intern_sel_level < intern_level) setSelLevel(intern_level);
-    win_sel = win_benefit = win_evict = 0;
-    intern_salt = mix(++intern_epoch ^ intern_seed, K2);
-}
-
-static inline void observe(int benefit) {
-    win_sel++;
-    win_benefit += benefit;
-    if (unlikely(win_sel >= INTERN_WINDOW)) observeWindow();
-}
-
 /*-----------------------------------------------------------------------------
  * Admission.
  *----------------------------------------------------------------------------*/
@@ -566,7 +358,7 @@ static size_t live_allocations;
 
 static void freeShareable(internHdr *h) {
     zfree(h);
-    if (--live_allocations == 0 && !intern_state.enabled)
+    if (--live_allocations == 0 && !intern_state.enabled && !internIdSetLive())
         __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
 }
 
@@ -681,14 +473,6 @@ static inline sds takeIndexed(sds found, sds s) {
     return found;
 }
 
-/* Same as takeIndexed() for a string a table probe found, which the sampling
- * level counts. Hot cache hits are not counted, so the level follows what
- * probing finds and backs off while the hot cache shares the repeated values. */
-static inline sds shareIndexed(sds found, sds s) {
-    observe(1);
-    return takeIndexed(found, s);
-}
-
 /* Allocation size of a private copy of a len-byte string made by sdsnewlen(). */
 static inline size_t privateSize(size_t len) {
     return sdsHdrSize(sdsReqType(len)) + len + 1;
@@ -705,16 +489,13 @@ static sds promoteCand(sds cand, uint64_t h, const char *buf, size_t len) {
     memo_key = NULL;
     /* An equal string already in the index has reached INTERN_REFS_MAX. */
     if (!added) return cand;
-    filterAdd(h);
     ch->where = INTERN_IN_INDEX;
     size_t sz = internSize(cand);
     st.refs += ch->refcount;
     st.shared_bytes += sz;
     st.saved_bytes += (size_t)(ch->refcount - 1) * sz;
     st.promotions++;
-    win_promoted++;
     hotStore(buf, len, cand);
-    observe(1);
     return cand;
 }
 
@@ -835,7 +616,7 @@ __attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len
         internHdr *ch = internHdrOf(c);
         if (ch->where == INTERN_IN_INDEX) {
             if (ch->refcount >= INTERN_REFS_MAX) return NULL;
-            return shareIndexed(c, NULL);
+            return takeIndexed(c, NULL);
         }
         /* A singleton of this load. It stays in the map once indexed, so the
          * map is the only table a load looks in. */
@@ -850,7 +631,7 @@ __attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len
         sds found = indexFind(buf, len, h);
         if (found && internHdrOf(found)->refcount < INTERN_REFS_MAX) {
             loadInsert(h, found);
-            return shareIndexed(found, NULL);
+            return takeIndexed(found, NULL);
         }
     }
     if (!shareableFits(len, priv_size) && !loadSeen(h)) return NULL;
@@ -861,60 +642,60 @@ __attribute__((cold, noinline)) static sds loadAdmit(const char *buf, size_t len
     return sh;
 }
 
-/* Looks `s` up in the index and probation, for a hash the filter may hold.
- * Returns the string the holder must store, or NULL if there is no match. */
-__attribute__((cold, noinline)) static sds admitFromTables(sds s, size_t len, uint64_t h) {
-    sds found = indexFind(s, len, h);
-    if (found) {
-        if (internHdrOf(found)->refcount >= INTERN_REFS_MAX) return s;
-        hotStore(s, len, found);
-        return shareIndexed(found, s);
-    }
-    if ((found = promote(h, s, len)) != NULL) {
-        sdsfree(s);
-        return found;
-    }
-    return NULL;
-}
+static void indexHeld(sds s);
 
-/* Replaces the private string `s` with a new probation singleton. */
-__attribute__((cold, noinline)) static sds makeSingleton(sds s, size_t len, uint64_t h) {
-    win_created++;
-    sds sh = newShareable(s, len);
-    sdsfree(s);
+/* A first-sighting slot is weak. Only an equal string in an index can supply
+ * bytes. An evicted singleton stays owned by its original holder. */
+static sds admitBytes(const char *buf, size_t len, size_t private_size, bool seed_misfit) {
+    st.sampled++;
+    if (unlikely(intern_loading)) return loadAdmit(buf, len, private_size);
+    sds found = hotFind(buf, len);
+    if (found) {
+        if (internHdrOf(found)->refcount >= INTERN_REFS_MAX) return NULL;
+        st.hot_hits++;
+        return takeIndexed(found, NULL);
+    }
+    uint64_t h = hashtableGenHashFunction(buf, len);
+    found = indexFind(buf, len, h);
+    if (found) {
+        if (internHdrOf(found)->refcount >= INTERN_REFS_MAX) return NULL;
+        hotStore(buf, len, found);
+        return takeIndexed(found, NULL);
+    }
+    found = promote(h, buf, len);
+    if (found) return found;
+
+    /* Budget the outstanding weak allocations, including evicted pointers
+     * still owned by the dataset. Unique inputs beyond the budget retain
+     * ordinary SDS ownership and can be freed directly by lazyfree. */
+    probSlot *slot = &prob[h & (PROB_SETS * PROB_WAYS - 1)];
+    bool repeated = slot->seen == h;
+    slot->seen = h;
+    if (probation_bytes + allocClass(shareableSize(len)) > PROB_BYTES_MAX ||
+        (!seed_misfit && (!private_size || !shareableFits(len, private_size)))) {
+        if (!repeated) {
+            private_first_sightings++;
+            return NULL;
+        }
+        sds sh = newShareable(buf, len);
+        indexHeld(sh);
+        return sh;
+    }
+    sds sh = newShareable(buf, len);
     probInsert(h, sh);
     return sh;
 }
 
+static bool eligible(size_t len) {
+    return len >= INTERN_MIN_LEN && len <= (intern_loading ? INTERN_MAX_LEN : 4096);
+}
+
 sds internAdmitSlow(sds s) {
-    intern_gate.tick = intern_gate.period;
-    if (!intern_state.enabled) return s;
-    size_t len = sdslen(s);
-    if (len < INTERN_MIN_LEN || len > INTERN_MAX_LEN) return s;
-    st.sampled++;
-    if (unlikely(intern_loading)) {
-        sds r = loadAdmit(s, len, sdsAllocSize(s));
-        if (r == NULL) return s;
-        sdsfree(s);
-        return r;
-    }
-
-    sds c = hotFind(s, len);
-    if (unlikely(c != NULL)) {
-        if (internHdrOf(c)->refcount >= INTERN_REFS_MAX) return s;
-        st.hot_hits++;
-        return takeIndexed(c, s);
-    }
-
-    uint64_t h = hashtableGenHashFunction(s, len);
-    if (unlikely(filterMayHave(h))) {
-        sds r = admitFromTables(s, len, h);
-        if (r) return r;
-    }
-
-    observe(0);
-    if (unlikely(selectSingleton(h, len, sdsAllocSize(s)))) return makeSingleton(s, len, h);
-    return s;
+    if (!intern_state.enabled || !eligible(sdslen(s))) return s;
+    sds sh = admitBytes(s, sdslen(s), sdsAllocSize(s), true);
+    if (!sh) return s;
+    sdsfree(s);
+    return sh;
 }
 
 static sds internAdmitBufSlow(const char *buf, size_t len);
@@ -952,7 +733,7 @@ void internLoadAbort(void) {
 }
 
 int internLoadWants(size_t len, int sds) {
-    return internLoadReady(len) && (sds || !stringObjectWouldEmbed(len));
+    return internLoadReady(len) && shareableFits(len, privateSize(len)) && (sds || !stringObjectWouldEmbed(len));
 }
 
 void *internLoadString(rio *rdb, size_t len, int sds, size_t *lenptr) {
@@ -968,14 +749,7 @@ void *internLoadString(rio *rdb, size_t len, int sds, size_t *lenptr) {
 }
 
 sds internNewFrom(const char *buf, size_t len) {
-    if (!intern_state.enabled) return sdsnewlen(buf, len);
-    if (--intern_gate.tick || len < INTERN_MIN_LEN || len > INTERN_MAX_LEN) {
-        if (intern_gate.tick == 0) intern_gate.tick = intern_gate.period;
-        sds s = sdsnewlen(buf, len);
-        intern_offered = s;
-        return s;
-    }
-    intern_gate.tick = intern_gate.period;
+    if (!intern_state.enabled || !eligible(len)) return sdsnewlen(buf, len);
     return internAdmitBufSlow(buf, len);
 }
 
@@ -1001,7 +775,6 @@ __attribute__((cold, noinline)) static void indexHeld(sds s) {
         if (intern_loading) loadForget(s);
         return;
     }
-    filterAdd(hash);
     h->where = INTERN_IN_INDEX;
     size_t sz = internSize(s);
     st.refs += h->refcount;
@@ -1029,10 +802,7 @@ __attribute__((noinline, cold)) sds internDupSds(const_sds s) {
         }
         return sdsdup(s);
     }
-    sds d = internNewFrom(s, sdslen(s));
-    /* Already offered; a later internAdmit() of it returns at once. */
-    if (!sdsIsShared(d)) intern_offered = d;
-    return d;
+    return internNewFrom(s, sdslen(s));
 }
 
 /*-----------------------------------------------------------------------------
@@ -1042,28 +812,33 @@ __attribute__((noinline, cold)) sds internDupSds(const_sds s) {
  *----------------------------------------------------------------------------*/
 
 __attribute__((noinline, cold)) sds internOffer(sds s) {
-    if (s == NULL) return NULL;
-    if (s == intern_offered) {
-        intern_offered = NULL;
-        return s;
-    }
-    if (sdsIsShared(s)) return s;
-    if (--intern_gate.tick) return s;
+    if (!s || sdsIsShared(s)) return s;
     return internAdmitSlow(s);
 }
 
-__attribute__((noinline, cold)) void internOfferSetKey(robj *val) {
-    /* A write that is not due for sampling only counts down the gate. */
-    if (--intern_gate.tick) return;
-    intern_gate.tick = intern_gate.period;
-    if (val->type != OBJ_STRING || val->encoding != OBJ_ENCODING_RAW || val->refcount != 1) return;
+/* An inline hash value costs no separate SDS allocation until a verified
+ * hit or a repeated fingerprint justifies storing an external pointer. */
+sds internOfferInline(sds value) {
+    if (sdsIsShared(value) || !eligible(sdslen(value))) return value;
+    sds shared = admitBytes(value, sdslen(value), 0, false);
+    if (!shared) return value;
+    sdsfree(value);
+    return shared;
+}
+
+/* Only exclusive RAW owners can replace an SDS in place. The caller installs
+ * a new keyed object when an embedded value gains an external owner. */
+sds internOfferStoredString(robj *val) {
+    if (val->type != OBJ_STRING || val->refcount != 1 || !sdsEncodedObject(val)) return NULL;
     sds s = objectGetVal(val);
-    if (s == intern_offered) {
-        intern_offered = NULL;
-    } else if (!sdsIsShared(s)) {
-        s = internAdmitSlow(s);
+    if (sdsIsShared(s) || !eligible(sdslen(s))) return NULL;
+    sds sh = admitBytes(s, sdslen(s), val->hasembval ? 0 : sdsAllocSize(s), false);
+    if (sh && !val->hasembval) {
+        objectSetVal(val, sh);
+        sdsfree(s);
+        return NULL;
     }
-    objectSetVal(val, s);
+    return sh;
 }
 
 __attribute__((noinline, cold)) void internOfferValue(robj *val) {
@@ -1077,8 +852,6 @@ __attribute__((noinline, cold)) void internOfferValue(robj *val) {
 __attribute__((noinline, cold)) sds internDupHashValue(sds value) {
     /* Shared when the request was parsed. */
     if (sdsIsShared(value)) return internDupSds(value);
-    /* Likely stored by pointer: share an existing copy when there is one. */
-    if (sdslen(value) >= 64) return internNewFrom(value, sdslen(value));
     return sdsdup(value);
 }
 
@@ -1093,43 +866,9 @@ __attribute__((noinline, cold)) sds internSetMember(sds sdsval, const char *str,
 }
 
 static sds internAdmitBufSlow(const char *buf, size_t len) {
-    if (!intern_state.enabled) return sdsnewlen(buf, len);
-    st.sampled++;
-    if (unlikely(intern_loading)) {
-        sds r = loadAdmit(buf, len, privateSize(len));
-        if (r) return r;
-        sds p = sdsnewlen(buf, len);
-        intern_offered = p;
-        return p;
-    }
-    sds c = hotFind(buf, len);
-    if (c && internHdrOf(c)->refcount < INTERN_REFS_MAX) {
-        st.hot_hits++;
-        return takeIndexed(c, NULL);
-    }
-
-    uint64_t h = hashtableGenHashFunction(buf, len);
-    if (filterMayHave(h)) {
-        sds found = indexFind(buf, len, h);
-        if (found && internHdrOf(found)->refcount < INTERN_REFS_MAX) {
-            hotStore(buf, len, found);
-            return shareIndexed(found, NULL);
-        }
-        if ((found = promote(h, buf, len)) != NULL) return found;
-    }
-
-    observe(0);
-    if (!selectSingleton(h, len, privateSize(len))) {
-        sds s = sdsnewlen(buf, len);
-        intern_offered = s;
-        return s;
-    }
-    win_created++;
-    sds sh = newShareable(buf, len);
-    probInsert(h, sh);
-    return sh;
+    sds sh = intern_state.enabled && eligible(len) ? admitBytes(buf, len, privateSize(len), true) : NULL;
+    return sh ? sh : sdsnewlen(buf, len);
 }
-
 
 /*-----------------------------------------------------------------------------
  * Release.
@@ -1160,7 +899,6 @@ static void releaseOnMain(sds s, uint32_t n) {
         memo_hash = hash;
         serverAssert(hashtableDelete(intern_index, s));
         memo_key = NULL;
-        filterRemove(hash);
         /* An IO thread may have read it from the hot cache. */
         if (reads_inflight) {
             retire(s);
@@ -1315,7 +1053,7 @@ static void deferRecord(sds s) {
 /* Releases are applied a slice at a time, so a large asynchronous free does not
  * hold up the event loop. drain_msg is the message being applied, followed by
  * the rest of the list it came in; drain_pos is its next entry. */
-#define INTERN_DRAIN_SLICE 1024
+#define INTERN_DRAIN_SLICE 64
 static deferMsg *drain_msg;
 static size_t drain_pos;
 
@@ -1342,13 +1080,18 @@ size_t internDrainDeferred(void) {
     return applied;
 }
 
+static bool retiredReady(void);
+
 __attribute__((noinline, cold)) int internDrainPending(void) {
-    return drain_msg != NULL || atomic_load_explicit(&defer_head, memory_order_relaxed) != NULL;
+    return internIdSetPending() || retiredReady() || drain_msg != NULL || atomic_load_explicit(&defer_head, memory_order_relaxed) != NULL;
 }
 
 __attribute__((noinline, cold)) void internBeforeSleep(void) {
+    internIdSetDrain();
     internDrainDeferred();
     internEpochTick();
+    if (!intern_state.enabled && !live_allocations && !internIdSetLive())
+        __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
 }
 
 
@@ -1383,12 +1126,8 @@ static int pendingGrow(void **arr, uint32_t n, uint32_t *cap, size_t entry) {
     return 1;
 }
 
-/* Hits found here are not counted by the sampler: the sampling level follows
- * what the main thread's own probes find, so it backs off when the hot cache
- * already shares the repeated values. Misses are left to setKey: handing them
- * to the main thread per read costs more throughput than the main thread
- * reading their bytes. */
-
+/* The parser can consume verified hot hits. The store handles misses once
+ * it knows the final bytes, owner and encoding. */
 static robj *parseArgIO(internPending **pp, const char *buf, size_t len) {
     if (len < INTERN_MIN_LEN || len > INTERN_MAX_LEN) return NULL;
     uint64_t m = hotMix(buf, len);
@@ -1477,7 +1216,7 @@ void internFreePending(internPending *pending) {
 static void takePendingRef(robj *o) {
     sds s = objectGetVal(o);
     internHdr *h = internHdrOf(s);
-    if (h->refcount >= INTERN_REFS_MAX) {
+    if (!intern_state.enabled || h->refcount >= INTERN_REFS_MAX) {
         objectSetVal(o, sdsnewlen(s, sdslen(s)));
         return;
     }
@@ -1502,8 +1241,19 @@ typedef struct retiredString {
     uint64_t epoch;
 } retiredString;
 
-static retiredString *retired;
-static size_t retired_count, retired_cap;
+/* Retirement epochs are monotone. Appending and collecting a bounded block
+ * avoids moving the outstanding reader backlog on the event loop. */
+#define RETIRE_BLOCK 32
+typedef struct retireBlock {
+    struct retireBlock *next;
+    unsigned first, end;
+    retiredString items[RETIRE_BLOCK];
+} retireBlock;
+static retireBlock *retired_head, *retired_tail;
+
+static bool retiredReady(void) {
+    return retired_head && (!reads_inflight || retired_head->items[retired_head->first].epoch < read_oldest);
+}
 
 __attribute__((noinline, cold)) void internReadDispatched(uint32_t *epoch) {
     uint32_t slot = read_epoch % READ_EPOCHS;
@@ -1532,75 +1282,38 @@ __attribute__((noinline, cold)) void internReadCollected(internPending *pending,
 }
 
 static void retire(sds s) {
-    if (retired_count == retired_cap) {
-        retired_cap = retired_cap ? retired_cap * 2 : 64;
-        retired = zrealloc(retired, retired_cap * sizeof(retiredString));
+    if (!retired_tail || retired_tail->end == RETIRE_BLOCK) {
+        retireBlock *block = zcalloc(sizeof(*block));
+        if (retired_tail)
+            retired_tail->next = block;
+        else
+            retired_head = block;
+        retired_tail = block;
     }
     internHdrOf(s)->where = INTERN_RETIRED;
-    retired[retired_count++] = (retiredString){s, read_epoch};
-}
-
-static void filterScanEntry(void *privdata, void *entry) {
-    UNUSED(privdata);
-    sds s = entry;
-    filterAddTo(filter_next, filter_next_mask, hashtableGenHashFunction(s, sdslen(s)));
-}
-
-/* Starts rebuilding the filter when it holds too many or too few strings for its
- * size, and continues a rebuild in progress. Main thread only. */
-static void filterMaintain(void) {
-    if (intern_index == NULL) return;
-    if (filter_next == NULL) {
-        size_t n = hashtableSize(intern_index) + prob_count;
-        uint64_t nb = intern_state.filter_mask + 1;
-        int grow = n > nb * 4 && nb < FILTER_MAX_BUCKETS;
-        int shrink = n < nb / 4 && nb > FILTER_MIN_BUCKETS;
-        if (!grow && !shrink) return;
-        uint64_t nnb = filterBucketsFor(n);
-        if (nnb == nb) return;
-        filter_next = zcalloc(nnb * sizeof(uint64_t));
-        filter_next_mask = nnb - 1;
-        filter_cursor = 0;
-        for (size_t i = 0; i < prob_nsets * PROB_WAYS; i++) {
-            if (prob[i].s) filterAddTo(filter_next, filter_next_mask, prob[i].hash);
-        }
-    }
-    for (int i = 0; i < FILTER_SCAN_STEPS; i++) {
-        filter_cursor = hashtableScan(intern_index, filter_cursor, filterScanEntry, NULL);
-        if (filter_cursor == 0) {
-            if (intern_state.filter != filter_min) zfree(intern_state.filter);
-            intern_state.filter = filter_next;
-            intern_state.filter_mask = filter_next_mask;
-            filter_next = NULL;
-            return;
-        }
-    }
+    retired_tail->items[retired_tail->end++] = (retiredString){s, read_epoch};
 }
 
 void internEpochTick(void) {
-    if (intern_state.enabled) filterMaintain();
+    if (intern_state.enabled && hashtableIsRehashing(intern_index)) hashtableRehashOneBucket(intern_index);
     while (read_oldest < read_epoch && read_inflight[read_oldest % READ_EPOCHS] == 0) read_oldest++;
     if (read_inflight[(read_epoch + 1) % READ_EPOCHS] == 0) {
         read_epoch++;
         if (reads_inflight == 0) read_oldest = read_epoch;
     }
-    if (retired_count == 0) return;
-    size_t kept = 0;
-    for (size_t i = 0; i < retired_count; i++) {
-        retiredString r = retired[i];
-        /* Reads dispatched at r.epoch or later may still hold it. */
-        if (reads_inflight && r.epoch >= read_oldest) {
-            retired[kept++] = r;
-            continue;
-        }
-        internHdr *h = internHdrOf(r.s);
-        if (h->refcount == 0) {
+    for (unsigned i = 0; i < RETIRE_BLOCK && retiredReady(); i++) {
+        retireBlock *b = retired_head;
+        internHdr *h = internHdrOf(b->items[b->first++].s);
+        if (h->refcount == 0)
             freeShareable(h);
-        } else {
+        else
             h->where = 0;
+        if (b->first == b->end) {
+            retired_head = b->next;
+            if (!retired_head) retired_tail = NULL;
+            zfree(b);
         }
     }
-    retired_count = kept;
 }
 
 static void releaseHook(sds s) {
@@ -1668,25 +1381,19 @@ static uint64_t nextSecret(uint64_t *x) {
     return (z ^ (z >> 31)) | 1;
 }
 
-/* Makes the index, the filter and the probation table. They are kept when
+/* Makes the index and the probation table. They are kept when
  * interning is turned off, since the strings shared so far are still in them. */
 static void createTables(void) {
     intern_index = hashtableCreate(&internIndexType);
-    if (intern_state.filter != filter_min) zfree(intern_state.filter);
-    zfree(filter_next);
-    filter_next = NULL;
-    memset(filter_min, 0, sizeof(filter_min));
-    intern_state.filter = filter_min;
-    intern_state.filter_mask = FILTER_MIN_BUCKETS - 1;
-    prob_nsets = PROB_MIN_SETS;
+    prob_nsets = PROB_SETS;
     prob = zcalloc(prob_nsets * PROB_WAYS * sizeof(probSlot));
 }
 
-/* Starts admitting, probing every write at first. */
+/* Enable admission and scratch-buffer loading. */
 static void startInterning(void) {
     __atomic_store_n(&intern_state.active, 1, __ATOMIC_RELAXED);
     intern_state.enabled = 1;
-    internResetSampling();
+    intern_load_ready = 1;
 }
 
 /* Empties the hot cache. An IO thread may be reading it: a string it already
@@ -1705,8 +1412,6 @@ void internInit(void) {
     memcpy(&x, seed, sizeof(x));
     K1 = nextSecret(&x);
     K2 = nextSecret(&x);
-    memcpy(&intern_seed, seed + 8, sizeof(intern_seed));
-    intern_salt = mix(intern_seed, K2);
     intern_is_main = 1;
     sdsSharedReleaseHook = releaseHook;
     intern_state.enabled = 0;
@@ -1727,12 +1432,11 @@ void internSetEnabled(int enabled) {
          * parsing shares no argument and later reads need no epoch. */
         intern_state.enabled = 0;
         intern_load_ready = 0;
-        intern_offered = NULL;
         hotClear();
         zfree(symbol_names);
         zfree(symbol_values);
         symbol_names = symbol_values = NULL;
-        if (!live_allocations) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
+        if (!live_allocations && !internIdSetLive()) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
     }
 }
 
@@ -1768,23 +1472,24 @@ void internGetInfo(internInfo *info) {
     if (symbol_values) info->table_bytes += zmalloc_size(symbol_values);
     if (intern_index) {
         info->table_bytes += hashtableMemUsage(intern_index) + prob_nsets * PROB_WAYS * sizeof(probSlot);
-        info->table_bytes += (intern_state.filter_mask + 1) * sizeof(uint64_t);
     }
     info->table_bytes += load_cap * sizeof(loadSlot);
-    if (filter_next) info->table_bytes += (filter_next_mask + 1) * sizeof(uint64_t);
     if (load_seen) info->table_bytes += LOAD_SEEN_BITS / 8;
     info->hits = st.hits;
     info->hot_hits = st.hot_hits;
     info->promotions = st.promotions;
     info->sampled = st.sampled;
     info->deferred = st.deferred;
-    info->level = intern_level;
-    info->sel_level = intern_sel_level;
+    info->level = 0;
+    info->sel_level = 0;
+    internIdSetStats(info);
 }
 
 sds internCatInfo(sds info) {
     internInfo ii;
     internGetInfo(&ii);
+    info = internIdSetInfo(info);
+    info = sdscatprintf(info, "intern_weak_bytes:%zu\r\nintern_private_first_sightings:%zu\r\n", probation_bytes, private_first_sightings);
     return sdscatprintf(info,
                         "intern_symbols:%zu\r\n"
                         "intern_symbol_refs:%zu\r\n"

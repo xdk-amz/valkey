@@ -5,6 +5,7 @@
  */
 
 #include "fmacros.h"
+#include "internset.h"
 #include "bgiteration.h"
 #include "dict.h"
 #include "fifo.h"
@@ -734,6 +735,12 @@ static genericIterator *clusterSlotIteratorCreate(const int *slots, size_t slots
  * thread.  Returns true if rehashing was paused. */
 static bool pauseRehashing(dbEntry *de) {
     switch (de->encoding) {
+    case OBJ_ENCODING_INTERNSET: {
+        hashtable *ht = internIdSetPrivateTable(de);
+        if (!ht) return false;
+        hashtablePauseRehashing(ht);
+        return true;
+    }
     case OBJ_ENCODING_HASHTABLE: { // SET or HASH
         hashtable *ht = objectGetVal(de);
         hashtablePauseRehashing(ht);
@@ -751,6 +758,9 @@ static bool pauseRehashing(dbEntry *de) {
 
 static void resumeRehashing(dbEntry *de) {
     switch (de->encoding) {
+    case OBJ_ENCODING_INTERNSET:
+        hashtableResumeRehashing(internIdSetPrivateTable(de));
+        break;
     case OBJ_ENCODING_HASHTABLE: { // SET or HASH
         hashtable *ht = objectGetVal(de);
         hashtableResumeRehashing(ht);

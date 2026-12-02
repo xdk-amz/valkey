@@ -29,6 +29,7 @@
  */
 
 #include "server.h"
+#include "intern.h"
 #if HAVE_X86_SIMD
 /* Define __MM_MALLOC_H to prevent importing the memory aligned
  * allocation functions, which we don't use. */
@@ -726,6 +727,8 @@ void setbitCommand(client *c) {
         server.dirty++;
     }
 
+    if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
+
     /* Return original value. */
     addReply(c, bitval ? shared.cone : shared.czero);
 }
@@ -1414,6 +1417,7 @@ void bitfieldGeneric(client *c, int flags) {
     }
 
     if (changes) {
+        if (unlikely(intern_state.enabled)) dbInternStoredString(c->db, &o);
         signalModifiedKey(c, c->db, c->argv[1]);
         notifyKeyspaceEvent(NOTIFY_STRING, "setbit", c->argv[1], c->db->id);
         server.dirty += changes;

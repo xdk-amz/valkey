@@ -481,3 +481,63 @@ TEST_F(InternTest, OversizedLookupCannotAliasNativePrefix) {
     decrRefCount(set);
 }
 #endif
+
+TEST_F(InternTest, LargeSetIdsSurviveSplitsAndSlotReuse) {
+    robj *a = createSetObject();
+    robj *b = createSetObject();
+    char buf[24];
+    for (unsigned i = 0; i < 4096; i++) {
+        int len = snprintf(buf, sizeof(buf), "member-%u", i);
+        ASSERT_EQ(1, setTypeAddAux(a, buf, len, 0, 0));
+    }
+    EXPECT_EQ((unsigned)OBJ_ENCODING_INTERNSET, a->encoding);
+    for (unsigned i = 0; i < 4096; i++) {
+        int len = snprintf(buf, sizeof(buf), "member-%u", i);
+        ASSERT_EQ(1, setTypeAddAux(b, buf, len, 0, 0));
+        ASSERT_EQ(0, setTypeAddAux(a, buf, len, 0, 0));
+        ASSERT_EQ(1, setTypeRemoveAux(a, buf, len, 0, 0));
+        ASSERT_EQ(1, setTypeIsMemberAux(b, buf, len, 0, 0));
+    }
+    /* Recycle freed slots while their neighbours in the same pages are live. */
+    for (unsigned i = 0; i < 4096; i += 2) {
+        int len = snprintf(buf, sizeof(buf), "member-%u", i);
+        ASSERT_EQ(1, setTypeRemoveAux(b, buf, len, 0, 0));
+        buf[0] = 'M';
+        ASSERT_EQ(1, setTypeAddAux(a, buf, len, 0, 0));
+    }
+    for (unsigned i = 0; i < 4096; i++) {
+        int len = snprintf(buf, sizeof(buf), "member-%u", i);
+        EXPECT_EQ((int)(i & 1), setTypeIsMemberAux(b, buf, len, 0, 0));
+        buf[0] = 'M';
+        EXPECT_EQ((int)!(i & 1), setTypeIsMemberAux(a, buf, len, 0, 0));
+    }
+    decrRefCount(a);
+    decrRefCount(b);
+    while (internDrainPending()) internBeforeSleep();
+    internInfo stats;
+    internGetInfo(&stats);
+    EXPECT_EQ(0u, stats.refs);
+}
+
+TEST_F(InternTest, LargeSetSaturatedRecordUsesPrivateMember) {
+    robj *a = createSetObject();
+    robj *b = createSetObject();
+    char value[] = "saturate-me";
+    ASSERT_EQ(1, setTypeAddAux(a, value, sizeof(value) - 1, 0, 0));
+    char *str;
+    size_t len;
+    int64_t num;
+    ASSERT_EQ(OBJ_ENCODING_INTERNSET, setTypeRandomElement(a, &str, &len, &num));
+    ASSERT_NE(nullptr, str);
+    /* Text slots store a 32-bit reference count immediately before the bytes. */
+    uint32_t *refs = (uint32_t *)(void *)str - 1;
+    ASSERT_EQ(1u, *refs);
+    *refs = UINT32_MAX;
+    EXPECT_EQ(0, setTypeAddAux(a, value, len, 0, 0));
+    EXPECT_EQ(1, setTypeAddAux(b, value, len, 0, 0));
+    EXPECT_EQ(1, setTypeRemoveAux(b, value, len, 0, 0));
+    EXPECT_EQ(UINT32_MAX, *refs);
+    *refs = 1;
+    decrRefCount(b);
+    decrRefCount(a);
+}

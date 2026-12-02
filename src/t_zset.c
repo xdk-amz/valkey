@@ -1591,7 +1591,7 @@ static void zuiInitIterator(zsetopsrc *op) {
             it->is.ii = 0;
         } else if (op->encoding == OBJ_ENCODING_HASHTABLE) {
             it->ht.iter = hashtableCreateIterator(objectGetVal(op->subject), 0);
-        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS) {
+        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS || op->encoding == OBJ_ENCODING_INTERNSET) {
             it->parts = setTypeInitIterator(op->subject);
         } else if (op->encoding == OBJ_ENCODING_INTERNPACK) {
             it->pack = (internPackCursor){0};
@@ -1634,7 +1634,7 @@ static void zuiClearIterator(zsetopsrc *op) {
             UNUSED(it); /* skip */
         } else if (op->encoding == OBJ_ENCODING_HASHTABLE) {
             hashtableReleaseIterator(it->ht.iter);
-        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS) {
+        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS || op->encoding == OBJ_ENCODING_INTERNSET) {
             setTypeReleaseIterator(it->parts);
         } else if (op->encoding == OBJ_ENCODING_LISTPACK || op->encoding == OBJ_ENCODING_INTERNPACK) {
             UNUSED(it);
@@ -1714,7 +1714,7 @@ static int zuiNext(zsetopsrc *op, zsetopval *val) {
             val->elen = sdslen(next);
             val->flags |= OPVAL_ESTR_IS_SDS;
             val->score = 1.0;
-        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS) {
+        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS || op->encoding == OBJ_ENCODING_INTERNSET) {
             char *str;
             size_t len;
             int64_t num;

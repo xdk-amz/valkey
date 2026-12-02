@@ -138,6 +138,7 @@ set(VALKEY_SERVER_SRCS
     ${CMAKE_SOURCE_DIR}/src/stat_calc.c
     ${CMAKE_SOURCE_DIR}/src/throttle_repl.c
     ${CMAKE_SOURCE_DIR}/src/throttle.c
+    ${CMAKE_SOURCE_DIR}/src/internset.c
     ${CMAKE_SOURCE_DIR}/src/internpack.c
     ${CMAKE_SOURCE_DIR}/src/intern.c)
 
