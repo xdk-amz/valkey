@@ -639,6 +639,7 @@ ENGINE_SERVER_OBJ = \
     stat_calc.o \
     throttle_repl.o \
     throttle.o \
+    internpack.o \
     intern.o
 ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)
 ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)

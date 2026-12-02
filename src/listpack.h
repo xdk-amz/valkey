@@ -40,6 +40,7 @@
 
 #define LP_INTBUF_SIZE 21 /* 20 digits of -2^63 + 1 null term = 21. */
 #define LP_MAX_INT_ENCODING_LEN 9
+#define LP_EMPTY_BYTES 7 /* Six-byte header and EOF. */
 /* Worst-case on-wire size of a tagged metadata entry: tag byte + widest
  * integer encoding + 1-byte backlen. Callers sizing an addition that
  * includes metadata (e.g. via lpSafeToAdd) must account for this. */
@@ -86,6 +87,11 @@ unsigned char *lpDeleteRange(unsigned char *lp, long index, unsigned long num);
 unsigned char *lpBatchDelete(unsigned char *lp, unsigned char **ps, unsigned long count);
 unsigned char *lpMerge(unsigned char **first, unsigned char **second);
 unsigned char *lpDup(unsigned char *lp);
+size_t lpEntryBytes(unsigned char *bytes, uint32_t len);
+size_t lpPayloadBytes(unsigned char *lp);
+void lpAppendPayload(unsigned char *dst, unsigned char *src);
+void lpTruncateTail(unsigned char *lp, unsigned char *first, unsigned int entries);
+unsigned long lpCachedLength(const unsigned char *lp);
 unsigned long lpLength(unsigned char *lp);
 unsigned char *lpGet(unsigned char *p, int64_t *count, unsigned char *intbuf);
 unsigned char *lpGetValue(unsigned char *p, unsigned int *slen, long long *lval);

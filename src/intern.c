@@ -23,6 +23,7 @@ typedef struct internHdr {
     uint32_t where : 8; /* INTERN_IN_INDEX, INTERN_IN_PROBATION or INTERN_IN_LOAD (possibly gone since) or 0 */
 } internHdr;
 
+#define INTERN_SHORT_SYMBOL 5
 #define INTERN_IN_INDEX 1
 #define INTERN_IN_PROBATION 2
 #define INTERN_IN_LOAD 4 /* in the load map, if it was not freed since */
@@ -586,6 +587,89 @@ static sds newShareable(const char *buf, size_t len) {
     return s;
 }
 
+/* IDs encode a bucket and a way. The reverse mapping stays put while any
+ * holder (including one awaiting a lazyfree release) can read its slot.
+ * Bounding the ways bounds both admission and final-reference deletion. */
+#define SYMBOL_BUCKETS 256
+#define SYMBOL_WAYS 16
+#define SYMBOL_NAME_SLOTS 1024
+#define SYMBOL_VALUE_SLOTS 4096
+static sds *symbol_buckets[SYMBOL_BUCKETS];
+static uint16_t *symbol_names, *symbol_values;
+static size_t symbol_count, symbol_refs, symbol_bucket_bytes;
+
+sds internSymbolString(uint16_t id) {
+    unsigned index = id - 1;
+    return symbol_buckets[index / SYMBOL_WAYS][index % SYMBOL_WAYS];
+}
+
+uint16_t internSymbolAcquire(const char *data, size_t len, bool name) {
+    if (!intern_is_main || !intern_state.enabled || server.in_fork_child || len > INTERN_PACK_MAX_STRING) return 0;
+    uint64_t hash = hashtableGenHashFunction(data, len);
+    unsigned bucket = hash % SYMBOL_BUCKETS;
+    sds *ways = symbol_buckets[bucket];
+    unsigned free_way = SYMBOL_WAYS;
+    if (ways) {
+        for (unsigned i = 0; i < SYMBOL_WAYS; i++) {
+            sds s = ways[i];
+            if (!s) {
+                free_way = i;
+            } else if (sdslen(s) == len && memcmp(s, data, len) == 0) {
+                internHdr *h = internHdrOf(s);
+                if (h->refcount == INTERN_REFS_MAX) return 0;
+                h->refcount++;
+                symbol_refs++;
+                return 1 + bucket * SYMBOL_WAYS + i;
+            }
+        }
+        if (free_way == SYMBOL_WAYS) return 0;
+    } else {
+        free_way = 0;
+    }
+
+    /* A fingerprint is admission history only. Even a full hash collision
+     * creates the new symbol from the supplied bytes. Low bits hold sightings. */
+    uint16_t **history = name ? &symbol_names : &symbol_values;
+    unsigned slots = name ? SYMBOL_NAME_SLOTS : SYMBOL_VALUE_SLOTS;
+    if (!*history) *history = zcalloc(slots * sizeof(uint16_t));
+    uint16_t *slot = &(*history)[hash % slots];
+    uint16_t fingerprint = (hash >> 48) & ~3u;
+    if ((*slot & ~3u) != fingerprint || (*slot & 3) == 0) {
+        *slot = fingerprint | 1;
+        return 0;
+    }
+    if (!name && (*slot & 3) < 3) {
+        ++*slot;
+        return 0;
+    }
+    if (!ways) {
+        symbol_buckets[bucket] = ways = zcalloc(SYMBOL_WAYS * sizeof(sds));
+        symbol_bucket_bytes += zmalloc_size(ways);
+    }
+    sds s = newShareable(data, len);
+    internHdrOf(s)->where = INTERN_SHORT_SYMBOL;
+    ways[free_way] = s;
+    symbol_refs++;
+    symbol_count++;
+    return 1 + bucket * SYMBOL_WAYS + free_way;
+}
+
+static void symbolForget(sds s) {
+    unsigned bucket = hashtableGenHashFunction(s, sdslen(s)) % SYMBOL_BUCKETS;
+    sds *ways = symbol_buckets[bucket];
+    unsigned live = 0;
+    for (unsigned i = 0; i < SYMBOL_WAYS; i++) {
+        if (ways[i] == s) ways[i] = NULL;
+        live += ways[i] != NULL;
+    }
+    if (!live) {
+        symbol_bucket_bytes -= zmalloc_size(ways);
+        symbol_buckets[bucket] = NULL;
+        zfree(ways);
+    }
+    symbol_count--;
+}
+
 /* Takes a reference on the indexed string `found` for a new holder, freeing
  * the holder's private copy `s` if there is one. */
 static inline sds takeIndexed(sds found, sds s) {
@@ -936,6 +1020,8 @@ __attribute__((noinline, cold)) sds internDupSds(const_sds s) {
             if (h->where == INTERN_IN_INDEX) {
                 st.refs++;
                 st.saved_bytes += h->size;
+            } else if (h->where == INTERN_SHORT_SYMBOL) {
+                symbol_refs++;
             } else if (h->where != INTERN_RETIRED) {
                 indexHeld((sds)s);
             }
@@ -983,6 +1069,8 @@ __attribute__((noinline, cold)) void internOfferSetKey(robj *val) {
 __attribute__((noinline, cold)) void internOfferValue(robj *val) {
     if (val->type == OBJ_STRING && val->encoding == OBJ_ENCODING_RAW && val->refcount == 1) {
         objectSetVal(val, internOffer(objectGetVal(val)));
+    } else if ((val->type == OBJ_HASH || val->type == OBJ_SET) && val->encoding == OBJ_ENCODING_LISTPACK && val->refcount == 1) {
+        internPackTryEncode(val);
     }
 }
 
@@ -1060,8 +1148,10 @@ static void releaseOnMain(sds s, uint32_t n) {
         st.saved_bytes -= (size_t)(h->refcount - 1) * sz - (left ? (size_t)(left - 1) * sz : 0);
         if (left == 0) st.shared_bytes -= sz;
     }
+    if (h->where == INTERN_SHORT_SYMBOL) symbol_refs -= n;
     h->refcount -= n;
     if (h->refcount) return;
+    if (h->where == INTERN_SHORT_SYMBOL) symbolForget(s);
     if (h->where == INTERN_IN_INDEX) {
         hotForget(s);
         if (intern_loading) loadForget(s);
@@ -1537,7 +1627,7 @@ sds internDefragShared(sds s, void *(*defragfn)(void *)) {
     if (h->refcount != 1) return NULL;
     /* The retire list holds the address, and IO threads may be reading an
      * indexed string: moving it frees the old copy. */
-    if (h->where == INTERN_RETIRED) return NULL;
+    if (h->where == INTERN_RETIRED || h->where == INTERN_SHORT_SYMBOL) return NULL;
     /* Completed worker reads may still hold uncounted pointers after the
      * configured thread count drops to one, until main collects the replies. */
     if (h->where == INTERN_IN_INDEX && reads_inflight) return NULL;
@@ -1639,6 +1729,9 @@ void internSetEnabled(int enabled) {
         intern_load_ready = 0;
         intern_offered = NULL;
         hotClear();
+        zfree(symbol_names);
+        zfree(symbol_values);
+        symbol_names = symbol_values = NULL;
         if (!live_allocations) __atomic_store_n(&intern_state.active, 0, __ATOMIC_RELAXED);
     }
 }
@@ -1670,7 +1763,9 @@ void internGetInfo(internInfo *info) {
     info->refs = st.refs;
     info->shared_bytes = st.shared_bytes;
     info->saved_bytes = st.saved_bytes;
-    info->table_bytes = 0;
+    info->table_bytes = symbol_bucket_bytes;
+    if (symbol_names) info->table_bytes += zmalloc_size(symbol_names);
+    if (symbol_values) info->table_bytes += zmalloc_size(symbol_values);
     if (intern_index) {
         info->table_bytes += hashtableMemUsage(intern_index) + prob_nsets * PROB_WAYS * sizeof(probSlot);
         info->table_bytes += (intern_state.filter_mask + 1) * sizeof(uint64_t);
@@ -1691,6 +1786,8 @@ sds internCatInfo(sds info) {
     internInfo ii;
     internGetInfo(&ii);
     return sdscatprintf(info,
+                        "intern_symbols:%zu\r\n"
+                        "intern_symbol_refs:%zu\r\n"
                         "intern_strings:%zu\r\n"
                         "intern_refs:%zu\r\n"
                         "intern_bytes:%zu\r\n"
@@ -1704,6 +1801,6 @@ sds internCatInfo(sds info) {
                         "intern_deferred:%zu\r\n"
                         "intern_level:%d\r\n"
                         "intern_sel_level:%d\r\n",
-                        ii.shared, ii.refs, ii.shared_bytes, ii.saved_bytes, ii.table_bytes, ii.singletons, ii.hits,
+                        symbol_count, symbol_refs, ii.shared, ii.refs, ii.shared_bytes, ii.saved_bytes, ii.table_bytes, ii.singletons, ii.hits,
                         ii.hot_hits, ii.promotions, ii.sampled, ii.deferred, ii.level, ii.sel_level);
 }

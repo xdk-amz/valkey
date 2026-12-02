@@ -514,6 +514,44 @@ unsigned char *lpLast(unsigned char *lp) {
     return lpPrev(lp, p);                            /* Will return NULL if EOF is the only element. */
 }
 
+/* Physical bytes following the optional leading aggregate metadata. */
+size_t lpPayloadBytes(unsigned char *lp) {
+    unsigned char *first = lpFirst(lp);
+    return first ? (size_t)(lp + lpBytes(lp) - 1 - first) : 0;
+}
+
+size_t lpEntryBytes(unsigned char *bytes, uint32_t len) {
+    unsigned char enc[LP_MAX_INT_ENCODING_LEN];
+    uint64_t size;
+    lpEncodeGetType(bytes, len, enc, &size);
+    return size + lpEncodeBacklen(NULL, size);
+}
+
+/* Append a whole payload into a preallocated listpack. The owner writes
+ * its aggregate metadata just once. Per-item metadata moves with its item. */
+void lpAppendPayload(unsigned char *dst, unsigned char *src) {
+    size_t bytes = lpPayloadBytes(src), old = lpBytes(dst);
+    if (!bytes) return;
+    assert(old + bytes <= lp_malloc_size(dst));
+    memcpy(dst + old - 1, lpFirst(src), bytes + 1);
+    lpSetTotalBytes(dst, old + bytes);
+    uint32_t count = lpGetNumElements(dst) + lpGetNumElements(src);
+    lpSetNumElements(dst, count < LP_HDR_NUMELE_UNKNOWN ? count : LP_HDR_NUMELE_UNKNOWN);
+}
+
+/* Caller has already walked the suffix. Keep the allocation in place so
+ * draining a large listpack never copies its remaining prefix. */
+void lpTruncateTail(unsigned char *lp, unsigned char *first, unsigned int entries) {
+    uint32_t count = lpGetNumElements(lp);
+    if (count != LP_HDR_NUMELE_UNKNOWN) lpSetNumElements(lp, count - entries);
+    lpSetTotalBytes(lp, (size_t)(first - lp) + 1);
+    *first = LP_EOF;
+}
+
+unsigned long lpCachedLength(const unsigned char *lp) {
+    return lpGetNumElements(lp) == LP_HDR_NUMELE_UNKNOWN ? ULONG_MAX : lpGetNumElements(lp);
+}
+
 /* Return the number of elements inside the listpack. This function attempts
  * to use the cached value when within range; otherwise, a full scan is
  * needed. As a side effect of calling this function, the listpack header

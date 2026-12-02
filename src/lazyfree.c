@@ -143,6 +143,14 @@ void lazyfreeResetStats(void) {
  * For lists the function returns the number of elements in the quicklist
  * representing the list. */
 size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
+    if (obj->encoding == OBJ_ENCODING_INTERNPARTS) {
+        internParts *parts = objectGetVal(obj);
+        return parts->unknown_count ? SIZE_MAX : parts->count;
+    }
+    if (obj->encoding == OBJ_ENCODING_INTERNPACK) {
+        /* Each logical token can own a separate symbol release. */
+        return internPackLength(obj) * (obj->type == OBJ_HASH ? 2 : 1);
+    }
     if (obj->type == OBJ_LIST && obj->encoding == OBJ_ENCODING_QUICKLIST) {
         quicklist *ql = objectGetVal(obj);
         return ql->len;
@@ -199,6 +207,12 @@ size_t lazyfreeGetFreeEffort(robj *key, robj *obj, int dbid) {
  * slower... So under a certain limit we just free the object synchronously. */
 #define LAZYFREE_THRESHOLD 64
 
+/* Transfer a sole owner to the lazyfree worker. */
+void lazyfreeScheduleObject(robj *obj) {
+    atomic_fetch_add_explicit(&lazyfree_objects, 1, memory_order_relaxed);
+    bioCreateLazyFreeJob(lazyfreeFreeObject, 1, obj);
+}
+
 /* Free an object, if the object is huge enough, free it in async way. */
 void freeObjAsync(robj *key, robj *obj, int dbid) {
     size_t free_effort = lazyfreeGetFreeEffort(key, obj, dbid);
@@ -207,8 +221,7 @@ void freeObjAsync(robj *key, robj *obj, int dbid) {
      * of parts of the server core may call incrRefCount() to protect
      * objects, and then call dbDelete(). */
     if (free_effort > LAZYFREE_THRESHOLD && obj->refcount == 1) {
-        atomic_fetch_add_explicit(&lazyfree_objects, 1, memory_order_relaxed);
-        bioCreateLazyFreeJob(lazyfreeFreeObject, 1, obj);
+        lazyfreeScheduleObject(obj);
     } else {
         decrRefCount(obj);
     }

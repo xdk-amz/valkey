@@ -1525,6 +1525,8 @@ typedef struct {
     union {
         /* Set iterators. */
         union _iterset {
+            internPackCursor pack;
+            setTypeIterator *parts;
             struct {
                 intset *is;
                 int ii;
@@ -1589,6 +1591,10 @@ static void zuiInitIterator(zsetopsrc *op) {
             it->is.ii = 0;
         } else if (op->encoding == OBJ_ENCODING_HASHTABLE) {
             it->ht.iter = hashtableCreateIterator(objectGetVal(op->subject), 0);
+        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS) {
+            it->parts = setTypeInitIterator(op->subject);
+        } else if (op->encoding == OBJ_ENCODING_INTERNPACK) {
+            it->pack = (internPackCursor){0};
         } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
             it->lp.lp = objectGetVal(op->subject);
             it->lp.p = lpFirst(it->lp.lp);
@@ -1628,7 +1634,9 @@ static void zuiClearIterator(zsetopsrc *op) {
             UNUSED(it); /* skip */
         } else if (op->encoding == OBJ_ENCODING_HASHTABLE) {
             hashtableReleaseIterator(it->ht.iter);
-        } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
+        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS) {
+            setTypeReleaseIterator(it->parts);
+        } else if (op->encoding == OBJ_ENCODING_LISTPACK || op->encoding == OBJ_ENCODING_INTERNPACK) {
             UNUSED(it);
         } else {
             serverPanic("Unknown set encoding");
@@ -1705,6 +1713,19 @@ static int zuiNext(zsetopsrc *op, zsetopval *val) {
             val->estr = next;
             val->elen = sdslen(next);
             val->flags |= OPVAL_ESTR_IS_SDS;
+            val->score = 1.0;
+        } else if (op->encoding == OBJ_ENCODING_INTERNPARTS) {
+            char *str;
+            size_t len;
+            int64_t num;
+            if (setTypeNext(it->parts, &str, &len, &num) == -1) return 0;
+            val->estr = (unsigned char *)str;
+            val->elen = str ? len : 0;
+            val->ell = str ? 0 : num;
+            val->score = 1.0;
+        } else if (op->encoding == OBJ_ENCODING_INTERNPACK) {
+            if (!internPackNext(op->subject, &it->pack)) return 0;
+            val->estr = internPackBytes(it->pack.item, &val->elen);
             val->score = 1.0;
         } else if (op->encoding == OBJ_ENCODING_LISTPACK) {
             if (it->lp.p == NULL) return 0;

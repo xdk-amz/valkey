@@ -780,7 +780,7 @@ int rdbGetObjectType(robj *o, int rdbver) {
             return RDB_TYPE_SET_INTSET;
         else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE)
             return RDB_TYPE_SET;
-        else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK)
+        else if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS)
             return RDB_TYPE_SET_LISTPACK;
         else
             serverPanic("Unknown set encoding");
@@ -799,7 +799,7 @@ int rdbGetObjectType(robj *o, int rdbver) {
             if (rdbver >= 80) return RDB_TYPE_HASH_2;
             return -1; /* can't be stored in old RDB */
         }
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) return RDB_TYPE_HASH_LISTPACK;
+        if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) return RDB_TYPE_HASH_LISTPACK;
         if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) return RDB_TYPE_HASH;
         serverPanic("Unknown hash encoding");
     case OBJ_STREAM: return RDB_TYPE_STREAM_LISTPACKS_3;
@@ -927,6 +927,19 @@ ssize_t rdbSaveStreamConsumers(rio *rdb, streamCG *cg) {
  * Returns -1 on error, number of bytes written on success. */
 ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid, unsigned char rdbtype) {
     ssize_t n = 0, nwritten = 0;
+    if (o->encoding == OBJ_ENCODING_INTERNPARTS && rdbtype == RDB_TYPE_HASH_2) {
+        robj *plain = createObject(OBJ_HASH, internPartsPlain(o));
+        plain->encoding = OBJ_ENCODING_LISTPACK;
+        n = rdbSaveObject(rdb, plain, key, dbid, rdbtype);
+        decrRefCount(plain);
+        return n;
+    }
+    if (o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) {
+        unsigned char *lp = internPackPlain(o);
+        n = rdbSaveRawString(rdb, lp, lpBytes(lp));
+        lpFree(lp);
+        return n;
+    }
     if (objectGetType(o) == OBJ_STRING) {
         /* Save a string value */
         if ((n = rdbSaveStringObject(rdb, o)) == -1) return -1;

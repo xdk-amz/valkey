@@ -64,7 +64,7 @@ robj *setTypeCreate(sds value, size_t size_hint) {
 /* Check if the existing set should be converted to another encoding based off the
  * the size hint. */
 void setTypeMaybeConvert(robj *set, size_t size_hint) {
-    if ((set->encoding == OBJ_ENCODING_LISTPACK && size_hint > server.set_max_listpack_entries) ||
+    if (((set->encoding == OBJ_ENCODING_LISTPACK || set->encoding == OBJ_ENCODING_INTERNPACK || set->encoding == OBJ_ENCODING_INTERNPARTS) && size_hint > server.set_max_listpack_entries) ||
         (set->encoding == OBJ_ENCODING_INTSET && size_hint > server.set_max_intset_entries)) {
         setTypeConvertAndExpand(set, OBJ_ENCODING_HASHTABLE, size_hint, 1);
     }
@@ -132,7 +132,7 @@ static inline __attribute__((always_inline)) sds setNewMember(char *str, size_t 
  * is set to NULL and llval is provided instead.
  *
  * Returns 1 if the value was added and 0 if it was already a member. */
-int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) {
+static int setTypeAddSingle(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) {
     char tmpbuf[LONG_STR_SIZE];
     if (!str) {
         if (set->encoding == OBJ_ENCODING_INTSET) {
@@ -148,6 +148,22 @@ int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sd
     }
 
     serverAssert(str);
+    if (set->encoding == OBJ_ENCODING_LISTPACK && unlikely(intern_state.enabled) &&
+        len <= INTERN_PACK_MAX_STRING && len <= server.set_max_listpack_value &&
+        server.set_max_listpack_entries) {
+        if (!lpFirst(objectGetVal(set)))
+            set->encoding = OBJ_ENCODING_INTERNPACK;
+        else
+            internPackTryEncode(set);
+    }
+    if (set->encoding == OBJ_ENCODING_INTERNPACK) {
+        size_t limit = min(INTERN_PACK_MAX_ITEMS, server.set_max_listpack_entries);
+        if (limit && !internPackExceeds(set, limit - 1) &&
+            len <= INTERN_PACK_MAX_STRING && len <= server.set_max_listpack_value) {
+            return !internPackSet(set, str, len, NULL);
+        }
+        internPackMaterialize(set);
+    }
     if (set->encoding == OBJ_ENCODING_HASHTABLE) {
         /* Avoid duping the string if it is an sds string. */
         sds sdsval = str_is_sds ? (sds)str : sdsnewlen(str, len);
@@ -220,6 +236,7 @@ int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sd
                 lp = lpAppend(lp, (unsigned char *)str, len);
                 lp = lpShrinkToFit(lp);
                 objectSetVal(set, lp);
+                if (unlikely(intern_state.enabled)) internPackTryEncode(set);
                 return 1;
             } else {
                 setTypeConvertAndExpand(set, OBJ_ENCODING_HASHTABLE, intsetLen(objectGetVal(set)) + 1, 1);
@@ -237,6 +254,29 @@ int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sd
 
 /* Deletes a value provided as an sds string from the set. Returns 1 if the
  * value was deleted and 0 if it was not a member of the set. */
+int setTypeAddAux(robj *set, char *str, size_t len, int64_t llval, int str_is_sds) {
+    if (unlikely(intern_state.enabled)) internPartsTryStart(set);
+    if (set->encoding != OBJ_ENCODING_INTERNPARTS) return setTypeAddSingle(set, str, len, llval, str_is_sds);
+    char buf[LONG_STR_SIZE];
+    if (!str) {
+        len = ll2string(buf, sizeof(buf), llval);
+        str = buf;
+        str_is_sds = 0;
+    }
+    internPartsStep(set);
+    if (internPartsFind(set, str, len)) return 0;
+    if (internPartsLength(set) >= server.set_max_listpack_entries || len > server.set_max_listpack_value ||
+        !internPartsSafeToAdd(set, len)) {
+        setTypeConvert(set, OBJ_ENCODING_HASHTABLE);
+        return setTypeAddSingle(set, str, len, llval, str_is_sds);
+    }
+    internPart *p = internPartsAppend(set);
+    int ret = setTypeAddSingle(p->object, str, len, llval, str_is_sds);
+    internPartsRefresh(set, p);
+    internPartsCount(set, p, ret);
+    return ret;
+}
+
 int setTypeRemove(robj *setobj, sds value) {
     return setTypeRemoveAux(setobj, value, sdslen(value), 0, 1);
 }
@@ -260,6 +300,16 @@ int setTypeRemoveAux(robj *setobj, char *str, size_t len, int64_t llval, int str
         str_is_sds = 0;
     }
 
+    if (setobj->encoding == OBJ_ENCODING_INTERNPARTS) {
+        internPart *p = internPartsFind(setobj, str, len);
+        if (!p) return 0;
+        int ret = setTypeRemoveAux(p->object, str, len, llval, str_is_sds);
+        internPartsRefresh(setobj, p);
+        internPartsCount(setobj, p, -ret);
+        if (!setTypeSize(p->object)) internPartsDrop(setobj, p);
+        return ret;
+    }
+    if (setobj->encoding == OBJ_ENCODING_INTERNPACK) return internPackDelete(setobj, str, len);
     if (setobj->encoding == OBJ_ENCODING_HASHTABLE) {
         sds sdsval = str_is_sds ? (sds)str : sdsnewlen(str, len);
         int deleted = hashtableDelete(objectGetVal(setobj), sdsval);
@@ -309,6 +359,11 @@ int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_
         str_is_sds = 0;
     }
 
+    if (set->encoding == OBJ_ENCODING_INTERNPARTS) return internPartsFind(set, str, len) != NULL;
+    if (set->encoding == OBJ_ENCODING_INTERNPACK) {
+        internPackCursor c = {0};
+        return internPackFind(set, str, len, &c);
+    }
     if (set->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = objectGetVal(set);
         unsigned char *p = lpFirst(lp);
@@ -328,11 +383,29 @@ int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_
     }
 }
 
+typedef struct {
+    setTypeIterator base;
+    union {
+        internPackCursor cursor;
+        struct {
+            internPart *part;
+            setTypeIterator *iter;
+        } parts;
+    };
+} internSetIterator;
+
 setTypeIterator *setTypeInitIterator(robj *subject) {
-    setTypeIterator *si = zmalloc(sizeof(setTypeIterator));
+    size_t size = subject->encoding == OBJ_ENCODING_INTERNPACK || subject->encoding == OBJ_ENCODING_INTERNPARTS ? sizeof(internSetIterator) : sizeof(setTypeIterator);
+    setTypeIterator *si = zmalloc(size);
     si->subject = subject;
     si->encoding = subject->encoding;
-    if (si->encoding == OBJ_ENCODING_HASHTABLE) {
+    if (si->encoding == OBJ_ENCODING_INTERNPARTS) {
+        internSetIterator *it = (internSetIterator *)si;
+        it->parts.part = ((internParts *)objectGetVal(subject))->head;
+        it->parts.iter = NULL;
+    } else if (si->encoding == OBJ_ENCODING_INTERNPACK) {
+        ((internSetIterator *)si)->cursor = (internPackCursor){0};
+    } else if (si->encoding == OBJ_ENCODING_HASHTABLE) {
         si->hashtable_iterator = hashtableCreateIterator(objectGetVal(subject), 0);
     } else if (si->encoding == OBJ_ENCODING_INTSET) {
         si->ii = 0;
@@ -345,6 +418,8 @@ setTypeIterator *setTypeInitIterator(robj *subject) {
 }
 
 void setTypeReleaseIterator(setTypeIterator *si) {
+    if (si->encoding == OBJ_ENCODING_INTERNPARTS && ((internSetIterator *)si)->parts.iter)
+        setTypeReleaseIterator(((internSetIterator *)si)->parts.iter);
     if (si->encoding == OBJ_ENCODING_HASHTABLE) hashtableReleaseIterator(si->hashtable_iterator);
     zfree(si);
 }
@@ -371,7 +446,27 @@ void setTypeReleaseIterator(setTypeIterator *si) {
  *
  * When there are no more elements -1 is returned. */
 int setTypeNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) {
-    if (si->encoding == OBJ_ENCODING_HASHTABLE) {
+    if (si->encoding == OBJ_ENCODING_INTERNPARTS) {
+        internSetIterator *it = (internSetIterator *)si;
+        while (it->parts.part) {
+            if (!it->parts.iter) it->parts.iter = setTypeInitIterator(it->parts.part->object);
+            int enc = setTypeNext(it->parts.iter, str, len, llele);
+            if (enc != -1) return enc;
+            setTypeReleaseIterator(it->parts.iter);
+            it->parts.iter = NULL;
+            it->parts.part = it->parts.part->next;
+        }
+        return -1;
+    }
+    if (si->encoding == OBJ_ENCODING_INTERNPACK) {
+        internPackCursor *c = &((internSetIterator *)si)->cursor;
+        if (!internPackNext(si->subject, c)) return -1;
+        unsigned int n;
+        *str = (char *)internPackBytes(c->item, &n);
+        *len = n;
+        *llele = 0;
+        return OBJ_ENCODING_INTERNPACK;
+    } else if (si->encoding == OBJ_ENCODING_HASHTABLE) {
         void *next;
         if (!hashtableNext(si->hashtable_iterator, &next)) return -1;
         *str = next;
@@ -430,7 +525,27 @@ sds setTypeNextObject(setTypeIterator *si) {
  * Note that both the str, len and llele pointers should be passed and cannot
  * be NULL. If str is set to NULL, the value is an integer stored in llele. */
 int setTypeRandomElement(robj *setobj, char **str, size_t *len, int64_t *llele) {
-    if (setobj->encoding == OBJ_ENCODING_HASHTABLE) {
+    if (setobj->encoding == OBJ_ENCODING_INTERNPARTS) {
+        unsigned long i = (unsigned long)rand() % internPartsLength(setobj);
+        internParts *parts = objectGetVal(setobj);
+        for (internPart *p = parts->head; p; p = p->next) {
+            size_t n = setTypeSize(p->object);
+            if (i < n) return setTypeRandomElement(p->object, str, len, llele);
+            i -= n;
+        }
+        serverPanic("Invalid segmented set size");
+    }
+    if (setobj->encoding == OBJ_ENCODING_INTERNPACK) {
+        internPackCursor c = {0};
+        unsigned skip = rand() % internPackLength(setobj);
+        do {
+            serverAssert(internPackNext(setobj, &c));
+        } while (skip--);
+        unsigned int n;
+        *str = (char *)internPackBytes(c.item, &n);
+        *len = n;
+        *llele = 0;
+    } else if (setobj->encoding == OBJ_ENCODING_HASHTABLE) {
         void *entry = NULL;
         hashtableFairRandomEntry(objectGetVal(setobj), &entry);
         *str = entry;
@@ -482,6 +597,8 @@ robj *setTypePopRandom(robj *set) {
 }
 
 unsigned long setTypeSize(const robj *subject) {
+    if (subject->encoding == OBJ_ENCODING_INTERNPARTS) return internPartsLength(subject);
+    if (subject->encoding == OBJ_ENCODING_INTERNPACK) return internPackLength(subject);
     if (subject->encoding == OBJ_ENCODING_HASHTABLE) {
         return hashtableSize((const hashtable *)objectGetVal(subject));
     } else if (subject->encoding == OBJ_ENCODING_INTSET) {
@@ -571,6 +688,9 @@ robj *setTypeDup(robj *o) {
     setTypeIterator *si;
 
     serverAssert(objectGetType(o) == OBJ_SET);
+
+    if (o->encoding == OBJ_ENCODING_INTERNPARTS) return internPartsDup(o);
+    if (o->encoding == OBJ_ENCODING_INTERNPACK) return internPackDup(o);
 
     /* Create a new set object that have the same encoding as the original object's encoding */
     if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
@@ -1365,6 +1485,15 @@ void sinterGenericCommand(client *c,
         return;
     }
 
+    if (setnum == 1 && sets[0]->encoding == OBJ_ENCODING_INTERNPACK && !dstkey && !cardinality_only) {
+        if (prepareClientForFutureWrites(c)) {
+            addReplySetLen(c, internPackLength(sets[0]));
+            internPackReply(c, sets[0], 0);
+        }
+        zfree(sets);
+        return;
+    }
+
     /* Sort sets from the smallest to largest, this will improve our
      * algorithm's performance */
     qsort(sets, setnum, sizeof(robj *), qsortCompareSetsByCardinality);
@@ -1426,7 +1555,7 @@ void sinterGenericCommand(client *c,
             } else {
                 if (str && only_integers) {
                     /* It may be an integer although we got it as a string. */
-                    if (encoding == OBJ_ENCODING_HASHTABLE && string2ll(str, len, (long long *)&intobj)) {
+                    if ((encoding == OBJ_ENCODING_HASHTABLE || encoding == OBJ_ENCODING_INTERNPACK) && string2ll(str, len, (long long *)&intobj)) {
                         if (dstset->encoding == OBJ_ENCODING_LISTPACK || dstset->encoding == OBJ_ENCODING_INTSET) {
                             /* Adding it as an integer is more efficient. */
                             str = NULL;
@@ -1549,7 +1678,7 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum, robj *dstke
          * the hashtable is more efficient when find and compare than the listpack. The corresponding
          * time complexity are O(1) vs O(n). */
         if (!dstkey && dstset_encoding == OBJ_ENCODING_INTSET &&
-            (setobj->encoding == OBJ_ENCODING_LISTPACK || setobj->encoding == OBJ_ENCODING_HASHTABLE)) {
+            (setobj->encoding == OBJ_ENCODING_LISTPACK || setobj->encoding == OBJ_ENCODING_INTERNPACK || setobj->encoding == OBJ_ENCODING_INTERNPARTS || setobj->encoding == OBJ_ENCODING_HASHTABLE)) {
             dstset_encoding = OBJ_ENCODING_HASHTABLE;
         }
         sets[j] = setobj;

@@ -1375,6 +1375,23 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
         }
         setTypeReleaseIterator(si);
         cursor = 0;
+    } else if (o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) {
+        hashTypeIterator iter;
+        hashTypeInitIterator(o, &iter);
+        while (hashTypeNext(&iter) == C_OK) {
+            sds field = hashTypeCurrentObjectNewSds(&iter, OBJ_HASH_FIELD);
+            if (opts->use_pattern && !stringmatchlen(opts->pat, opts->patlen, field, sdslen(field), 0)) {
+                sdsfree(field);
+                continue;
+            }
+            addScanDataItem(&result, field, sdslen(field));
+            if (!opts->only_keys) {
+                sds value = hashTypeCurrentObjectNewSds(&iter, OBJ_HASH_VALUE);
+                addScanDataItem(&result, value, sdslen(value));
+            }
+        }
+        hashTypeResetIterator(&iter);
+        cursor = 0;
     } else if ((objectGetType(o) == OBJ_HASH || o->type == OBJ_ZSET) && o->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *zl = objectGetVal(o);
         unsigned char *p = lpFirst(zl);

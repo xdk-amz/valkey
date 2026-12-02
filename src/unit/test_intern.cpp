@@ -369,3 +369,115 @@ TEST(InternEmbedTest, MatchesCreateStringObject) {
         decrRefCount(o);
     }
 }
+
+/* Fill one bucket with distinct binary names that collide on its directory
+ * bits. A full bucket must leave the seventeenth name private. The first id
+ * becomes usable again only after its final reference is released. */
+TEST_F(InternTest, ShortSymbolCollisionAndExhaustion) {
+    uint32_t names[17];
+    uint16_t ids[16];
+    unsigned found = 0;
+    for (uint32_t n = 0; found < 17; n++) {
+        if ((hashtableGenHashFunction((const char *)&n, sizeof(n)) & 255) == 0) names[found++] = n;
+    }
+    for (unsigned i = 0; i < 16; i++) {
+        const char *name = (const char *)&names[i];
+        EXPECT_EQ(0, internSymbolAcquire(name, sizeof(names[i]), true));
+        ids[i] = internSymbolAcquire(name, sizeof(names[i]), true);
+        ASSERT_NE(0, ids[i]);
+        EXPECT_EQ(0, memcmp(internSymbolString(ids[i]), name, sizeof(names[i])));
+    }
+    const char *extra = (const char *)&names[16];
+    EXPECT_EQ(0, internSymbolAcquire(extra, sizeof(names[16]), true));
+    uint16_t another = internSymbolAcquire((const char *)&names[0], sizeof(names[0]), true);
+    ASSERT_EQ(ids[0], another);
+    sdsfree(internSymbolString(another));
+    EXPECT_EQ(0, internSymbolAcquire(extra, sizeof(names[16]), true));
+    sdsfree(internSymbolString(ids[0]));
+    EXPECT_EQ(0, internSymbolAcquire(extra, sizeof(names[16]), true));
+    uint16_t reused = internSymbolAcquire(extra, sizeof(names[16]), true);
+    ASSERT_EQ(ids[0], reused);
+    EXPECT_EQ(0, memcmp(internSymbolString(reused), extra, sizeof(names[16])));
+    for (unsigned i = 0; i < 16; i++) sdsfree(internSymbolString(ids[i]));
+}
+
+TEST_F(InternTest, BlockPreservesBinaryLiteralsAndOverwrites) {
+    robj *hash = createHashObject();
+    hash->encoding = OBJ_ENCODING_INTERNPACK;
+    const char field[] = {'\0', (char)0x80};
+    const char bytes[] = {(char)0xff, '\0', '9'};
+    sds value = sdsnewlen(bytes, sizeof(bytes));
+    EXPECT_FALSE(internPackSet(hash, field, sizeof(field), value));
+    EXPECT_TRUE(internPackSet(hash, field, sizeof(field), value));
+    EXPECT_EQ(1u, internPackLength(hash));
+    unsigned char *plain = internPackPlain(hash);
+    unsigned char *p = lpFirst(plain);
+    ASSERT_TRUE(lpCompare(p, (unsigned char *)field, sizeof(field)));
+    p = lpNext(plain, p);
+    ASSERT_TRUE(lpCompare(p, (unsigned char *)bytes, sizeof(bytes)));
+    EXPECT_EQ(nullptr, lpNext(plain, p));
+    lpFree(plain);
+    EXPECT_TRUE(internPackDelete(hash, field, sizeof(field)));
+    EXPECT_FALSE(internPackDelete(hash, field, sizeof(field)));
+    sdsfree(value);
+    decrRefCount(hash);
+}
+
+TEST_F(InternTest, AdmissionFingerprintCollisionCreatesCurrentBytes) {
+    /* Pin the admission slot. The pigeonhole bound guarantees a collision
+     * between two distinct names in its 14-bit fingerprint. */
+    uint32_t first[16384] = {0};
+    uint32_t a = 0, b = 0;
+    for (uint32_t n = 1; !a; n++) {
+        uint64_t h = hashtableGenHashFunction((const char *)&n, sizeof(n));
+        if (h % 1024 != 0) continue;
+        unsigned fp = h >> 50;
+        a = first[fp];
+        first[fp] = n;
+        b = n;
+    }
+    EXPECT_EQ(0, internSymbolAcquire((const char *)&a, sizeof(a), true));
+    uint16_t id = internSymbolAcquire((const char *)&b, sizeof(b), true);
+    ASSERT_NE(0, id);
+    EXPECT_EQ(0, memcmp(internSymbolString(id), &b, sizeof(b)));
+    uint16_t other = internSymbolAcquire((const char *)&a, sizeof(a), true);
+    ASSERT_NE(0, other);
+    EXPECT_NE(id, other);
+    EXPECT_EQ(0, memcmp(internSymbolString(other), &a, sizeof(a)));
+    sdsfree(internSymbolString(id));
+    sdsfree(internSymbolString(other));
+}
+
+TEST_F(InternTest, NativeTailCanBeDetachedAndRejoined) {
+    unsigned char *left = lpNew(128), *right = lpNew(32);
+    unsigned char field[] = {0, 0xff, 0x80};
+    left = lpAppendInteger(left, -32);
+    left = lpAppend(left, field, sizeof(field));
+    unsigned char *original = lpDup(left);
+    right = lpAppend(right, field, sizeof(field));
+    EXPECT_EQ(lpEntryBytes(field, sizeof(field)), lpPayloadBytes(right));
+    lpTruncateTail(left, lpLast(left), 1);
+    EXPECT_EQ(1u, lpCachedLength(left));
+    lpAppendPayload(left, right);
+    ASSERT_EQ(lpBytes(original), lpBytes(left));
+    EXPECT_EQ(0, memcmp(original, left, lpBytes(left)));
+    lpFree(original);
+    lpFree(left);
+    lpFree(right);
+}
+
+#if SIZE_MAX > UINT32_MAX
+TEST_F(InternTest, OversizedLookupCannotAliasNativePrefix) {
+    unsigned char filler[8192] = {0};
+    robj *set = createSetListpackObject();
+    unsigned char *lp = (unsigned char *)objectGetVal(set);
+    lp = lpAppend(lp, (unsigned char *)"a", 1);
+    objectSetVal(set, lpAppend(lp, filler, sizeof(filler)));
+    internPartsTryStart(set);
+    ASSERT_EQ((unsigned int)OBJ_ENCODING_INTERNPARTS, set->encoding);
+    EXPECT_NE(nullptr, internPartsFind(set, "a", 1));
+    EXPECT_EQ(nullptr, internPartsFind(set, "a", (size_t)UINT32_MAX + 2));
+    EXPECT_EQ(1, setTypeRemoveAux(set, (char *)filler, sizeof(filler), 0, 0));
+    decrRefCount(set);
+}
+#endif

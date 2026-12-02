@@ -7,8 +7,8 @@
  * Entry Implementation
  *----------------------------------------------------------------------------*/
 
-/* There are some different formats for the "entry".  In all cases, the "entry" pointer points into the
- * allocation and is identical to the "field" sds pointer.
+/* There are some different formats for the "entry".  The conventional forms point at the embedded field SDS.
+ * A short-symbol entry instead points past its tagged four-byte header (see below).
  *
  * Type 1: Field sds type is an SDS_TYPE_5
  *     With this type, both the field and value are embedded in the entry.  Expiration is not allowed
@@ -101,21 +101,59 @@ enum {
 };
 static_assert(FIELD_SDS_AUX_BIT_MAX < sizeof(char) - SDS_TYPE_BITS, "too many sds bits are used for entry metadata");
 
-/* The entry pointer is the field sds, but that's an implementation detail. */
+/* [field id:2][value length or 255][tag][literal bytes or value id:2].
+ * The tag occupies the conventional SDS flags position and has a reserved
+ * type, so inspecting it is safe for either layout. No pointer alignment
+ * is required to access the encoded IDs. */
+#define SYMBOL_ENTRY_TAG 7
+#define SYMBOL_VALUE_ID 255
+static bool entryHasSymbolField(const entry *e) {
+    return sdsType((const_sds)e) == SYMBOL_ENTRY_TAG;
+}
+
+static uint16_t entryReadId(const unsigned char *p) {
+    return (p[0] << 8) | p[1];
+}
+
+static void entryWriteId(unsigned char *p, uint16_t id) {
+    p[0] = id >> 8;
+    p[1] = id & 255;
+}
+
+static entry *entryTrySymbol(const_sds field, sds value, mstime_t expiry) {
+    if (!value || expiry != EXPIRY_NONE || sdslen(value) > INTERN_PACK_MAX_STRING) return NULL;
+    uint16_t field_id = internSymbolAcquire(field, sdslen(field), true);
+    if (!field_id) return NULL;
+    size_t len = sdslen(value);
+    uint16_t val_id = internSymbolAcquire(value, len, false);
+    unsigned char *p = zmalloc(4 + (val_id ? 2 : len));
+    entryWriteId(p, field_id);
+    p[2] = val_id ? SYMBOL_VALUE_ID : len;
+    p[3] = SYMBOL_ENTRY_TAG;
+    if (val_id)
+        entryWriteId(p + 4, val_id);
+    else
+        memcpy(p + 4, value, len);
+    sdsfree(value);
+    return (entry *)(p + 4);
+}
+
 sds entryGetField(const entry *entry) {
+    if (entryHasSymbolField(entry)) return internSymbolString(entryReadId((const unsigned char *)entry - 4));
     return (sds)entry;
 }
 
 /* Returns true in case the entry's value is not embedded in the entry.
  * Returns false otherwise. */
 static bool entryHasValuePtr(const entry *entry) {
-    return sdsGetAuxBit(entryGetField(entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR);
+    return sdsGetAuxBit((const_sds)entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_VALUE_PTR);
 }
 
 /* Returns true in case the entry's value is embedded in the entry.
  * Returns false otherwise. */
 bool entryHasEmbeddedValue(const entry *entry) {
-    return (!entryHasValuePtr(entry));
+    if (entryHasSymbolField(entry)) return ((const unsigned char *)entry)[-2] != SYMBOL_VALUE_ID;
+    return !entryHasValuePtr(entry);
 }
 
 /* Returns true in case the entry holds a stringRef reference of the value.
@@ -127,7 +165,7 @@ bool entryHasStringRef(const entry *entry) {
 /* Returns true in case the entry has expiration timestamp.
  * Returns false otherwise. */
 bool entryHasExpiry(const entry *entry) {
-    return sdsGetAuxBit(entryGetField(entry), FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY);
+    return sdsGetAuxBit((const_sds)entry, FIELD_SDS_AUX_BIT_ENTRY_HAS_EXPIRY);
 }
 
 /* Returns the location of a pointer to a separately allocated value. Only for
@@ -150,6 +188,16 @@ static stringRef *entryGetStringRefRef(const entry *entry) {
 
 /* Returns the entry's value. */
 char *entryGetValue(const entry *entry, size_t *len) {
+    if (entryHasSymbolField(entry)) {
+        unsigned int n = ((const unsigned char *)entry)[-2];
+        if (n == SYMBOL_VALUE_ID) {
+            sds value = internSymbolString(entryReadId((const unsigned char *)entry));
+            if (len) *len = sdslen(value);
+            return value;
+        }
+        if (len) *len = n;
+        return (char *)entry;
+    }
     if (entryHasEmbeddedValue(entry)) {
         /* Skip field content, field null terminator and value sds8 hdr. */
         size_t offset = sdslen(entryGetField(entry)) + 1 + sdsHdrSize(SDS_TYPE_8);
@@ -238,6 +286,12 @@ bool entryIsExpired(entry *entry) {
 /**************************************** Entry Expiry API - End *****************************************/
 
 void entryFree(entry *entry) {
+    if (entryHasSymbolField(entry)) {
+        sdsfree(entryGetField(entry));
+        if (!entryHasEmbeddedValue(entry)) sdsfree(entryGetValue(entry, NULL));
+        zfree((unsigned char *)entry - 4);
+        return;
+    }
     if (entryHasValuePtr(entry)) entryFreeValuePtr(entry);
     zfree(entryGetAllocPtr(entry));
 }
@@ -351,6 +405,10 @@ static entry *entryConstruct(size_t alloc_size,
 
 /* Takes ownership of value. does not take ownership of field */
 entry *entryCreate(const_sds field, sds value, mstime_t expiry) {
+    if (unlikely(intern_state.enabled)) {
+        entry *symbol = entryTrySymbol(field, value, expiry);
+        if (symbol) return symbol;
+    }
     bool embed_value = false;
     int embedded_field_sds_type;
     size_t expiry_size, embedded_value_sds_size, embedded_field_sds_size;
@@ -408,6 +466,28 @@ entry *entryUpdateAsStringRef(entry *e, const char *buf, size_t len, mstime_t ex
 entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
     sds field = entryGetField(e);
     entry *new_entry = NULL;
+    if (entryHasSymbolField(e)) {
+        size_t len;
+        char *bytes = entryGetValue(e, &len);
+        if (value && expiry == EXPIRY_NONE && sdslen(value) == len && memcmp(bytes, value, len) == 0) {
+            sdsfree(value);
+            return e;
+        }
+        if (!value) {
+            if (expiry == EXPIRY_NONE) return e;
+            value = sdsnewlen(bytes, len);
+        }
+        new_entry = entryCreate(field, value, expiry);
+        entryFree(e);
+        return new_entry;
+    }
+    if (unlikely(intern_state.enabled)) {
+        new_entry = entryTrySymbol(field, value, expiry);
+        if (new_entry) {
+            entryFree(e);
+            return new_entry;
+        }
+    }
 
     /* Update just the expiry field, no value change, of a string ref entry */
     if (entryHasStringRef(e) && !value) {
@@ -496,6 +576,11 @@ entry *entryUpdate(entry *e, sds value, mstime_t expiry) {
 /* Returns memory usage of an entry, including all allocations owned by
  * the entry. */
 size_t entryMemUsage(entry *entry) {
+    if (entryHasSymbolField(entry)) {
+        size_t bytes = zmalloc_size((unsigned char *)entry - 4) + internSharedAllocSize(entryGetField(entry));
+        if (!entryHasEmbeddedValue(entry)) bytes += internSharedAllocSize(entryGetValue(entry, NULL));
+        return bytes;
+    }
     size_t mem = 0;
 
     if (entryHasEmbeddedValue(entry)) {
@@ -522,6 +607,10 @@ size_t entryMemUsage(entry *entry) {
  * If the location of the entry changed we return the new location,
  * otherwise we return NULL. */
 entry *entryDefrag(entry *e, void *(*defragfn)(void *), sds (*sdsdefragfn)(sds)) {
+    if (entryHasSymbolField(e)) {
+        char *moved = defragfn((char *)e - 4);
+        return moved ? (entry *)(moved + 4) : NULL;
+    }
     if (entryHasStringRef(e)) {
         stringRef **value_ref = (stringRef **)entryGetValueRef(e);
         stringRef *new_value = defragfn(*value_ref);

@@ -12448,6 +12448,14 @@ int VM_ScanKey(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, ValkeyModul
         errno = ENOENT;
         return 0;
     }
+    /* A callback may delete its current field. Keep the bounded scan image
+     * alive across callbacks so the next position remains valid. */
+    robj *snapshot = NULL;
+    if (o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) {
+        snapshot = createObject(o->type, internPackPlain(o));
+        snapshot->encoding = OBJ_ENCODING_LISTPACK;
+        o = snapshot;
+    }
     int ret = 1;
     if (ht) {
         ScanKeyCBData data = {key, privdata, fn};
@@ -12498,6 +12506,7 @@ int VM_ScanKey(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, ValkeyModul
         cursor->done = 1;
         ret = 0;
     }
+    if (snapshot) decrRefCount(snapshot);
     errno = 0;
     return ret;
 }
@@ -12588,6 +12597,14 @@ int VM_ScanKeyRawBorrowed(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, 
         errno = ENOENT;
         return 0;
     }
+    /* A callback may delete its current field. Keep the bounded scan image
+     * alive across callbacks so the next position remains valid. */
+    robj *snapshot = NULL;
+    if (o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) {
+        snapshot = createObject(o->type, internPackPlain(o));
+        snapshot->encoding = OBJ_ENCODING_LISTPACK;
+        o = snapshot;
+    }
     int ret = 1;
     if (ht) {
         /* hashtable-encoded set/hash, or btree-encoded zset: incremental. */
@@ -12670,6 +12687,7 @@ int VM_ScanKeyRawBorrowed(ValkeyModuleKey *key, ValkeyModuleScanCursor *cursor, 
         cursor->done = 1;
         ret = 0;
     }
+    if (snapshot) decrRefCount(snapshot);
     errno = 0;
     return ret;
 }

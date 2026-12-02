@@ -70,6 +70,11 @@ typedef struct internState {
     uint64_t filter_mask;                     /* buckets in the filter, minus one */
 } internState;
 
+/* A nonzero code owns one reference to the immutable SDS. Release it with
+ * sdsfree(internSymbolString(id)), including when freeing off-thread. */
+uint16_t internSymbolAcquire(const char *data, size_t len, bool name);
+sds internSymbolString(uint16_t id);
+
 extern internState intern_state;
 #define intern_gate (intern_state.gate)
 #define intern_offered (intern_state.offered)

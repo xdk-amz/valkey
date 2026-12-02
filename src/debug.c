@@ -802,7 +802,12 @@ void debugCommand(client *c) {
 
         if ((o = objectCommandLookupOrReply(c, c->argv[2], shared.nokeyerr)) == NULL) return;
 
-        if (objectGetEncoding(o) != OBJ_ENCODING_LISTPACK) {
+        if (o->encoding == OBJ_ENCODING_INTERNPACK || o->encoding == OBJ_ENCODING_INTERNPARTS) {
+            unsigned char *lp = internPackPlain(o);
+            lpRepr(lp);
+            lpFree(lp);
+            addReplyStatus(c, "Listpack structure printed on stdout");
+        } else if (objectGetEncoding(o) != OBJ_ENCODING_LISTPACK) {
             addReplyError(c, "Not a listpack encoded object.");
         } else {
             lpRepr(objectGetVal(o));

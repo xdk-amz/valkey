@@ -695,9 +695,13 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
             serverPanic("Unknown list encoding");
         }
     } else if (ob->type == OBJ_SET) {
+        if (ob->encoding == OBJ_ENCODING_INTERNPARTS) {
+            internPartsDefrag(ob, activeDefragAlloc);
+            return;
+        }
         if (ob->encoding == OBJ_ENCODING_HASHTABLE) {
             defragSet(ob);
-        } else if (ob->encoding == OBJ_ENCODING_INTSET || ob->encoding == OBJ_ENCODING_LISTPACK) {
+        } else if (ob->encoding == OBJ_ENCODING_INTSET || ob->encoding == OBJ_ENCODING_LISTPACK || ob->encoding == OBJ_ENCODING_INTERNPACK) {
             void *newptr, *ptr = objectGetVal(ob);
             if ((newptr = activeDefragAlloc(ptr))) objectSetVal(ob, newptr);
         } else {

@@ -851,6 +851,9 @@ typedef struct ValkeyModuleType moduleType;
 #define OBJ_ENCODING_LISTPACK 11  /* Encoded as a listpack */
 #define OBJ_ENCODING_LISTPACK2 12 /* Encoded as a listpack with metadata tag */
 #define OBJ_ENCODING_PATH_HASH 13 /* Path hash backed by a radix tree */
+#define OBJ_ENCODING_INTERNPACK 14 /* In-memory hash/set listpack of short-symbol blocks */
+
+#define OBJ_ENCODING_INTERNPARTS 15 /* Segmented hash/set listpack */
 
 #define OBJ_REFCOUNT_BITS 29
 #define OBJ_SHARED_REFCOUNT ((1 << OBJ_REFCOUNT_BITS) - 1) /* Global object never destroyed. */
@@ -2993,6 +2996,56 @@ typedef struct {
     quicklistEntry entry; /* Entry in quicklist */
 } listTypeEntry;
 
+/* Each cursor borrows slices from one interned hash/set block at a time. */
+typedef struct {
+    unsigned char *block, *item, *value, *next, *end;
+} internPackCursor;
+
+#define INTERN_PACK_MAX_STRING 64
+#define INTERN_PACK_MAX_ITEMS 128
+bool internPackNext(const robj *o, internPackCursor *cursor);
+unsigned char *internPackBytes(unsigned char *token, unsigned int *len);
+void internPackReply(client *c, const robj *o, int flags);
+bool internPackFind(const robj *o, const char *key, size_t len, internPackCursor *cursor);
+size_t internPackLength(const robj *o);
+bool internPackExceeds(const robj *o, size_t limit);
+bool internPackSet(robj *o, const char *key, size_t len, const_sds value);
+bool internPackDelete(robj *o, const char *key, size_t len);
+unsigned char *internPackPlain(const robj *o);
+void internPackMaterialize(robj *o);
+void internPackTryEncode(robj *o);
+void internPackFree(const robj *o);
+size_t internPackMemUsage(const robj *o);
+robj *internPackDup(robj *o);
+
+/* Large native listpacks migrate a tail block per write. Each part is itself
+ * an ordinary or short-symbol listpack, so expiry and oversized fields can
+ * change the representation of just the part containing them. */
+typedef struct internPart {
+    struct internPart *next, *prev;
+    robj *object;
+    size_t payload_bytes;
+} internPart;
+typedef struct internParts {
+    internPart *head, *tail, *source, *defrag;
+    size_t count, volatile_count, payload_bytes;
+    bool unknown_count; /* count excludes the native source while its header is saturated */
+} internParts;
+void internPartsTryStart(robj *o);
+void internPartsStep(robj *o);
+internPart *internPartsFind(const robj *o, const char *key, size_t len);
+internPart *internPartsAppend(robj *o);
+void internPartsDrop(robj *o, internPart *part);
+unsigned char *internPartsPlain(const robj *o);
+void internPartsFree(const robj *o);
+void internPartsDefrag(robj *o, void *(*move)(void *));
+size_t internPartsMemUsage(const robj *o);
+robj *internPartsDup(robj *o);
+size_t internPartsLength(const robj *o);
+void internPartsCount(robj *o, internPart *part, long delta);
+void internPartsRefresh(robj *o, internPart *p);
+bool internPartsSafeToAdd(const robj *o, size_t add);
+
 /* Structure to hold set iteration abstraction. */
 typedef struct {
     robj *subject;
@@ -3018,8 +3071,14 @@ typedef struct {
     int encoding;
     hashIteratorType iterator_type;
     unsigned char *fptr, *vptr;
-
-    hashtableIterator iter;
+    union {
+        hashtableIterator iter;
+        internPackCursor pack;
+        struct {
+            internPart *part;
+            void *iter;
+        } parts;
+    };
     vsetIterator viter;
     void *next;
 
@@ -3184,6 +3243,7 @@ void commitDeferredReplyBuffer(client *c, int skip_if_blocked);
 void addReplyBulk(client *c, robj *obj);
 void addReplyBulkCString(client *c, const char *s);
 void addReplyBulkCBuffer(client *c, const void *p, size_t len);
+size_t formatBulkReply(char *buf, const void *p, size_t len);
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *c, const void *p, size_t len);
 void addReplyBulkLongLong(client *c, long long ll);
 void addWritePreparedReplyBulkLongLong(writePreparedClient *c, long long ll);
@@ -4105,6 +4165,7 @@ void emptyDbAsync(serverDb *db);
 size_t lazyfreeGetPendingObjectsCount(void);
 size_t lazyfreeGetFreedObjectsCount(void);
 void lazyfreeResetStats(void);
+void lazyfreeScheduleObject(robj *obj);
 void freeObjAsync(robj *key, robj *obj, int dbid);
 void freeReplicationBacklogRefMemAsync(list *blocks, rax *index);
 void freePendingReplDataBufAsync(list *pending_repl_data_blocks);

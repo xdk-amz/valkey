@@ -716,6 +716,8 @@ void freeListObject(robj *o) {
 
 void freeSetObject(robj *o) {
     switch (objectGetEncoding(o)) {
+    case OBJ_ENCODING_INTERNPARTS: internPartsFree(o); break;
+    case OBJ_ENCODING_INTERNPACK: internPackFree(o); break;
     case OBJ_ENCODING_HASHTABLE: hashtableRelease((hashtable *)objectGetVal(o)); break;
     case OBJ_ENCODING_INTSET:
     case OBJ_ENCODING_LISTPACK: zfree(objectGetVal(o)); break;
@@ -739,6 +741,8 @@ void freeZsetObject(robj *o) {
 
 void freeHashObject(robj *o) {
     switch (objectGetEncoding(o)) {
+    case OBJ_ENCODING_INTERNPARTS: internPartsFree(o); break;
+    case OBJ_ENCODING_INTERNPACK: internPackFree(o); break;
     case OBJ_ENCODING_HASHTABLE:
         hashTypeFreeVolatileSet(o);
         hashtableRelease((hashtable *)objectGetVal(o));
@@ -836,6 +840,7 @@ void dismissListObject(robj *o, size_t size_hint) {
 
 /* See dismissObject() */
 void dismissSetObject(robj *o, size_t size_hint) {
+    if (o->encoding == OBJ_ENCODING_INTERNPARTS) return;
     if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         hashtable *ht = objectGetVal(o);
         serverAssert(hashtableSize(ht) != 0);
@@ -855,7 +860,7 @@ void dismissSetObject(robj *o, size_t size_hint) {
         dismissHashtable(ht);
     } else if (objectGetEncoding(o) == OBJ_ENCODING_INTSET) {
         dismissMemory(objectGetVal(o), intsetBlobLen((intset *)objectGetVal(o)));
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+    } else if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_INTERNPACK) {
         dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
     } else {
         serverPanic("Unknown set encoding type");
@@ -884,6 +889,7 @@ void dismissZsetObject(robj *o, size_t size_hint) {
 
 /* See dismissObject() */
 void dismissHashObject(robj *o, size_t size_hint) {
+    if (o->encoding == OBJ_ENCODING_INTERNPARTS) return;
     if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         hashtable *ht = objectGetVal(o);
         serverAssert(hashtableSize(ht) != 0);
@@ -900,7 +906,7 @@ void dismissHashObject(robj *o, size_t size_hint) {
         }
 
         dismissHashtable(ht);
-    } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+    } else if (o->encoding == OBJ_ENCODING_LISTPACK || o->encoding == OBJ_ENCODING_INTERNPACK) {
         dismissMemory(objectGetVal(o), lpBytes((unsigned char *)objectGetVal(o)));
     } else {
         serverPanic("Unknown hash encoding type");
@@ -1316,6 +1322,8 @@ char *strEncoding(int encoding) {
     case OBJ_ENCODING_INT: return "int";
     case OBJ_ENCODING_HASHTABLE: return "hashtable";
     case OBJ_ENCODING_QUICKLIST: return "quicklist";
+    case OBJ_ENCODING_INTERNPARTS:
+    case OBJ_ENCODING_INTERNPACK:
     case OBJ_ENCODING_LISTPACK: return "listpack";
     case OBJ_ENCODING_INTSET: return "intset";
     case OBJ_ENCODING_BTREE: return "btree";
@@ -1360,7 +1368,11 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             serverPanic("Unknown list encoding");
         }
     } else if (objectGetType(o) == OBJ_SET) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
+        if (o->encoding == OBJ_ENCODING_INTERNPARTS) {
+            asize += internPartsMemUsage(o);
+        } else if (o->encoding == OBJ_ENCODING_INTERNPACK) {
+            asize += internPackMemUsage(o);
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
             hashtable *ht = objectGetVal(o);
             asize += hashtableMemUsage(ht);
 
@@ -1403,7 +1415,11 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             serverPanic("Unknown sorted set encoding");
         }
     } else if (objectGetType(o) == OBJ_HASH) {
-        if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
+        if (o->encoding == OBJ_ENCODING_INTERNPARTS) {
+            asize += internPartsMemUsage(o);
+        } else if (o->encoding == OBJ_ENCODING_INTERNPACK) {
+            asize += internPackMemUsage(o);
+        } else if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
             asize += zmalloc_size(objectGetVal(o));
         } else if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
             hashtable *ht = objectGetVal(o);

@@ -1,0 +1,166 @@
+start_server {tags {intern} overrides {string-interning-enabled yes}} {
+    test {Symbol blocks preserve arbitrary bytes, field order and the plain dump} {
+        set fields [list {} 0 -0 001 32767 [binary format H* 80ff00] [binary format H* 000180]]
+        for {set i 0} {$i < 32} {incr i} {lappend fields x$i}
+        for {set i 0} {$i < 6} {incr i} {
+            foreach f [lsort -decreasing $fields] {r hset warm:$i $f $f; r sadd members:$i $f}
+        }
+        assert_morethan [s intern_symbol_refs] 0
+        foreach enabled {yes no} {
+            r config set string-interning-enabled $enabled
+            foreach f $fields {r hset h:$enabled $f $f; r sadd s:$enabled $f}
+            assert_encoding listpack h:$enabled
+            assert_encoding listpack s:$enabled
+        }
+        foreach type {h s} {
+            assert_equal [r dump $type:no] [r dump $type:yes]
+            assert_equal [r debug digest-value $type:no] [r debug digest-value $type:yes]
+            r restore restored:$type 0 [r dump $type:yes]
+            assert_equal [r dump $type:yes] [r dump restored:$type]
+        }
+        set refs [s intern_symbol_refs]
+        r copy h:yes h:copy
+        r copy s:yes s:copy
+        assert_equal $refs [s intern_symbol_refs]
+        assert_equal [r hgetall h:no] [r hgetall h:copy]
+        assert_equal [lsort $fields] [lsort [r smembers s:copy]]
+        assert_equal [r hscan h:no 0] [r hscan h:yes 0]
+        assert_equal [r sscan s:no 0] [r sscan s:yes 0]
+        assert_equal [r hscan h:no 0 match x* novalues] [r hscan h:yes 0 match x* novalues]
+        foreach {f v} [r hrandfield h:yes -50 withvalues] {assert_equal $f $v}
+        assert_equal 12 [llength [lsort -unique [r srandmember s:yes 12]]]
+        assert_equal 0 [r hset h:yes x7 next]
+        assert_equal 1 [r hdel h:yes x8]
+        assert_equal 1 [r srem s:yes x9]
+        assert_equal 1 [r sadd s:yes next]
+        assert_equal x7 [r hget h:copy x7]
+        assert_equal 1 [r sismember s:copy x9]
+        assert_equal next [r hget h:yes x7]
+        assert_equal 1 [r hpexpire h:yes 60000 fields 1 x7]
+        assert_encoding listpack h:yes
+        assert_equal 1 [r hpersist h:yes fields 1 x7]
+        r flushall async
+        wait_for_condition 100 10 {[s intern_symbol_refs] == 0 && [s intern_symbols] == 0} else {
+            fail "symbol references survived flush: [r info memory]"
+        }
+    } {} {needs:debug}
+
+    test {Shared hashtable fields change form for TTL, stringRef, updates and COPY} {
+        r config set string-interning-enabled yes
+        set module [file normalize tests/modules/hash_stringref.so]
+        if {![file exists $module]} {
+            exec make -C tests/modules hash_stringref.so 2>@1
+        }
+        r module load $module
+        for {set i 0} {$i < 8} {incr i} {
+            r hset h:$i large [string repeat x 100] a short b shared c shared
+        }
+        assert_encoding hashtable h:7
+        assert_morethan [s intern_symbol_refs] 0
+        assert_equal 0 [r hash.set_stringref h:7 a external]
+        assert_equal 1 [r hash.has_stringref h:7 a]
+        r copy h:7 copy
+        r hset h:7 a replaced
+        assert_equal 0 [r hash.has_stringref h:7 a]
+        assert_equal OK [r module unload hash.stringref]
+        assert_equal external [r hget copy a]
+        assert_equal replaced [r hget h:7 a]
+        assert_equal 1 [r hpexpire h:7 60000 fields 1 b]
+        assert_equal 1 [r hpersist h:7 fields 1 b]
+        r hset h:7 c [string repeat y 300]
+        r hset h:7 c back
+        assert_equal {replaced shared back} [r hmget h:7 a b c]
+        foreach {f v} [r hrandfield h:7 3 withvalues] {assert_equal [r hget h:7 $f] $v}
+        r flushall sync
+        assert_equal 0 [s intern_symbols]
+    } {} {external:skip}
+}
+
+start_server {tags {intern external:skip} overrides {string-interning-enabled yes}} {
+    test {Compact hashes and sets survive AOF rewrite without an RDB preamble} {
+        for {set i 0} {$i < 16} {incr i} {
+            r hset hash:$i a 001 b shared c {} d "\x00\xff"
+            r sadd set:$i x 12 012 {} "\xff\x00"
+        }
+        set digest [debug_digest]
+        r config set aof-use-rdb-preamble no
+        r config set appendonly yes
+        waitForBgrewriteaof r
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        r config set string-interning-enabled no
+        r debug loadaof
+        assert_equal $digest [debug_digest]
+        assert_equal 0 [s intern_symbol_refs]
+        assert_equal OK [r config set appendonly no]
+    } {} {needs:debug}
+
+    start_server {overrides {string-interning-enabled no}} {
+        test {MIGRATE to a plain server preserves compact DUMP bytes} {
+            set src [srv -1 client]
+            $src config set string-interning-enabled yes
+            for {set i 0} {$i < 8} {incr i} {
+                $src hset payload:$i f t a [binary format H* ff008001]
+                $src sadd member:$i [binary format H* 8000] 0001 t
+            }
+            set h [$src dump payload:7]
+            set s [$src dump member:7]
+            assert_equal OK [$src migrate [srv 0 host] [srv 0 port] {} 9 5000 keys payload:7 member:7]
+            assert_equal $h [r dump payload:7]
+            assert_equal $s [r dump member:7]
+            assert_equal 0 [s intern_symbol_refs]
+        }
+    }
+}
+
+start_server {tags {intern} overrides {string-interning-enabled no hash-max-listpack-entries 2048 set-max-listpack-entries 2048}} {
+    test {Large native hashes and sets migrate in bounded blocks and preserve order and expiries} {
+        for {set i 0} {$i < 512} {incr i} {
+            r hset h field:$i common
+            r sadd s member:$i
+        }
+        set hashdump [r dump h]
+        set setdump [r dump s]
+        set digest [debug_digest]
+        r config set string-interning-enabled yes
+        for {set i 0} {$i < 36} {incr i} {
+            set refs [s intern_symbol_refs]
+            r hset h field:0 common
+            assert_range [expr {[s intern_symbol_refs] - $refs}] 0 34
+            r sadd s member:0
+            assert_equal $hashdump [r dump h]
+            assert_equal $setdump [r dump s]
+        }
+        assert_morethan [s intern_symbol_refs] 450
+        assert_equal $digest [debug_digest]
+        assert_encoding listpack h
+        assert_encoding listpack s
+        set deadline [expr {[clock seconds] * 1000 + 3600000}]
+        assert_equal {1 1} [r hpexpireat h $deadline fields 2 field:300 field:0]
+        r copy h ht
+        assert_equal $deadline [r hpexpiretime ht fields 1 field:0]
+        r restore restored 0 [r dump h]
+        assert_equal [r dump h] [r dump restored]
+        assert_equal {1 1} [r hpersist h fields 2 field:300 field:0]
+        assert_equal $hashdump [r dump h]
+        assert_equal {0 {field:300 common}} [r hscan h 0 match field:300]
+        assert_equal 5 [llength [r srandmember s 5]]
+        assert_equal 1 [r hdel h field:3]
+        assert_equal 1 [r srem s member:3]
+        assert_equal 511 [r hlen h]
+        assert_equal 511 [r scard s]
+        assert_equal 511 [r zinterstore zs 1 s]
+        assert_equal 511 [r sintercard 1 s]
+        assert_equal 10 [llength [r spop s 10]]
+        r config set string-interning-enabled no
+        set refs [s intern_symbol_refs]
+        r copy h private
+        r copy s private:set
+        assert_equal $refs [s intern_symbol_refs]
+        r hset h field:2 [string repeat x 100]
+        assert_encoding hashtable h
+        assert_equal common [r hget private field:2]
+        r flushall async
+        wait_for_condition 100 10 {[s intern_symbol_refs] == 0} else {fail "segmented owners survived FLUSHALL"}
+    } {} {needs:debug}
+}
