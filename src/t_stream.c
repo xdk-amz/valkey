@@ -454,6 +454,12 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
         errno = EDOM;
         return C_ERR;
     }
+    /* Whichever branch above produced the ID, it must be strictly greater than
+     * the stream's last ID: the use_id branch compares it, and streamNextID
+     * returns C_OK only for a later millisecond with sequence 0 or for a
+     * successful streamIncrID. A new ID source added to the chain above has to
+     * set valid_id the same way, which this checks on a debug build. */
+    debugServerAssert(streamCompareID(&id, &s->last_id) > 0);
 
     /* Avoid overflow when trying to add an element to the stream (listpack
      * can only host up to 32bit length strings, and also a total listpack size
@@ -1402,10 +1408,17 @@ static sds createXaddReplyID(const streamID *id) {
         uint64_t ms;
         size_t prefix_len; /* Includes the hyphen. */
         char buf[LONG_STR_SIZE + 1];
+        /* The initialiser below must stay the formatted form of .ms, because a
+         * cold entry is indistinguishable from a hit on that millisecond. */
     } cache = {.ms = 0, .prefix_len = 2, .buf = "0-0"};
+    /* ull2string writes its digits plus a terminator, which the hyphen then
+     * overwrites, so the widest ms it may format is sizeof(buf) - 2 digits and
+     * the two bytes after them hold the "-0" suffix. */
+    static_assert(sizeof(cache.buf) - 2 >= 20, "buf must hold the widest ms plus \"-0\"");
 
     if (id->ms != cache.ms) {
-        size_t len = ull2string(cache.buf, LONG_STR_SIZE, id->ms);
+        size_t len = ull2string(cache.buf, sizeof(cache.buf) - 1, id->ms);
+        serverAssert(len > 0);
         cache.buf[len] = '-';
         cache.buf[len + 1] = '0';
         cache.prefix_len = len + 1;

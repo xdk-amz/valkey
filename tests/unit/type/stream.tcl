@@ -112,6 +112,28 @@ start_server {
         assert_equal {7-0 7-18446744073709551615 7-1 12345678901234567890-0 8-0} [r exec]
     }
 
+    test {XADD appends and replies with nothing while the reply is suppressed} {
+        r del mystream
+        set rd [valkey_deferring_client]
+
+        # No reply bytes for either XADD: the next reply read is the OK of
+        # CLIENT REPLY ON.
+        $rd client reply off
+        $rd xadd mystream * a 1
+        $rd xadd mystream * a 2
+        $rd client reply on
+        assert_equal {OK} [$rd read]
+
+        # SKIP silences the XADD alone, so the XLEN reply follows it directly.
+        $rd client reply skip
+        $rd xadd mystream * a 3
+        $rd xlen mystream
+        assert_equal 3 [$rd read]
+
+        $rd close
+        assert_equal 3 [r xlen mystream]
+    }
+
     test {XADD auto-generated sequence is incremented for last ID} {
         r DEL mystream
         set id1 [r XADD mystream 123-456 item 1 value a]
