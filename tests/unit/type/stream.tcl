@@ -2067,6 +2067,21 @@ start_server {tags {"stream"}} {
         close_replication_stream $repl
     } {} {needs:repl}
 
+    test {XADD propagates an explicit ID and an exact trim as the client sent them} {
+        r DEL mylog
+        set repl [attach_to_replication_stream]
+        r XADD mylog MAXLEN 3 5-5 f a
+        r XADD mylog MINID 5-5 6-6 f b
+
+        assert_equal [list [list 5-5 {f a}] [list 6-6 {f b}]] [r XRANGE mylog - +]
+        # Nothing to make deterministic, so neither the ID nor the threshold is
+        # rewritten and the request propagates verbatim.
+        assert_replication_stream $repl [list {select *} \
+            [list xadd mylog MAXLEN 3 5-5 f a] \
+            [list xadd mylog MINID 5-5 6-6 f b]]
+        close_replication_stream $repl
+    } {} {needs:repl}
+
     test {XADD advances the entries-added counter and sets the recorded-first-entry-id} {
         r DEL x
         r XADD x 1-0 data a
