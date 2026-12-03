@@ -520,10 +520,16 @@ TEST_F(ListpackTest, listpackDeleteWitNumOverflow) {
 
 TEST_F(ListpackTest, listpackBatchAppendMatchesScalarEncoding) {
     unsigned char binary[16378] = {0xff, 0x00, 0x80}; /* 16383 encoded bytes */
+    unsigned char backlen2[126];                      /* 12-bit length header, 2-byte back-length */
+    unsigned char enclen12[4090];                     /* widest 12-bit length header */
+    memset(backlen2, 'b', sizeof(backlen2));
+    memset(enclen12, 'e', sizeof(enclen12));
     listpackEntry entries[] = {
         {nullptr, 0, -4097},
         {(unsigned char *)"-4096", 5, 0},
         {(unsigned char *)"01", 2, 0},
+        {backlen2, sizeof(backlen2), 0},
+        {enclen12, sizeof(enclen12), 0},
         {binary, sizeof(binary), 0},
         {(unsigned char *)"", 0, 0},
         {nullptr, 0, INT64_MAX},

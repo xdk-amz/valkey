@@ -644,6 +644,18 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
             {.sval = (unsigned char *)value, .slen = sdslen(value)},
             {.lval = 4}, /* flags, ms delta, sequence delta and value */
         };
+        /* This batch is a fixed size, so growing it past what lpBatchAppend can
+         * encode must fail the build instead of its runtime assert. */
+        static_assert(sizeof(entry) / sizeof(entry[0]) <= LP_MAX_BATCH_SIZE, "batch too large for lpBatchAppend");
+        /* lpBatchAppend returns NULL only when the listpack would outgrow its
+         * 32-bit total-bytes header, which cannot happen here: a tail we append
+         * to holds less than node_max_bytes, node_max_bytes is clamped to
+         * STREAM_LISTPACK_MAX_SIZE above, a new node holds only this entry's
+         * fields, and an entry whose elements total more than
+         * STREAM_LISTPACK_MAX_SIZE is already rejected with ERANGE. Raising
+         * that cap fails this check rather than letting NULL reach raxInsert. */
+        static_assert(2ULL * STREAM_LISTPACK_MAX_SIZE + STREAM_LISTPACK_MAX_PRE_ALLOCATE < UINT32_MAX,
+                      "a tail listpack plus one entry must fit the listpack total-bytes header");
         lp = lpBatchAppend(lp, entry, sizeof(entry) / sizeof(entry[0]));
     } else {
         lp = lpAppendInteger(lp, flags);
