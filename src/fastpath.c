@@ -835,7 +835,8 @@ static int fpParseXaddMaxlen(robj **argv, int argc, long long *maxlen) {
 }
 
 static void fpAppendEntry(cmdBatch *b, client *c, robj **argv, int argc, int argv_len, size_t argv_len_sum, unsigned long long input_bytes, struct serverCommand *cmd, int slot, int read_flags) {
-    cmdEntry *e = &b->e[b->count++];
+    int at = b->count++;
+    cmdEntry *e = &b->e[at];
     e->c = c;
     e->control = c->control;
     e->argv = argv;
@@ -844,9 +845,9 @@ static void fpAppendEntry(cmdBatch *b, client *c, robj **argv, int argc, int arg
     e->argv_len_sum = argv_len_sum;
     e->input_bytes = input_bytes;
     e->cmd = cmd;
-    e->has_xadd_maxlen = cmd->proc == xaddCommand && fpParseXaddMaxlen(argv, argc, &e->xadd_maxlen);
+    e->has_xadd_maxlen = cmd->proc == xaddCommand && fpParseXaddMaxlen(argv, argc, &b->xadd_maxlen[at]);
     if (e->has_xadd_maxlen) {
-        e->xadd_cmd_gen = commandsGeneration();
+        b->xadd_cmd_gen = commandsGeneration();
         fp_threads[b->io_tid].xadd_hints++;
     }
     e->slot = slot;
@@ -1437,6 +1438,7 @@ static int fpControlDetaching(ClientControl *cc) {
 }
 
 static _Thread_local cmdEntry *fp_exec_entry = NULL; /* the entry this thread's executor is running */
+static _Thread_local cmdBatch *fp_exec_batch = NULL; /* the batch that entry belongs to, for its hints */
 
 /* A hint belongs to this invocation alone. Filters requeue to a real client, and
  * nested calls, including calls made by modules, parse their own arguments. */
@@ -1445,10 +1447,11 @@ int fastpathTakeXaddMaxlen(client *c, long long *maxlen) {
      * write lane: XADD is not lane-eligible, and a node that makes it one trips here. */
     serverAssert(inMainThread());
     cmdEntry *e = fp_exec_entry;
-    if (!e || !e->has_xadd_maxlen || e->cmd != c->cmd || e->argv != c->argv || e->argc != c->argc ||
-        e->xadd_cmd_gen != commandsGeneration() || ectx->in_call != 1 || fpDepth() != 0)
+    cmdBatch *b = fp_exec_batch;
+    if (!e || !b || !e->has_xadd_maxlen || e->cmd != c->cmd || e->argv != c->argv || e->argc != c->argc ||
+        b->xadd_cmd_gen != commandsGeneration() || ectx->in_call != 1 || fpDepth() != 0)
         return 0;
-    *maxlen = e->xadd_maxlen;
+    *maxlen = b->xadd_maxlen[e - b->e];
     e->has_xadd_maxlen = 0;
     fp_stat_xadd_hints_consumed++;
     return 1;
@@ -1544,9 +1547,11 @@ static void fpExecute(client *ec, cmdBatch *b, cmdEntry *e) {
     ec->flag.pending_command = 1;
 
     fp_exec_entry = e;
+    fp_exec_batch = b;
     ec->woff = 0;
     processCommandAndResetClient(ec);
     fp_exec_entry = NULL;
+    fp_exec_batch = NULL;
     /* WAIT and WAITAOF on the client wait for its last write's replication offset. IO threads wait at
      * the barrier while main executes, so main may set it on the client. */
     if (ec->woff && e->c) e->c->woff = ec->woff;

@@ -58,19 +58,24 @@ typedef struct cmdEntry {
     uint8_t frames_wrap;   /* The frames go out inside MULTI/EXEC. */
     uint8_t part;          /* One lane's share of a split entry, not an entry of a batch. */
     uint8_t part_extra;    /* A part after the first: the command is counted once, by the first. */
-    uint8_t has_xadd_maxlen; /* This entry carries MAXLEN ~ <bound> followed by an auto ID. */
-    long long xadd_maxlen;
-    uint64_t xadd_cmd_gen;
+    uint8_t has_xadd_maxlen; /* This entry carries MAXLEN ~ <bound> followed by an auto ID; the bound is the batch's. */
     struct fpSplit *split; /* Keys on several lanes: the parts the lanes run, assembled at delivery. */
 } cmdEntry;
 
 typedef struct cmdBatch {
     int count;
     int io_tid;
+    /* Command generation the batch's XADD hints were parsed under. One field for the whole batch: a
+     * batch is filled in one read phase and never spans two, and main bumps the generation only while
+     * executing a command, which is the write phase. */
+    uint64_t xadd_cmd_gen;
     char *arena;
     size_t arena_cap;
     size_t arena_used;    /* main writes this per executed command while a STREAM worker reads the arena. */
     size_t arena_spilled; /* main: reply bytes that did not fit the arena; sizes the arena when recycled. */
+    /* The MAXLEN bound of each entry whose has_xadd_maxlen is set, by entry index. Beside the entries
+     * rather than in them, so a command that carries no hint pays no bytes in the array main walks. */
+    long long xadd_maxlen[IO_BATCH_MAX];
     /* executed and delivered are the streaming hand-off and sit on their own cache line, away from
      * arena_used: a worker spins on executed (and reads delivered) while main advances arena_used per
      * command, so sharing a line would bounce it to main on every reply byte. */
