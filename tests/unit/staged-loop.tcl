@@ -100,6 +100,34 @@ start_server {tags {"staged-loop external:skip tls:skip logreqres:skip"} overrid
         sl_wait_fastpath_clients 0
     }
 
+    test {Staged XADD takes no MAXLEN hint inside MULTI/EXEC or inside EVAL} {
+        set fd [sl_socket]
+        set key sl:xadd:nested
+        set ms 9999999999999
+        puts -nonewline $fd [sl_resp xadd $key $ms-0 f seed]
+        flush $fd
+        assert_equal $ms-0 [sl_read_reply $fd]
+        sl_wait_fastpath_clients 1
+
+        set info [r info fastpath]
+        set produced [getInfoProperty $info fastpath_xadd_hints_produced]
+        set consumed [getInfoProperty $info fastpath_xadd_hints_consumed]
+        # MULTI is not a fast-path command, so the client leaves the fast path at the MULTI and the
+        # queued XADD is parsed by the main path. EVAL leaves it the same way, and the XADD the script
+        # calls is a nested call on a client of its own.
+        set payload [sl_resp multi][sl_resp xadd $key MAXLEN ~ 0 * f one][sl_resp exec]
+        append payload [sl_resp eval {return server.call('xadd', KEYS[1], 'MAXLEN', '~', '0', '*', 'f', 'two')} 1 $key]
+        puts -nonewline $fd $payload
+        flush $fd
+        assert_equal [list {+OK} {+QUEUED} {*1} $ms-1 $ms-2] [sl_read_replies $fd 5]
+        # Neither path may harvest a hint, and nothing may consume one.
+        set info [r info fastpath]
+        assert_equal $produced [getInfoProperty $info fastpath_xadd_hints_produced]
+        assert_equal $consumed [getInfoProperty $info fastpath_xadd_hints_consumed]
+        close $fd
+        sl_wait_fastpath_clients 0
+    }
+
     test {Staged loop: many clients mixing reads and writes each see their own order} {
         set n 24
         set fds {}
@@ -395,4 +423,54 @@ start_server {tags {"staged-loop external:skip tls:skip"} overrides {io-threads 
         close $fd
     }
 }
+}
+
+# A command filter may rewrite a staged entry's argv, so every entry is requeued to the main path
+# while one is registered: the MAXLEN hint the read phase harvested must not survive that.
+start_server {tags {"staged-loop modules external:skip tls:skip logreqres:skip"} overrides {io-threads 3 enable-debug-command yes}} {
+    r client setname sl-control
+    r select 0
+
+    test {Staged XADD discards its MAXLEN hint when a command filter requeues the entry} {
+        r module load [file normalize tests/modules/commandfilter.so] sl-log 0
+        set fd [sl_socket]
+        set key sl:xadd:filtered
+        set ms 9999999999999
+        puts -nonewline $fd [sl_resp xadd $key $ms-0 f seed]
+        flush $fd
+        assert_equal $ms-0 [sl_read_reply $fd]
+        sl_wait_fastpath_clients 1
+
+        set info [r info fastpath]
+        set produced [getInfoProperty $info fastpath_xadd_hints_produced]
+        set consumed [getInfoProperty $info fastpath_xadd_hints_consumed]
+        set discarded [getInfoProperty $info fastpath_xadd_hints_discarded]
+        # As sent, this is the hint's own grammar, so the read phase harvests a bound for it. The
+        # filter then deletes both @delme arguments, and the command that runs is the filtered one.
+        puts -nonewline $fd [sl_resp xadd $key MAXLEN ~ 5 * f one @delme @delme]
+        flush $fd
+        assert_equal $ms-1 [sl_read_reply $fd]
+        assert_equal [list [list $ms-1 {f one}]] [r xrange $key $ms-1 $ms-1]
+        set info [r info fastpath]
+        if {[getInfoProperty $info fastpath_xadd_hints_produced] > $produced} {
+            # Produced for this entry (io-threads 1 produces none): the requeue must have dropped it.
+            assert_equal $consumed [getInfoProperty $info fastpath_xadd_hints_consumed]
+            assert {[getInfoProperty $info fastpath_xadd_hints_discarded] > $discarded}
+        }
+
+        # No filter is registered once the module is gone, so hints are taken again.
+        assert_equal {OK} [r module unload commandfilter]
+        set info [r info fastpath]
+        set produced [getInfoProperty $info fastpath_xadd_hints_produced]
+        set consumed [getInfoProperty $info fastpath_xadd_hints_consumed]
+        puts -nonewline $fd [sl_resp xadd $key MAXLEN ~ 5 * f two]
+        flush $fd
+        assert_equal $ms-2 [sl_read_reply $fd]
+        set info [r info fastpath]
+        if {[getInfoProperty $info fastpath_xadd_hints_produced] > $produced} {
+            assert_equal [expr {$consumed + 1}] [getInfoProperty $info fastpath_xadd_hints_consumed]
+        }
+        close $fd
+        sl_wait_fastpath_clients 0
+    }
 }
