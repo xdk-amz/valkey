@@ -1441,6 +1441,9 @@ static _Thread_local cmdEntry *fp_exec_entry = NULL; /* the entry this thread's 
 /* A hint belongs to this invocation alone. Filters requeue to a real client, and
  * nested calls, including calls made by modules, parse their own arguments. */
 int fastpathTakeXaddMaxlen(client *c, long long *maxlen) {
+    /* The counters below are main's alone, and a hint harvested for main must not be applied on a
+     * write lane: XADD is not lane-eligible, and a node that makes it one trips here. */
+    serverAssert(inMainThread());
     cmdEntry *e = fp_exec_entry;
     if (!e || !e->has_xadd_maxlen || e->cmd != c->cmd || e->argv != c->argv || e->argc != c->argc ||
         e->xadd_cmd_gen != commandsGeneration() || ectx->in_call != 1 || fpDepth() != 0)
