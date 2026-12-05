@@ -13,6 +13,7 @@
 #include <cstring>
 
 extern "C" {
+#include "io_threads.h"
 #include "server.h"
 
 /* Internal types from networking.c */
@@ -342,6 +343,7 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
 
 TEST_F(NetworkingTest, FreeClientArgvOnMain) {
     MockValkey mock;
+    /* A call that violates Times(0) still uses the ON_CALL default. Keep it real so the argv objects are freed. */
     ON_CALL(mock, freeValueNeverOnMain(_, _, _)).WillByDefault(__real_freeValueNeverOnMain);
     EXPECT_CALL(mock, freeValueNeverOnMain(_, _, _)).Times(0);
     int configured = server.io_threads_num;
@@ -429,6 +431,36 @@ TEST_F(NetworkingTest, FreeRewrittenClientArgvOnMain) {
     freeClientArgv(&c);
     EXPECT_EQ(c.argv, nullptr);
     EXPECT_EQ(c.original_argv[0]->refcount, 1u);
+    freeClientOriginalArgv(&c);
+    EXPECT_EQ(zmalloc_used_memory(), baseline);
+    server.io_threads_num = configured;
+    server.active_io_threads_num = active;
+}
+
+TEST_F(NetworkingTest, FreeRewrittenClientArgvWithNullSlotOnMain) {
+    int configured = server.io_threads_num;
+    int active = server.active_io_threads_num;
+    server.io_threads_num = 1;
+    server.active_io_threads_num = 0;
+    size_t baseline = zmalloc_used_memory();
+    client c = {};
+    c.argc = 1;
+    c.argv = (robj **)zmalloc(sizeof(*c.argv));
+    c.argv[0] = createStringObject("original", 8);
+    robj **original_argv = c.argv;
+
+    testOnlyBackupAndUpdateClientArgv(&c, 2, nullptr);
+    EXPECT_EQ(c.original_argv, original_argv);
+    EXPECT_EQ(c.argc, 2);
+    EXPECT_EQ(c.argv[1], nullptr);
+
+    /* Inline reclaim accepts NULL slots. The original argv must keep the string shortcut from inspecting this one. */
+    beginInlineReclaim();
+    freeClientArgv(&c);
+    endInlineReclaim();
+    EXPECT_EQ(c.argv, nullptr);
+    EXPECT_EQ(c.argc, 0);
+    EXPECT_EQ(original_argv[0]->refcount, 1u);
     freeClientOriginalArgv(&c);
     EXPECT_EQ(zmalloc_used_memory(), baseline);
     server.io_threads_num = configured;
