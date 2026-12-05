@@ -4922,8 +4922,9 @@ typedef struct {
     uint64_t gen;
 } commandNameCache;
 
-/* The parsed argv owns each spelling until execution starts. Cache only commands
- * for which argv[0] alone identifies a built-in leaf in the current-name table. */
+/* Borrow argv[0], which must stay intact for this pass. prebuildArgvEntry()
+ * may replace later arguments. Cache only built-in leaves whose lookup
+ * depends on argv[0] alone. */
 static struct serverCommand *lookupCommandCached(robj **argv, int argc, commandNameCache *cache) {
     sds name = objectGetVal(argv[0]);
     size_t len = sdslen(name);
@@ -5004,8 +5005,10 @@ static inline void prepareCommandQueueWithCache(client *c, commandNameCache *cac
 
 /* Prepare all parsed commands in the client's queue. See prepareCommand(). */
 void prepareCommandQueue(client *c) {
-    if (c->cmd_queue.off < c->cmd_queue.len && onServerMainThread() && server.io_threads_num == 1 &&
-        !server.cluster_enabled) {
+    /* The lookup measurements cover standalone pipelines. Keep ordinary lookup
+     * in cluster mode, where preparation also calculates slots. */
+    if (c->cmd_queue.off < c->cmd_queue.len && server.io_threads_num == 1 && !server.cluster_enabled &&
+        onServerMainThread()) {
         /* Main cannot change the command table during preparation. Execution still
          * checks each stamped command in case an earlier command changed the table. */
         commandNameCache cache = {.gen = commandsGeneration()};
@@ -5041,6 +5044,17 @@ void unprepareCommand(client *c) {
                        READ_FLAGS_CROSSSLOT |
                        READ_FLAGS_NO_KEYS);
     c->slot = -1;
+}
+
+/* An earlier command in the pipeline, or main after an IO thread did the
+ * lookup, may have unloaded a module. Resolve against the live table before
+ * using a command prepared at the older generation. */
+struct serverCommand *resolvePreparedCommand(client *c) {
+    if (parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
+        unprepareCommand(c);
+        prepareCommand(c);
+    }
+    return c->parsed_cmd;
 }
 
 /* If this function gets called we already read a whole
@@ -5087,15 +5101,7 @@ int processCommand(client *c) {
      * In case we are reprocessing a command after it was blocked,
      * we do not have to repeat the same checks */
     if (!client_reprocessing_command) {
-        /* An IO thread may have looked this command up before the command table lost commands (a
-         * MODULE UNLOAD run in between, for a client the fast path handed back or for an earlier
-         * command of this client's own queue). The serverCommand it found is freed by then: look it
-         * up again, the way a command filter rewrite does. */
-        if (parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
-            unprepareCommand(c);
-            prepareCommand(c);
-        }
-        struct serverCommand *cmd = c->parsed_cmd;
+        struct serverCommand *cmd = resolvePreparedCommand(c);
         if (!cmd) {
             /* Handle possible security attacks. */
             if (!strcasecmp(objectGetVal(c->argv[0]), "host:") || !strcasecmp(objectGetVal(c->argv[0]), "post")) {

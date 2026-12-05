@@ -15,10 +15,30 @@ extern hashtableType originalCommandSetType;
 
 class CmdFlagsTest : public ::testing::Test {
   protected:
+    pthread_t saved_thread = server.main_thread_id;
+    int saved_threads = server.io_threads_num;
+    int saved_cluster = server.cluster_enabled;
+    uint64_t saved_gen = server.commands_gen;
+
     static void SetUpTestSuite() {
+        /* Populate once because each call allocates names and subcommand tables on shared static commands. */
         server.commands = hashtableCreate(&commandSetType);
         server.orig_commands = hashtableCreate(&originalCommandSetType);
         populateCommandTable();
+    }
+
+    void SetUp() override {
+        server.main_thread_id = pthread_self();
+        server.io_threads_num = 1;
+        server.cluster_enabled = 0;
+        server.commands_gen = 17;
+    }
+
+    void TearDown() override {
+        server.main_thread_id = saved_thread;
+        server.io_threads_num = saved_threads;
+        server.cluster_enabled = saved_cluster;
+        server.commands_gen = saved_gen;
     }
 };
 
@@ -77,15 +97,6 @@ TEST_F(CmdFlagsTest, PipelinePreparationMatchesIndividualLookups) {
         individual[i] = *p;
     }
 
-    pthread_t saved_thread = server.main_thread_id;
-    int saved_threads = server.io_threads_num;
-    int saved_cluster = server.cluster_enabled;
-    uint64_t saved_gen = server.commands_gen;
-    server.main_thread_id = pthread_self();
-    server.io_threads_num = 1;
-    server.cluster_enabled = 0;
-    server.commands_gen = 17;
-
     client c = {};
     c.cmd_queue.cmds = batch;
     c.cmd_queue.len = count;
@@ -103,8 +114,61 @@ TEST_F(CmdFlagsTest, PipelinePreparationMatchesIndividualLookups) {
         consumeCommandQueue(&c);
         for (int j = 0; j < batch[i].argc; j++) decrRefCount(argv[i][j]);
     }
-    server.main_thread_id = saved_thread;
-    server.io_threads_num = saved_threads;
-    server.cluster_enabled = saved_cluster;
-    server.commands_gen = saved_gen;
+}
+
+static int command_table_probes;
+
+static uint64_t countCommandTableProbe(const void *key) {
+    command_table_probes++;
+    return commandSetType.hashFunction(key);
+}
+
+TEST_F(CmdFlagsTest, CachedGetIsLookedUpAgainAfterCommandRemoval) {
+    serverCommand *get = lookupCommandByCString("get");
+    ASSERT_NE(get, nullptr);
+    serverCommand module_cmd = {};
+    module_cmd.flags = CMD_MODULE;
+    module_cmd.current_name = sdsnew("test.unload");
+    ASSERT_TRUE(hashtableAdd(server.commands, &module_cmd));
+
+    robj *key = createStringObject("k", 1);
+    robj *first[] = {createStringObject("GET", 3), key};
+    robj *repeat[] = {createStringObject("GET", 3), key};
+    parsedCommand queued = {};
+    queued.argv = repeat;
+    queued.argc = 2;
+    queued.read_flags = READ_FLAGS_PARSING_COMPLETED;
+    client c = {};
+    c.argv = first;
+    c.argc = 2;
+    c.read_flags = READ_FLAGS_PARSING_COMPLETED;
+    c.cmd_queue.cmds = &queued;
+    c.cmd_queue.len = 1;
+
+    /* GET keeps the same command pointer across unload. Count table probes to
+     * distinguish a cache hit during preparation from a fresh lookup at dispatch. */
+    hashtableType counting_type = commandSetType;
+    counting_type.hashFunction = countCommandTableProbe;
+    hashtableType *original_type = hashtableSetType(server.commands, &counting_type);
+    command_table_probes = 0;
+    prepareCommandQueue(&c);
+    EXPECT_EQ(resolvePreparedCommand(&c), get);
+    EXPECT_EQ(command_table_probes, 1);
+    EXPECT_EQ(queued.cmd, get);
+    EXPECT_EQ(queued.cmd_gen, commandsGeneration());
+
+    EXPECT_TRUE(hashtableDelete(server.commands, module_cmd.current_name));
+    commandTableEntriesRemoved();
+    EXPECT_TRUE(consumeCommandQueue(&c));
+    EXPECT_NE(c.parsed_cmd_gen, commandsGeneration());
+    command_table_probes = 0;
+    EXPECT_EQ(resolvePreparedCommand(&c), get);
+    EXPECT_EQ(command_table_probes, 1);
+    EXPECT_EQ(c.parsed_cmd_gen, commandsGeneration());
+    hashtableSetType(server.commands, original_type);
+
+    decrRefCount(first[0]);
+    decrRefCount(repeat[0]);
+    decrRefCount(key);
+    sdsfree(module_cmd.current_name);
 }

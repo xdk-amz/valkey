@@ -4055,6 +4055,7 @@ void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
 void prepareParsedCommand(parsedCommand *p);
 void unprepareCommand(client *c);
+struct serverCommand *resolvePreparedCommand(client *c);
 int processCommand(client *c);
 int processPendingCommandAndInputBuffer(client *c);
 int processCommandAndResetClient(client *c);
