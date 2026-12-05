@@ -2259,7 +2259,8 @@ void freeClientArgv(client *c) {
         goto clear;
     }
 
-    if (server.io_threads_num == 1 && server.active_io_threads_num == 1 && !c->original_argv &&
+    /* With only main active, the count is zero at startup and one after a downscale. */
+    if (server.io_threads_num == 1 && server.active_io_threads_num <= 1 && !c->original_argv &&
         c->io_read_state == CLIENT_IDLE && c->io_write_state == CLIENT_IDLE && !c->flag.fake &&
         !c->flag.partitioned && !c->flag.fastpath && !c->flag.forkless_managed &&
         getClientType(c) == CLIENT_TYPE_NORMAL && inMainThread()) {

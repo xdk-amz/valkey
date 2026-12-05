@@ -343,7 +343,8 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
 TEST_F(NetworkingTest, FreeClientArgvOnMain) {
     int configured = server.io_threads_num;
     int active = server.active_io_threads_num;
-    server.io_threads_num = server.active_io_threads_num = 1;
+    server.io_threads_num = 1;
+    server.active_io_threads_num = 0; /* Cold start with only the main thread. */
     client c = {};
     struct serverCommand cmd = {};
     robj *retained = createStringObject("held", 4);
@@ -361,6 +362,7 @@ TEST_F(NetworkingTest, FreeClientArgvOnMain) {
             incrRefCount(retained);
         } else if (i == 1) {
             /* The same string is held by slots on either side of the fallback. */
+            server.active_io_threads_num = 1; /* Scaled back down from multiple threads. */
             c.argc = 3;
             c.argv = (robj **)zmalloc(c.argc * sizeof(*c.argv));
             c.argv[0] = retained;
