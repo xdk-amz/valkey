@@ -28,6 +28,7 @@ extern "C" {
 extern hashtableType commandSetType;
 extern dictType keylistDictType;
 void createSharedObjects(void);
+void afterSleep(aeEventLoop *eventLoop, int numevents);
 }
 
 static const char *st_logfile = "/dev/null";
@@ -83,7 +84,7 @@ class FastpathStagedTest : public ::testing::Test {
         server.io_batch_commands = 16;
         connTypeInitialize();
         initSharedQueryBuf();
-        testOnlyInitIOThreadQueues();
+        initIOThreads(server.io_threads_num); /* Initialize shared state; the fixture drives the worker inline. */
         fastpathInitThread(1);
         testOnlySetIOThreadReady(1, epoll_create1(EPOLL_CLOEXEC));
     }
@@ -187,6 +188,44 @@ TEST_F(FastpathStagedTest, PipelinedCommandsRepliedInOrderAfterReplyPhase) {
     EXPECT_EQ(recv(peer), ":1\r\n:2\r\n");
     EXPECT_EQ(c->flag.fastpath, 1u);
 
+    freeStaged(c, peer);
+}
+
+/* Pause also prevents admission. Attach the reader directly so only the gate
+ * can keep its first GET after scale-up from being answered in the read phase. */
+TEST_F(FastpathStagedTest, FirstReadAfterScaleUpSeesSingleThreadedPause) {
+    int peer;
+    client *c = newStagedClient(&peer);
+    robj *key = createStringObject("gate", 4);
+    robj *value = createStringObject("v", 1);
+    dbAdd(c->db, key, &value);
+
+    bool saved_fold_due = server.fastget_final_fold_due;
+    server.io_threads_num = 1;
+    server.fastget_final_fold_due = false;
+    afterSleep(server.el, 0);
+    pauseActions(PAUSE_BY_CLIENT_COMMAND, LLONG_MAX, PAUSE_ACTIONS_CLIENT_ALL_SET);
+    const char get[] = "*2\r\n$3\r\nGET\r\n$4\r\ngate\r\n";
+    ASSERT_EQ(write(peer, get, sizeof(get) - 1), (ssize_t)sizeof(get) - 1);
+
+    server.io_threads_num = 2;
+    ASSERT_EQ(updateIOThreads(NULL), 1);
+    afterSleep(server.el, 1);
+    unsigned long long before = c->commands_processed;
+    readPhase();
+    EXPECT_EQ(c->fp_inflight, 1u); /* main must handle the paused read */
+    EXPECT_EQ(c->commands_processed, before);
+
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    writeAndReplyPhases();
+    afterSleep(server.el, 1);
+    before = c->commands_processed;
+    ASSERT_EQ(write(peer, get, sizeof(get) - 1), (ssize_t)sizeof(get) - 1);
+    readPhase();
+    EXPECT_EQ(c->commands_processed, before + 1);
+    server.fastget_final_fold_due = saved_fold_due;
+    dbDelete(c->db, key);
+    decrRefCount(key);
     freeStaged(c, peer);
 }
 

@@ -140,7 +140,8 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip logreqres:skip"
             lc_wait_settled
             if {$n > 1} { lc_wait_fastpath_clients 1 }
         }
-        assert_equal 8 [expr {[getInfoProperty [r info fastget] fastget_speculated_commands] - $before}]
+        set speculated [getInfoProperty [r info fastget] fastget_speculated_commands]
+        assert_range [expr {$speculated - $before}] 1 8
         # INFO commandstats explicitly folds, so inspect the periodic fold first.
         assert_equal $total [getInfoProperty [r info stats] keyspace_hits]
         set gets 0

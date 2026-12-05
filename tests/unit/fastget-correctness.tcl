@@ -385,6 +385,48 @@ proc fastget_get_calls {} {
     return 0
 }
 
+start_server {tags {"fastget-correctness external:skip tls:skip logreqres:skip needs:debug"} overrides {io-threads 1 io-threads-epoll-thread no save {}}} {
+    test {CLIENT PAUSE ALL holds queued reads across an io-threads scale-up} {
+        r select 0
+        r set pa:resize value
+        set ctl [valkey_client]
+        foreach pause_first {1 0} {
+            r config set io-threads 1
+            set rd [fastget_client]
+            $rd ping
+            assert_equal PONG [$rd read]
+            set lines [count_log_lines 0]
+
+            $ctl multi
+            if {$pause_first} { $ctl client pause 2000 all }
+            $ctl config set io-threads 2
+            if {!$pause_first} { $ctl client pause 2000 all }
+            # Keep main in EXEC while the reader queues GETs for the first read phase.
+            $ctl debug sleep 0.2
+            $ctl deferred 1
+            $ctl exec
+            wait_for_log_messages 0 {"*Changing number of IO threads from 1 to 2*"} $lines 100 10
+            $rd write [string repeat [formatCommand get pa:resize] 8]
+            $rd flush
+            assert_equal {OK OK OK} [$ctl read]
+            $ctl deferred 0
+
+            # PAUSE ALL also postpones INFO. Check the reader's socket directly
+            # after the staged loop has had time to service the pending batch.
+            wait_for_log_messages 0 {"*Staged event loop started*"} $lines 100 10
+            after 100
+            fconfigure [$rd channel] -blocking 0
+            assert_equal {} [$rd rawread]
+            fconfigure [$rd channel] -blocking 1
+            assert_equal OK [r client unpause]
+            for {set i 0} {$i < 8} {incr i} { assert_equal value [$rd read] }
+            ensure_engaged r $rd pa:resize
+            $rd close
+        }
+        $ctl close
+    }
+}
+
 start_server {tags {"fastget-correctness external:skip tls:skip logreqres:skip"} overrides {io-threads 1 io-threads-epoll-thread no save {}}} {
     test {Read accounting matches on a fresh single thread and after retiring 31 readers} {
         r select 0

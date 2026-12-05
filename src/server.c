@@ -2127,13 +2127,12 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
 
     /* Lowering io-threads to one can leave counts from the last read phase pending.
      * Fold once more after staged handback, then skip idle counter scans. */
-    static bool final_fold_due = true;
-    bool readers_possible = server.io_threads_num > 1 || stagedLoopActive();
-    if (readers_possible || final_fold_due) {
+    if (server.fastget_final_fold_due) {
         fastGetAggregateStats();
-        final_fold_due = readers_possible;
+        server.fastget_final_fold_due = server.io_threads_num > 1 || stagedLoopActive();
     }
 
+    /* We should handle pending reads clients ASAP after event loop. */
     int io_responses = processIOThreadsResponses();
     if (io_responses > 0) server.el_iteration_active = true;
 
@@ -2406,7 +2405,7 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
 
     /* Pause, yield and failover state changes on main, or on a module thread under the GIL, before
      * this point; the staged loop's read phase follows. */
-    if (server.io_threads_num > 1 || stagedLoopActive()) fastGetRefreshMainGate();
+    if (server.fastget_final_fold_due && (server.io_threads_num > 1 || stagedLoopActive())) fastGetRefreshMainGate();
 }
 
 /* Callback invoked by the event loop after draining priority events.
@@ -3363,6 +3362,7 @@ void initServer(void) {
     server.wait_before_rdb_client_free = DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE;
     server.clients_pending_write = listCreate();
     server.clients_pending_read = listCreate();
+    server.fastget_final_fold_due = true;
     server.clients_timeout_table = raxNew();
     server.replication_allowed = 1;
     server.replicas_eldb = -1; /* Force to emit the first SELECT command. */

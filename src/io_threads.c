@@ -1868,6 +1868,8 @@ void ioThreadsDebugFailCreate(int tid) {
  * failure is the command's error; retirement and deferred creation continue from beforeSleep. */
 int updateIOThreads(const char **err) {
     serverAssert(inMainThread());
+    /* Re-arm the sleep hooks before a newly configured reader can run. */
+    if (server.io_threads_num > 1) server.fastget_final_fold_due = true;
     ioThreadsInitShared();
     if (ioThreadsTarget() > io_ready_num && !io_converging) io_scale_base = io_ready_num;
     if (ioThreadsTarget() != io_ready_num || io_converging) {
