@@ -44,3 +44,21 @@ start_server [list tags {"modules external:skip tls:skip"} overrides [list io-th
         $rr close
     }
 }
+
+start_server [list tags {"modules external:skip"} overrides [list io-threads 1 loadmodule $testmodule]] {
+    test "An unblocked client's queued command runs in the turn that made its key ready" {
+        set rd [valkey_deferring_client]
+        $rd write "blpop eventloop:list 0\r\ntest.iteration\r\n"
+        $rd flush
+        wait_for_blocked_clients_count 1
+
+        r multi
+        r lpush eventloop:list item
+        r test.iteration
+        lassign [r exec] length turn
+        assert_equal 1 $length
+        assert_equal {eventloop:list item} [$rd read]
+        assert_equal $turn [$rd read]
+        $rd close
+    }
+}

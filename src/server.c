@@ -2125,9 +2125,15 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         return;
     }
 
-    /* We should handle pending reads clients ASAP after event loop. */
-    /* Fold per-IO-thread speculated command counters into stat_numcommands. */
-    fastGetAggregateStats();
+    /* Lowering io-threads to one can leave counts from the last read phase pending.
+     * Fold once more after staged handback, then skip idle counter scans. */
+    static bool final_fold_due = true;
+    bool readers_possible = server.io_threads_num > 1 || stagedLoopActive();
+    if (readers_possible || final_fold_due) {
+        fastGetAggregateStats();
+        final_fold_due = readers_possible;
+    }
+
     int io_responses = processIOThreadsResponses();
     if (io_responses > 0) server.el_iteration_active = true;
 
@@ -2400,7 +2406,7 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
 
     /* Pause, yield and failover state changes on main, or on a module thread under the GIL, before
      * this point; the staged loop's read phase follows. */
-    fastGetRefreshMainGate();
+    if (server.io_threads_num > 1 || stagedLoopActive()) fastGetRefreshMainGate();
 }
 
 /* Callback invoked by the event loop after draining priority events.

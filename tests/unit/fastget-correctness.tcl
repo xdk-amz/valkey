@@ -385,6 +385,40 @@ proc fastget_get_calls {} {
     return 0
 }
 
+start_server {tags {"fastget-correctness external:skip tls:skip logreqres:skip"} overrides {io-threads 1 io-threads-epoll-thread no save {}}} {
+    test {Read accounting matches on a fresh single thread and after retiring 31 readers} {
+        r select 0
+        r mset fg:a a fg:b b
+        r hset fg:hash f v
+        r sadd fg:set m
+        set rd [fastget_client]
+        foreach n {1 32} {
+            if {$n > 1} {
+                r config set io-threads $n
+                ensure_engaged r $rd fg:a
+            }
+            r config resetstat
+            set before [fastget_speculated r]
+            foreach {cmd reply} {
+                {get fg:a} a {get fg:absent} {}
+                {hget fg:hash f} v {sismember fg:set m} 1 {mget fg:a fg:b} {a b}
+            } {
+                for {set i 0} {$i < 16} {incr i} { $rd {*}$cmd }
+                for {set i 0} {$i < 16} {incr i} { assert_equal $reply [$rd read] }
+            }
+            if {$n > 1} { r config set io-threads 1 }
+            assert_equal [expr {$n > 1}] [expr {[fastget_speculated r] > $before}]
+            set stats [r info stats]
+            assert_equal 80 [getInfoProperty $stats keyspace_hits]
+            assert_equal 16 [getInfoProperty $stats keyspace_misses]
+            foreach {cmd calls} {get 32 hget 16 sismember 16 mget 16} {
+                assert_match "calls=$calls,*" [cmdrstat $cmd r]
+            }
+        }
+        $rd close
+    }
+}
+
 start_server {tags {"fastget-correctness"} overrides {io-threads 4 save {}}} {
     r select 0
 

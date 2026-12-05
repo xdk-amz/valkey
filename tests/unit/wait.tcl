@@ -1,5 +1,36 @@
 source tests/support/cli.tcl
 
+start_server {tags {"wait network external:skip tls:skip"} overrides {io-threads 1 repl-diskless-sync no}} {
+    test {WAIT resumes its pipeline in the event-loop turn that receives the write offset} {
+        set replica [attach_to_replication_stream]
+        set rd [valkey_deferring_client]
+        # Replica ACKs use the priority poll. Observe that same poll even if the
+        # ordinary poll is interrupted when the process is stopped and resumed.
+        r config set priority-subnets [lindex [fconfigure [$rd channel] -sockname] 0]
+        set observer [valkey_deferring_client]
+        $rd set wait:turn value
+        assert_equal OK [$rd read]
+        set offset [status r master_repl_offset]
+        $rd write "wait 1 5000\r\ninfo stats\r\n"
+        $rd flush
+        wait_for_blocked_clients_count 1
+
+        # Make the observer and the replica readable in the same poll. The
+        # command behind WAIT must run before that turn's cycle is counted.
+        pause_process [srv 0 pid]
+        puts -nonewline $replica "REPLCONF ACK $offset\r\n"
+        flush $replica
+        $observer info stats
+        resume_process [srv 0 pid]
+        set ack_turn [getInfoProperty [$observer read] eventloop_cycles]
+        assert_equal 1 [$rd read]
+        assert_equal $ack_turn [getInfoProperty [$rd read] eventloop_cycles]
+        $observer close
+        $rd close
+        close_replication_stream $replica
+    }
+}
+
 start_server {tags {"wait network external:skip"}} {
 start_server {} {
     set slave [srv 0 client]

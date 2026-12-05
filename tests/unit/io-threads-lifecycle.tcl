@@ -111,6 +111,56 @@ proc lc_run_behind_sleep {ctl secs cmds} {
     $ctl flush
 }
 
+start_server {tags {"io-threads-lifecycle external:skip tls:skip logreqres:skip"} overrides {io-threads 1 io-threads-epoll-thread no}} {
+    test {Pipelined reads around a resize are accounted for once after handback} {
+        r client setname control
+        r select 0
+        r mset lc:before a lc:after b
+        r config set slowlog-log-slower-than 0 slowlog-max-len 1024
+        r config resetstat
+        set c [lc_client]
+        set ctl [lc_ctl_client]
+        set total 0
+        foreach n {2 8 32 8 2 1} {
+            set before [getInfoProperty [r info fastget] fastget_speculated_commands]
+            # Make both sockets ready together. A GET-only batch can be answered
+            # in the read phase before main executes the resize in the write phase.
+            pause_process [srv 0 pid]
+            $c write [string repeat [lc_resp get lc:before] 8]
+            $c flush
+            $ctl config set io-threads $n
+            resume_process [srv 0 pid]
+            assert_equal OK [$ctl read]
+            $c write [string repeat [lc_resp get lc:after] 8]
+            $c flush
+            for {set i 0} {$i < 8} {incr i} { assert_equal a [$c read] }
+            for {set i 0} {$i < 8} {incr i} { assert_equal b [$c read] }
+            incr total 16
+            lc_wait_running [expr {$n - 1}]
+            lc_wait_settled
+            if {$n > 1} { lc_wait_fastpath_clients 1 }
+        }
+        assert_equal 8 [expr {[getInfoProperty [r info fastget] fastget_speculated_commands] - $before}]
+        # INFO commandstats explicitly folds, so inspect the periodic fold first.
+        assert_equal $total [getInfoProperty [r info stats] keyspace_hits]
+        set gets 0
+        foreach entry [r slowlog get -1] {
+            if {[lindex $entry 3] in {{get lc:before} {get lc:after}}} { incr gets }
+        }
+        assert_equal $total $gets
+        assert_equal $total [dict get [r latency histogram get] get calls]
+        assert_match "calls=$total,*" [cmdrstat get r]
+
+        r config resetstat
+        r config set io-threads 32
+        lc_wait_running 31
+        assert_equal 0 [getInfoProperty [r info stats] keyspace_hits]
+        assert_equal {} [cmdrstat get r]
+        $c close
+        $ctl close
+    }
+}
+
 start_server {tags {"io-threads-lifecycle external:skip tls:skip logreqres:skip"} overrides {io-threads 16 io-threads-always-active yes enable-debug-command yes io-threads-epoll-thread no}} {
     assert_equal {io-threads 16} [r config get io-threads]
     r client setname fp-control
