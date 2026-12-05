@@ -386,10 +386,14 @@ proc fastget_get_calls {} {
 }
 
 start_server {tags {"fastget-correctness external:skip tls:skip logreqres:skip needs:debug"} overrides {io-threads 1 io-threads-epoll-thread no save {}}} {
+    # Pause vetoes fast-path admission, so queued reads here cannot isolate the gate.
+    # Keep FastpathStagedTest.FirstReadAfterScaleUpSeesSingleThreadedPause for the already-admitted reader.
     test {CLIENT PAUSE ALL holds queued reads across an io-threads scale-up} {
         r select 0
         r set pa:resize value
         set ctl [valkey_client]
+        # Allow for both one-second log waits and the socket check before expiry.
+        set pause_ms 5000
         foreach pause_first {1 0} {
             r config set io-threads 1
             set rd [fastget_client]
@@ -398,9 +402,9 @@ start_server {tags {"fastget-correctness external:skip tls:skip logreqres:skip n
             set lines [count_log_lines 0]
 
             $ctl multi
-            if {$pause_first} { $ctl client pause 2000 all }
+            if {$pause_first} { $ctl client pause $pause_ms all }
             $ctl config set io-threads 2
-            if {!$pause_first} { $ctl client pause 2000 all }
+            if {!$pause_first} { $ctl client pause $pause_ms all }
             # Keep main in EXEC while the reader queues GETs for the first read phase.
             $ctl debug sleep 0.2
             $ctl deferred 1

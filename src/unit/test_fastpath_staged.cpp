@@ -84,7 +84,9 @@ class FastpathStagedTest : public ::testing::Test {
         server.io_batch_commands = 16;
         connTypeInitialize();
         initSharedQueryBuf();
-        initIOThreads(server.io_threads_num); /* Initialize shared state; the fixture drives the worker inline. */
+        /* Initialize shared state now so updateIOThreads() won't reinitialize the per-test queues.
+         * The create loop starts at the configured count (2), already at ioThreadsTarget(). */
+        initIOThreads(server.io_threads_num);
         fastpathInitThread(1);
         testOnlySetIOThreadReady(1, epoll_create1(EPOLL_CLOEXEC));
     }
@@ -163,6 +165,8 @@ class FastpathStagedTest : public ::testing::Test {
         iteration();
         freeClientsInAsyncFreeQueue();
     }
+
+    static void checkFirstReadAfterScaleUp(client *c, int peer);
 };
 
 /* Admission gives the connection one control; batched commands run on main and their replies are
@@ -191,16 +195,7 @@ TEST_F(FastpathStagedTest, PipelinedCommandsRepliedInOrderAfterReplyPhase) {
     freeStaged(c, peer);
 }
 
-/* Pause also prevents admission. Attach the reader directly so only the gate
- * can keep its first GET after scale-up from being answered in the read phase. */
-TEST_F(FastpathStagedTest, FirstReadAfterScaleUpSeesSingleThreadedPause) {
-    int peer;
-    client *c = newStagedClient(&peer);
-    robj *key = createStringObject("gate", 4);
-    robj *value = createStringObject("v", 1);
-    dbAdd(c->db, key, &value);
-
-    bool saved_fold_due = server.fastget_final_fold_due;
+void FastpathStagedTest::checkFirstReadAfterScaleUp(client *c, int peer) {
     server.io_threads_num = 1;
     server.fastget_final_fold_due = false;
     afterSleep(server.el, 0);
@@ -223,6 +218,24 @@ TEST_F(FastpathStagedTest, FirstReadAfterScaleUpSeesSingleThreadedPause) {
     ASSERT_EQ(write(peer, get, sizeof(get) - 1), (ssize_t)sizeof(get) - 1);
     readPhase();
     EXPECT_EQ(c->commands_processed, before + 1);
+}
+
+/* Pause also prevents admission. Attach the reader directly so only the gate
+ * can keep its first GET after scale-up from being answered in the read phase. */
+TEST_F(FastpathStagedTest, FirstReadAfterScaleUpSeesSingleThreadedPause) {
+    int peer;
+    client *c = newStagedClient(&peer);
+    robj *key = createStringObject("gate", 4);
+    robj *value = createStringObject("v", 1);
+    dbAdd(c->db, key, &value);
+
+    int saved_threads = server.io_threads_num;
+    bool saved_fold_due = server.fastget_final_fold_due;
+    checkFirstReadAfterScaleUp(c, peer);
+
+    /* A fatal assertion in the helper still returns here for cleanup. */
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    server.io_threads_num = saved_threads;
     server.fastget_final_fold_due = saved_fold_due;
     dbDelete(c->db, key);
     decrRefCount(key);

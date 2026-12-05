@@ -2403,8 +2403,10 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
 
     IOThreadsAfterSleep(numevents);
 
-    /* Pause, yield and failover state changes on main, or on a module thread under the GIL, before
-     * this point; the staged loop's read phase follows. */
+    /* Pause, yield and failover state changes on main, or on a module thread under the GIL,
+     * before the read phase. Staged mode needs at least two threads to start, and updateIOThreads()
+     * arms the fold flag before bringing up readers. Clearing it to skip a fold while a read phase
+     * can still follow would also skip this refresh and could let a reader answer while paused. */
     if (server.fastget_final_fold_due && (server.io_threads_num > 1 || stagedLoopActive())) fastGetRefreshMainGate();
 }
 
