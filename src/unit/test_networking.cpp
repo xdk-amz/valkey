@@ -341,6 +341,9 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
 }
 
 TEST_F(NetworkingTest, FreeClientArgvOnMain) {
+    MockValkey mock;
+    ON_CALL(mock, freeValueNeverOnMain(_, _, _)).WillByDefault(__real_freeValueNeverOnMain);
+    EXPECT_CALL(mock, freeValueNeverOnMain(_, _, _)).Times(0);
     int configured = server.io_threads_num;
     int active = server.active_io_threads_num;
     server.io_threads_num = 1;
@@ -370,6 +373,10 @@ TEST_F(NetworkingTest, FreeClientArgvOnMain) {
             c.argv[2] = retained;
             incrRefCount(retained);
             incrRefCount(retained);
+
+            Sequence suffix;
+            EXPECT_CALL(mock, freeValueNeverOnMain(nullptr, c.argv[1], -1)).InSequence(suffix);
+            EXPECT_CALL(mock, freeValueNeverOnMain(nullptr, c.argv[2], -1)).InSequence(suffix);
         } else {
             c.flag.argv_borrowed = 1;
             c.argc = 2;
@@ -397,6 +404,33 @@ TEST_F(NetworkingTest, FreeClientArgvOnMain) {
     shared_arg->refcount = 1;
     decrRefCount(shared_arg);
     decrRefCount(retained);
+    server.io_threads_num = configured;
+    server.active_io_threads_num = active;
+}
+
+TEST_F(NetworkingTest, FreeRewrittenClientArgvOnMain) {
+    MockValkey mock;
+    int configured = server.io_threads_num;
+    int active = server.active_io_threads_num;
+    server.io_threads_num = 1;
+    server.active_io_threads_num = 0;
+    size_t baseline = zmalloc_used_memory();
+    client c = {};
+    c.argc = 1;
+    c.argv = (robj **)zmalloc(sizeof(*c.argv));
+    c.argv[0] = createStringObject("original", 8);
+
+    testOnlyBackupAndUpdateClientArgv(&c, 2, nullptr);
+    EXPECT_EQ(c.argv[1], nullptr);
+    /* Rewriters must fill new slots before handing argv back for disposal. */
+    c.argv[1] = createStringObject("added", 5);
+    EXPECT_CALL(mock, freeValueNeverOnMain(nullptr, c.argv[0], -1)).WillOnce(__real_freeValueNeverOnMain);
+    EXPECT_CALL(mock, freeValueNeverOnMain(nullptr, c.argv[1], -1)).WillOnce(__real_freeValueNeverOnMain);
+    freeClientArgv(&c);
+    EXPECT_EQ(c.argv, nullptr);
+    EXPECT_EQ(c.original_argv[0]->refcount, 1u);
+    freeClientOriginalArgv(&c);
+    EXPECT_EQ(zmalloc_used_memory(), baseline);
     server.io_threads_num = configured;
     server.active_io_threads_num = active;
 }

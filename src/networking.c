@@ -2259,7 +2259,9 @@ void freeClientArgv(client *c) {
         goto clear;
     }
 
-    /* With only main active, the count is zero at startup and one after a downscale. */
+    /* With only main active, the count is zero at startup and one after a downscale.
+     * freeValueNeverOnMain() decrements strings and tryOffloadFreePtrToIOThreads()
+     * declines the argv allocation in this case. Mirror changes to either policy here. */
     if (server.io_threads_num == 1 && server.active_io_threads_num <= 1 && !c->original_argv &&
         c->io_read_state == CLIENT_IDLE && c->io_write_state == CLIENT_IDLE && !c->flag.fake &&
         !c->flag.partitioned && !c->flag.fastpath && !c->flag.forkless_managed &&
