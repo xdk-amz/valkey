@@ -1992,3 +1992,63 @@ start_server {
         }
     }
 }
+
+start_server {
+    tags {stream external:skip}
+    overrides {io-threads 4 keyspace-shard-bits 10 io-threads-parallel-writes-min 1}
+} {
+    test {XADD serves blocked stream readers and invalidates WATCH while other keys use lanes} {
+        r client setname stream-control
+        r config set notify-keyspace-events ""
+        set writer [valkey_client]
+        set reader [valkey_deferring_client]
+        foreach mode {xread xreadgroup watch} {
+            set key stream:$mode
+            switch $mode {
+                xread { $reader xread BLOCK 5000 STREAMS $key $ }
+                xreadgroup {
+                    r xgroup create $key grp $ MKSTREAM
+                    $reader xreadgroup GROUP grp c BLOCK 5000 STREAMS $key >
+                }
+                watch {
+                    $reader watch $key
+                    assert_equal OK [$reader read]
+                    $reader multi
+                    assert_equal OK [$reader read]
+                    $reader xlen $key
+                    assert_equal QUEUED [$reader read]
+                }
+            }
+            if {$mode ne "watch"} {wait_for_blocked_clients_count 1}
+            $writer ping
+            set before [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+            $writer write "[format_command xadd free:$mode * f a][format_command xadd $key * f b]"
+            $writer flush
+            $writer read
+            set id [$writer read]
+            set after [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+            # Only the unrelated append can use a lane on the epoll staged loop.
+            assert_equal [expr {$::tcl_platform(os) eq "Linux"}] [expr {$after - $before}]
+            if {$mode eq "watch"} {
+                $reader exec
+                assert_equal {} [$reader read]
+            } else {
+                assert_equal [list [list $key [list [list $id {f b}]]]] [$reader read]
+            }
+        }
+
+        set before [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+        set key stream:xreadgroup
+        set pending [$writer xpending $key grp]
+        assert_equal 1 [lindex $pending 0]
+        set id [lindex $pending 1]
+        assert_equal [list $id] [$writer xclaim $key grp next 0 $id JUSTID]
+        assert_equal [list $id] [lindex [$writer xautoclaim $key grp next 0 0 JUSTID] 1]
+        assert_equal 1 [$writer xack $key grp $id]
+        assert_equal 1 [llength [$writer xinfo groups $key]]
+        assert_equal 1 [$writer xgroup destroy $key grp]
+        assert_equal $before [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+        $reader close
+        $writer close
+    }
+}

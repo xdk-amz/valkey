@@ -562,7 +562,9 @@ static const char *fp_lane_commands[] = {
     "zscan",
     /* lists */
     "lpush", "rpush", "lpushx", "rpushx", "linsert", "lset", "lrem", "ltrim", "lpop", "rpop", "lmpop",
-    "lindex", "llen", "lrange", "lpos", "lmove", "rpoplpush", NULL};
+    "lindex", "llen", "lrange", "lpos", "lmove", "rpoplpush",
+    /* streams */
+    "xadd", "xrange", "xrevrange", "xlen", NULL};
 
 /* Command names of the parts: shared, so lanes running parts of one command at once never touch a
  * common refcount. Created by main with the lane commands. */

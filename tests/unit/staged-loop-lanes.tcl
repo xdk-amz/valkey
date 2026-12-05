@@ -656,6 +656,51 @@ start_server {tags {"staged-loop external:skip tls:skip"} overrides {io-threads 
         close $fd
         $rd close
     }
+    test {Write lanes: stream transactions and scripts execute on main} {
+        set c [valkey $host $port]
+        $c ping
+        set before [pwl_lane_entries r]
+        $c multi
+        $c xadd pwl:txn 1-0 f a
+        $c xrange pwl:txn - +
+        assert_equal [list 1-0 {{1-0 {f a}}}] [$c exec]
+        assert_equal [list 2-0 2] [$c eval {
+            return {redis.call('xadd', KEYS[1], '2-0', 'f', 'b'), redis.call('xlen', KEYS[1])}
+        } 1 pwl:txn]
+        assert_equal $before [pwl_lane_entries r]
+        $c close
+    }
+
+    test {Write lanes: stream notifications and tracking invalidations retain write order} {
+        set fd [pwl_fast_socket r $host $port]
+        set observer [valkey $host $port]
+        $observer hello 3
+        set channel __keyspace@0__:pwl:events
+        $observer subscribe $channel
+        r config set notify-keyspace-events Kt
+        set before [pwl_lane_entries r]
+        puts -nonewline $fd "[format_command XADD pwl:events 1-0 f a][format_command XADD pwl:events MAXLEN 1 2-0 f b]"
+        flush $fd
+        assert_equal {1-0 2-0} [pwl_read_replies $fd 2]
+        foreach event {xadd xadd xtrim} {
+            assert_equal [list message $channel $event] [$observer read]
+        }
+        assert_equal $before [pwl_lane_entries r]
+        r config set notify-keyspace-events ""
+        $observer unsubscribe $channel
+        $observer client tracking on
+        $observer xrange pwl:track1 - +
+        $observer xlen pwl:track2
+        puts -nonewline $fd "[format_command XADD pwl:track2 1-0 f b][format_command XADD pwl:track1 1-0 f a]"
+        flush $fd
+        assert_equal {1-0 1-0} [pwl_read_replies $fd 2]
+        assert_equal {invalidate pwl:track2} [$observer read]
+        assert_equal {invalidate pwl:track1} [$observer read]
+        assert_equal $before [pwl_lane_entries r]
+        $observer close
+        close $fd
+    }
+
 }
 
 start_server {tags {"staged-loop repl external:skip tls:skip"} overrides {io-threads 5 keyspace-shard-bits 10 io-threads-parallel-writes-min 1 enable-debug-command yes}} {
@@ -1014,5 +1059,107 @@ start_cluster 1 1 {tags {"staged-loop cluster external:skip tls:skip"} overrides
         assert_match {-CROSSSLOT*} [lindex $got 1]
         assert_equal 1 [lindex $got 2]
         close $fd
+    }
+}
+
+foreach {lanes aof} {no yes yes yes yes no} {
+    start_server [list tags {staged-loop stream needs:debug needs:repl external:skip tls:skip} overrides [list \
+        io-threads 4 keyspace-shard-bits 10 io-threads-parallel-writes $lanes io-threads-parallel-writes-min 1 \
+        stream-node-max-entries 1 appendonly $aof repl-ping-replica-period 3600]] {
+        set primary [srv 0 client]
+        set host [srv 0 host]
+        set port [srv 0 port]
+        $primary client setname stream-control
+        $primary select 0
+        $primary config set notify-keyspace-events ""
+        start_server {overrides {io-threads 3 keyspace-shard-bits 10 stream-node-max-entries 100}} {
+            test "XADD propagation preserves explicit IDs and realized trims (lanes $lanes, AOF $aof)" {
+                set replica [srv 0 client]
+                $replica config set notify-keyspace-events ""
+                $replica replicaof $host $port
+                wait_for_sync $replica
+                wait_replica_online $primary
+                set tap [attach_to_replication_stream_on_connection -1]
+                set fd [pwl_fast_socket $primary $host $port]
+                set before [pwl_lane_entries $primary]
+
+                # Seed each key ahead of the clock so even '*' has the same reply and wire
+                # representation in every mode. A one-entry node makes LIMIT 1 observable.
+                set ms 9000000000000
+                set requests ""
+                set frames ""
+                set ids {}
+                for {set seq 0} {$seq < 6} {incr seq} {
+                    switch $seq {
+                        0 {set opts {}; set exact {}; set id $ms-0}
+                        1 {set opts {}; set exact {}; set id *}
+                        2 {set opts {MAXLEN ~ 1 LIMIT 1 LIMIT 1}; set exact {MAXLEN = 2}; set id $ms-*}
+                        3 {set opts [list MINID ~ $ms-3 LIMIT 1]; set exact [list MINID = $ms-2]; set id *}
+                        4 {set opts {MAXLEN = 2}; set exact $opts; set id *}
+                        5 {set opts [list MINID = $ms-5]; set exact $opts; set id *}
+                    }
+                    for {set k 0} {$k < 8} {incr k} {
+                        append requests [format_command XADD stream:$k {*}$opts $id LIMIT $seq]
+                        append frames [format_command XADD stream:$k {*}$exact $ms-$seq LIMIT $seq]
+                        lappend ids $ms-$seq
+                    }
+                }
+                puts -nonewline $fd $requests
+                flush $fd
+                assert_equal $ids [pwl_read_replies $fd [llength $ids]]
+                close $fd
+                assert_equal [expr {$lanes eq "yes" ? [llength $ids] : 0}] \
+                    [expr {[pwl_lane_entries $primary] - $before}]
+
+                assert_equal {select 0} [read_from_replication_stream $tap]
+                fconfigure $tap -blocking 0
+                set actual ""
+                wait_for_condition 100 20 {
+                    [string length [append actual [read $tap]]] >= [string length $frames]
+                } else {
+                    fail "Incomplete replication stream: [string length $actual] bytes"
+                }
+                assert_equal $frames $actual
+                close_replication_stream $tap
+                wait_for_ofs_sync $primary $replica
+                set digest [$primary debug digest]
+                assert_equal $digest [$replica debug digest]
+                for {set k 0} {$k < 8} {incr k} {
+                    assert_equal [list [list $ms-5 {LIMIT 5}]] [$primary xrange stream:$k - +]
+                }
+                if {$aof eq "yes"} {
+                    set fp [open [get_last_incr_aof_path $primary] rb]
+                    set bytes [read $fp]
+                    close $fp
+                    assert_equal "[format_command SELECT 0]$frames" $bytes
+                    $primary config set stream-node-max-entries 100
+                    $primary debug loadaof
+                    assert_equal $digest [$primary debug digest]
+                } else {
+                    # With just the backlog left, the lane must still rewrite generated IDs.
+                    set syncs [s -1 sync_partial_ok]
+                    set pid [srv 0 pid]
+                    pause_process $pid
+                    try {
+                        assert_equal 1 [$primary client kill type replica]
+                        set fd [pwl_fast_socket $primary $host $port]
+                        set before [pwl_lane_entries $primary]
+                        puts -nonewline $fd [format_command XADD offline MAXLEN ~ 1 * f v]
+                        flush $fd
+                        set generated [pwl_read_reply $fd]
+                        close $fd
+                        assert_equal 1 [expr {[pwl_lane_entries $primary] - $before}]
+                    } finally {
+                        resume_process $pid
+                    }
+                    wait_replica_online $primary
+                    assert_equal [expr {$syncs + 1}] [s -1 sync_partial_ok]
+                    wait_for_ofs_sync $primary $replica
+                    $replica select 0
+                    assert_equal [list [list $generated {f v}]] [$replica xrange offline - +]
+                    assert_equal [$primary debug digest] [$replica debug digest]
+                }
+            }
+        }
     }
 }

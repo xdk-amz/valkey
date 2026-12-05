@@ -2241,3 +2241,64 @@ start_server {tags {"stream"}} {
         assert_match "*wrong number of arguments for 'xinfo|help' command" $e
     }
 }
+
+start_server {
+    tags {stream external:skip}
+    overrides {keyspace-shard-bits 10 staged-main-lane yes io-threads-parallel-writes-min 1}
+} {
+    test {Stream range and length replies match the serial bytes across IO thread changes} {
+        r client setname stream-control
+        r config set notify-keyspace-events ""
+        r xadd entries 1-0 f "a\x00b\r\nc"
+        r xadd entries 1-1 f 42
+        r xadd entries 2-0 g last
+        r xadd empty MAXLEN 0 1-0 f v
+        r set other string
+
+        set commands {
+            {xrange entries - +} {xrevrange entries + -} {xlen entries}
+            {xrange entries (1-0 (2-0 COUNT 1} {xrevrange entries (2-0 (1-0 COUNT 1}
+            {xrange entries 1 1} {xrange entries 2 1} {xrevrange entries + - COUNT 0}
+            {xrange empty - +} {xrevrange empty + -} {xlen empty}
+            {xrange missing - +} {xrevrange missing + -} {xlen missing}
+            {xrange other - +} {xrevrange other + -} {xlen other}
+            {xadd missing NOMKSTREAM * f v} {xadd entries 1-0 f v} {xadd other * f v}
+            {ping}
+        }
+        set pipeline ""
+        foreach cmd $commands {append pipeline [format_command {*}$cmd]}
+        set rd [valkey_client]
+        # The staged event loop uses epoll. Other platforms keep the serial executor.
+        set have_lanes [expr {$::tcl_platform(os) eq "Linux"}]
+        foreach threads {1 2 8 32 2 1} {
+            r config set io-threads $threads
+            foreach resp {2 3} {
+                $rd write [format_command HELLO $resp]
+                $rd flush
+                $rd read
+                foreach lanes {no yes} {
+                    r config set io-threads-parallel-writes $lanes
+                    $rd ping
+                    set before [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+                    $rd write $pipeline
+                    $rd flush
+                    # Keep the RESP framing, including newlines inside bulk strings.
+                    set bytes ""
+                    while {[gets [$rd channel] line] >= 0 && $line ne "+PONG\r"} {
+                        append bytes $line "\n"
+                    }
+                    assert_equal "+PONG\r" $line
+                    set after [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+                    if {$lanes eq "no"} {
+                        set serial $bytes
+                    } else {
+                        assert_equal $serial $bytes
+                    }
+                    set expected [expr {$have_lanes && $threads > 1 && $lanes eq "yes" ? [llength $commands] : 0}]
+                    assert_equal $expected [expr {$after - $before}]
+                }
+            }
+        }
+        $rd close
+    }
+}
