@@ -15,6 +15,19 @@ start_server {tags {"modules"}} {
         r lrange log-key 0 -1
     } "{set mykey @log}"
 
+    test {Command Filter redirects just the marked SET in a pipeline} {
+        r del log-key
+        set batch [format_command SET filter-key before]
+        append batch [format_command SET filter-key @log] [format_command SET filter-key after]
+        r write $batch
+        r flush
+        assert_equal OK [r read]
+        assert_equal OK [r read]
+        assert_equal OK [r read]
+        assert_equal {{SET filter-key @log}} [r lrange log-key 0 -1]
+        assert_equal after [r get filter-key]
+    }
+
     test {Command Filter can call RedisModule_CommandFilterArgDelete} {
         r rpush mylist elem1 @delme elem2
         r lrange mylist 0 -1
