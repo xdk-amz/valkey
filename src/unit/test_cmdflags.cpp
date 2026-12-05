@@ -19,6 +19,9 @@ class CmdFlagsTest : public ::testing::Test {
     int saved_threads = server.io_threads_num;
     int saved_cluster = server.cluster_enabled;
     uint64_t saved_gen = server.commands_gen;
+    hashtableType *saved_type = hashtableGetType(server.commands);
+    hashtableType counting_type = commandSetType;
+    serverCommand module_cmd = {};
 
     static void SetUpTestSuite() {
         /* Populate once because each call allocates names and subcommand tables on shared static commands. */
@@ -35,6 +38,14 @@ class CmdFlagsTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        hashtableSetType(server.commands, saved_type);
+        if (module_cmd.current_name) {
+            void *entry;
+            if (hashtableFind(server.commands, module_cmd.current_name, &entry) && entry == &module_cmd) {
+                hashtableDelete(server.commands, module_cmd.current_name);
+            }
+            sdsfree(module_cmd.current_name);
+        }
         server.main_thread_id = saved_thread;
         server.io_threads_num = saved_threads;
         server.cluster_enabled = saved_cluster;
@@ -126,7 +137,6 @@ static uint64_t countCommandTableProbe(const void *key) {
 TEST_F(CmdFlagsTest, CachedGetIsLookedUpAgainAfterCommandRemoval) {
     serverCommand *get = lookupCommandByCString("get");
     ASSERT_NE(get, nullptr);
-    serverCommand module_cmd = {};
     module_cmd.flags = CMD_MODULE;
     module_cmd.current_name = sdsnew("test.unload");
     ASSERT_TRUE(hashtableAdd(server.commands, &module_cmd));
@@ -147,9 +157,8 @@ TEST_F(CmdFlagsTest, CachedGetIsLookedUpAgainAfterCommandRemoval) {
 
     /* GET keeps the same command pointer across unload. Count table probes to
      * distinguish a cache hit during preparation from a fresh lookup at dispatch. */
-    hashtableType counting_type = commandSetType;
     counting_type.hashFunction = countCommandTableProbe;
-    hashtableType *original_type = hashtableSetType(server.commands, &counting_type);
+    hashtableSetType(server.commands, &counting_type);
     command_table_probes = 0;
     prepareCommandQueue(&c);
     EXPECT_EQ(resolvePreparedCommand(&c), get);
@@ -165,10 +174,8 @@ TEST_F(CmdFlagsTest, CachedGetIsLookedUpAgainAfterCommandRemoval) {
     EXPECT_EQ(resolvePreparedCommand(&c), get);
     EXPECT_EQ(command_table_probes, 1);
     EXPECT_EQ(c.parsed_cmd_gen, commandsGeneration());
-    hashtableSetType(server.commands, original_type);
 
     decrRefCount(first[0]);
     decrRefCount(repeat[0]);
     decrRefCount(key);
-    sdsfree(module_cmd.current_name);
 }

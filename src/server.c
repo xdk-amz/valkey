@@ -5005,8 +5005,8 @@ static inline void prepareCommandQueueWithCache(client *c, commandNameCache *cac
 
 /* Prepare all parsed commands in the client's queue. See prepareCommand(). */
 void prepareCommandQueue(client *c) {
-    /* The lookup measurements cover standalone pipelines. Keep ordinary lookup
-     * in cluster mode, where preparation also calculates slots. */
+    /* Measurements cover standalone pipelines with one I/O thread. Limit the
+     * cache to that configuration and keep ordinary lookup in cluster mode. */
     if (c->cmd_queue.off < c->cmd_queue.len && server.io_threads_num == 1 && !server.cluster_enabled &&
         onServerMainThread()) {
         /* Main cannot change the command table during preparation. Execution still
@@ -5047,8 +5047,8 @@ void unprepareCommand(client *c) {
 }
 
 /* An earlier command in the pipeline, or main after an IO thread did the
- * lookup, may have unloaded a module. Resolve against the live table before
- * using a command prepared at the older generation. */
+ * lookup, may have unloaded a module. The serverCommand from the older
+ * generation may already have been freed. Look up the name again in the live table. */
 struct serverCommand *resolvePreparedCommand(client *c) {
     if (parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
         unprepareCommand(c);
