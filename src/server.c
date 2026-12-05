@@ -4091,7 +4091,10 @@ static int shouldPropagate(int target) {
  * this check.
  * Background iterators see writes even without AOF or a replication backlog.
  * Keep the rewrite for internal and nested calls, and when module callbacks
- * could enable a target before alsoPropagate() runs. */
+ * could enable a target before alsoPropagate() runs.
+ * While lanes run, the sink check must stay equivalent to
+ * fpPropMode() != FP_PROP_NONE. If a lane propagates XADD * without the
+ * rewrite, the backlog or AOF gets the literal * instead of the generated ID. */
 bool commandNeedsPropagationRewrite(client *c) {
     return shouldPropagate(PROPAGATE_AOF | PROPAGATE_REPL) || bgIteration_iterationActive() || moduleObservesWrites() ||
            ectx->execution_nesting != 1 || c->flag.fake || mustObeyClient(c);

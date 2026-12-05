@@ -563,7 +563,10 @@ static const char *fp_lane_commands[] = {
     /* lists */
     "lpush", "rpush", "lpushx", "rpushx", "linsert", "lset", "lrem", "ltrim", "lpop", "rpop", "lmpop",
     "lindex", "llen", "lrange", "lpos", "lmove", "rpoplpush",
-    /* streams */
+    /* streams: fastpathStagedPrepareLanes() snapshots fp_check_blocked, including
+     * BLOCKED_STREAM. fpCommandAllowed() excludes blocking commands, so no blocking key
+     * can be added through the end of the write phase. A stream with a blocked reader
+     * always goes to main, so XADD can safely call signalKeyAsReady() on a lane. */
     "xadd", "xrange", "xrevrange", "xlen", NULL};
 
 /* Command names of the parts: shared, so lanes running parts of one command at once never touch a
@@ -2260,6 +2263,9 @@ static void fpLaneCall(fpLane *L, client *c) {
 }
 
 
+/* While lanes run, fpPropMode() != FP_PROP_NONE must stay equivalent to the sink check
+ * in commandNeedsPropagationRewrite(). If a lane propagates XADD * without the rewrite,
+ * the backlog or AOF gets the literal * instead of the generated ID. */
 static int fpPropMode(void) {
     if (server.aof_state != AOF_OFF || clusterIsAnySlotExporting()) return FP_PROP_OPS;
     if (server.primary_host || (!server.repl_backlog && !listLength(server.replicas))) return FP_PROP_NONE;
