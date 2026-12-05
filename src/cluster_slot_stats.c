@@ -48,7 +48,12 @@ static uint64_t getSlotStat(int slot, slotStatType stat_type) {
     uint64_t slot_stat = 0;
     switch (stat_type) {
     case KEY_COUNT: slot_stat = countKeysInSlot(slot); break;
-    case CPU_USEC: slot_stat = server.cluster->slot_stats[slot].cpu_usec; break;
+    case CPU_USEC: {
+        /* Round up the slot total once so even a single sub-microsecond command is visible. */
+        uint64_t ns = server.cluster->slot_stats[slot].cpu_nsec;
+        slot_stat = ns / 1000 + (ns % 1000 != 0);
+        break;
+    }
     case NETWORK_BYTES_IN: slot_stat = server.cluster->slot_stats[slot].network_bytes_in; break;
     case NETWORK_BYTES_OUT: slot_stat = server.cluster->slot_stats[slot].network_bytes_out; break;
     case SLOT_STAT_COUNT:
@@ -106,7 +111,7 @@ static void addReplySlotStat(client *c, int slot) {
      * and are aggregated and returned based on its server config. */
     if (server.cluster_slot_stats_enabled) {
         addReplyBulkCString(c, "cpu-usec");
-        addReplyLongLong(c, server.cluster->slot_stats[slot].cpu_usec);
+        addReplyLongLong(c, getSlotStat(slot, CPU_USEC));
         addReplyBulkCString(c, "network-bytes-in");
         addReplyLongLong(c, server.cluster->slot_stats[slot].network_bytes_in);
         addReplyBulkCString(c, "network-bytes-out");
@@ -221,11 +226,15 @@ static int canAddCpuDuration(client *c) {
              c->realcmd->flags & CMD_BLOCKING)); /* 2) If command is nested, it must be due to unblocking. */
 }
 
-void clusterSlotStatsAddCpuDuration(client *c, ustime_t duration) {
+void clusterSlotStatsAddCpuDurationNs(client *c, uint64_t duration_ns) {
     if (!canAddCpuDuration(c)) return;
 
     serverAssert(c->slot >= 0 && c->slot < CLUSTER_SLOTS);
-    server.cluster->slot_stats[c->slot].cpu_usec += duration;
+    server.cluster->slot_stats[c->slot].cpu_nsec += duration_ns;
+}
+
+void clusterSlotStatsAddCpuDuration(client *c, ustime_t duration) {
+    clusterSlotStatsAddCpuDurationNs(c, (uint64_t)duration * 1000);
 }
 
 /* For work done outside a client command, such as a replicated write applied on a lane. The caller
@@ -233,7 +242,7 @@ void clusterSlotStatsAddCpuDuration(client *c, ustime_t duration) {
 void clusterSlotStatsAddCpuDurationForSlot(int slot, ustime_t duration) {
     if (!clusterSlotStatsEnabled(slot)) return;
     serverAssert(slot >= 0 && slot < CLUSTER_SLOTS);
-    server.cluster->slot_stats[slot].cpu_usec += duration;
+    server.cluster->slot_stats[slot].cpu_nsec += (uint64_t)duration * 1000;
 }
 
 static int canAddNetworkBytesIn(client *c) {

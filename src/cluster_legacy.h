@@ -517,7 +517,7 @@ struct _clusterNode {
 
 /* Struct used for storing slot statistics. */
 typedef struct slotStat {
-    uint64_t cpu_usec;
+    uint64_t cpu_nsec;
     uint64_t network_bytes_in;
     uint64_t network_bytes_out;
 } slotStat;

@@ -1128,6 +1128,10 @@ foreach {lanes aof} {no yes yes yes yes no} {
                     assert_equal [list [list $ms-5 {LIMIT 5}]] [$primary xrange stream:$k - +]
                 }
                 if {$aof eq "yes"} {
+                    # everysec can postpone a write while a background fsync is in progress.
+                    wait_for_condition 50 100 {[s -1 aof_buffer_length] == 0} else {
+                        fail "Primary did not flush the XADD pipeline to the AOF"
+                    }
                     set fp [open [get_last_incr_aof_path $primary] rb]
                     set bytes [read $fp]
                     close $fp
