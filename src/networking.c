@@ -2254,17 +2254,28 @@ void freeClientOriginalArgv(client *c) {
 }
 
 void freeClientArgv(client *c) {
+    int j = 0;
     if ((c->flag.argv_borrowed || c->flag.executor) && !c->original_argv) {
         goto clear;
     }
 
-    /* If original_argv exists, 'c->argv' was allocated by the main thread,
-     * so it's more efficient to free it directly here rather than offloading to IO threads */
-    if (c->original_argv || tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_ERR) {
-        /* Shared arguments decrement here; terminal frees use the configured off-main path. */
-        for (int j = 0; j < c->argc; j++) freeValueNeverOnMain(NULL, c->argv[j], -1);
-        if (tryOffloadFreePtrToIOThreads(c->argv) == C_ERR) zfree(c->argv);
+    if (server.io_threads_num == 1 && server.active_io_threads_num == 1 && !c->original_argv &&
+        c->io_read_state == CLIENT_IDLE && c->io_write_state == CLIENT_IDLE && !c->flag.fake &&
+        !c->flag.partitioned && !c->flag.fastpath && !c->flag.forkless_managed &&
+        getClientType(c) == CLIENT_TYPE_NORMAL && inMainThread()) {
+        /* Parsed arguments are strings. If a command supplied a different type,
+         * resume the normal disposal policy at the first unconsumed slot. */
+        for (; j < c->argc && c->argv[j]->type == OBJ_STRING; j++) decrRefCount(c->argv[j]);
+        if (j == c->argc) {
+            zfree(c->argv);
+            goto clear;
+        }
+    } else if (!c->original_argv && tryOffloadFreeArgvToIOThreads(c, c->argc, c->argv) == C_OK) {
+        goto clear;
     }
+
+    for (; j < c->argc; j++) freeValueNeverOnMain(NULL, c->argv[j], -1);
+    if (tryOffloadFreePtrToIOThreads(c->argv) == C_ERR) zfree(c->argv);
 clear:
     c->argc = 0;
     c->cmd = NULL;

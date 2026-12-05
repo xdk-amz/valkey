@@ -33,6 +33,34 @@ proc mkbig {nbytes} {
     return [string range $s 0 [expr {$nbytes - 1}]]
 }
 
+start_server {tags {"reply-offload external:skip logreqres:skip"} overrides {
+    io-threads 1 avoid-copy-reply-mode static min-string-size-avoid-copy-reply 1
+    min-string-size-avoid-copy-reply-threaded 1
+}} {
+    test {Pipelined shared and argument-backed replies survive argv release in RESP2 and RESP3} {
+        set value "[mkbig 65536]\x00\r\n"
+        foreach threads {1 8} {
+            r config set io-threads $threads
+            foreach proto {2 3} {
+                set rd [valkey_deferring_client]
+                $rd client setname reply-lifetime
+                $rd read
+                $rd write [format_command hello $proto]
+                $rd flush
+                $rd read
+                set before [s reply_copy_avoided]
+                set nil [expr {$proto == 2 ? "\$-1\r\n" : "_\r\n"}]
+                set expected "+PONG\r\n\$[string length $value]\r\n$value\r\n${nil}+OK\r\n"
+                $rd write "[format_command ping][format_command echo $value][format_command get absent][format_command quit]"
+                $rd flush
+                assert_equal $expected [$rd rawread]
+                $rd close
+                assert_morethan [s reply_copy_avoided] $before
+            }
+        }
+    }
+}
+
 start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} overrides {io-threads 3 enable-debug-command yes save ""}} {
     assert_equal {io-threads 3} [r config get io-threads]
 

@@ -128,3 +128,46 @@ start_server {tags {"querybuf slow"}} {
     }
 
 }
+
+start_server {tags {"querybuf external:skip"} overrides {io-threads 1}} {
+    test "Pipelined ten-key MSET and MGET release their arguments across I/O thread changes" {
+        set pairs {}
+        set keys {}
+        set values {}
+        for {set i 0} {$i < 10} {incr i} {
+            set key "key{argv}$i"
+            set value "$i[string repeat v 128]"
+            lappend pairs $key $value
+            lappend keys $key
+            lappend values $value
+        }
+        set batch [string repeat "[format_command mset {*}$pairs][format_command mget {*}$keys]" 16]
+        set rd [valkey_deferring_client]
+        $rd client setname argv-release
+        $rd read
+        foreach threads {1 2 8 32 8 2 1} {
+            $rd write "[format_command config set io-threads $threads]$batch"
+            $rd flush
+            assert_equal OK [$rd read]
+            for {set i 0} {$i < 16} {incr i} {
+                assert_equal OK [$rd read]
+                assert_equal $values [$rd read]
+            }
+            set baseline [s used_memory]
+            for {set round 0} {$round < 64} {incr round} {
+                $rd write $batch
+                $rd flush
+                for {set i 0} {$i < 16} {incr i} {
+                    assert_equal OK [$rd read]
+                    assert_equal $values [$rd read]
+                }
+            }
+            # Allow transient query/reply buffers and queued frees to drain.
+            wait_for_condition 100 50 {[s used_memory] < $baseline + 131072} else {
+                fail "Memory grew from $baseline to [s used_memory] with $threads I/O threads"
+            }
+        }
+        $rd close
+        assert_equal PONG [r ping]
+    }
+}

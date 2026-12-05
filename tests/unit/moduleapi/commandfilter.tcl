@@ -1,5 +1,17 @@
 set testmodule [file normalize tests/modules/commandfilter.so]
 
+start_server {tags {"modules external:skip"} overrides {io-threads 1}} {
+    test {A filter can retain a binary request argument after its client closes} {
+        r module load $testmodule log-key 0
+        set value [string repeat "held\x00\r\n" 100]
+        set rd [valkey_client]
+        assert_equal 0 [$rd sismember @retain $value]
+        $rd close
+        assert_equal $value [r commandfilter.retained]
+        r module unload commandfilter
+    }
+}
+
 start_server {tags {"modules"}} {
     r module load $testmodule log-key 0
 

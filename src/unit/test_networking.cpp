@@ -340,6 +340,65 @@ TEST_F(NetworkingTest, TestPostWriteToReplica) {
     zfree(c);
 }
 
+TEST_F(NetworkingTest, FreeClientArgvOnMain) {
+    int configured = server.io_threads_num;
+    int active = server.active_io_threads_num;
+    server.io_threads_num = server.active_io_threads_num = 1;
+    client c = {};
+    struct serverCommand cmd = {};
+    robj *retained = createStringObject("held", 4);
+    robj *shared_arg = makeObjectShared(createStringObject("shared", 6));
+    robj *borrowed[] = {shared_arg, retained};
+    size_t baseline = zmalloc_used_memory();
+
+    for (int i = 0; i < 3; i++) {
+        if (i == 0) {
+            c.argc = 3;
+            c.argv = (robj **)zmalloc(c.argc * sizeof(*c.argv));
+            c.argv[0] = createStringObject("sole", 4);
+            c.argv[1] = shared_arg;
+            c.argv[2] = retained;
+            incrRefCount(retained);
+        } else if (i == 1) {
+            /* The same string is held by slots on either side of the fallback. */
+            c.argc = 3;
+            c.argv = (robj **)zmalloc(c.argc * sizeof(*c.argv));
+            c.argv[0] = retained;
+            c.argv[1] = createSetObject();
+            c.argv[2] = retained;
+            incrRefCount(retained);
+            incrRefCount(retained);
+        } else {
+            c.flag.argv_borrowed = 1;
+            c.argc = 2;
+            c.argv = borrowed;
+        }
+        c.cmd = c.parsed_cmd = &cmd;
+        c.argv_len = c.argc;
+        c.argv_len_sum = 10;
+        freeClientArgv(&c);
+
+        EXPECT_EQ(c.argv, nullptr);
+        EXPECT_EQ(c.argc, 0);
+        EXPECT_EQ(c.argv_len, 0);
+        EXPECT_EQ(c.argv_len_sum, 0u);
+        EXPECT_EQ(c.cmd, nullptr);
+        EXPECT_EQ(c.parsed_cmd, nullptr);
+        EXPECT_EQ(retained->refcount, 1u);
+        EXPECT_STREQ((char *)objectGetVal(retained), "held");
+        EXPECT_EQ(shared_arg->refcount, (unsigned)OBJ_SHARED_REFCOUNT);
+        EXPECT_STREQ((char *)objectGetVal(shared_arg), "shared");
+        EXPECT_EQ(zmalloc_used_memory(), baseline);
+    }
+    EXPECT_EQ(borrowed[0], shared_arg);
+    EXPECT_EQ(borrowed[1], retained);
+    shared_arg->refcount = 1;
+    decrRefCount(shared_arg);
+    decrRefCount(retained);
+    server.io_threads_num = configured;
+    server.active_io_threads_num = active;
+}
+
 TEST_F(NetworkingTest, TestBackupAndUpdateClientArgv) {
     client *c = (client *)(zmalloc(sizeof(client)));
     /* Test 1: Initial backup of arguments */
