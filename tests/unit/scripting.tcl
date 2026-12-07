@@ -2816,8 +2816,16 @@ start_server {tags {"scripting"}} {
 start_server {tags {"scripting"}} {
     test {Nested script calls restore the client after a command error} {
         set id [r client id]
+        set observer [valkey_client]
         r config resetstat
+
+        # Sample from another connection so only EVAL and its nested commands count.
+        set before [get_field_in_client_list $id [$observer client list id $id] tot-cmds]
         assert_equal OK [r eval {return redis.call('set', KEYS[1], 'first')} 1 scriptkey]
+        set after [get_field_in_client_list $id [$observer client list id $id] tot-cmds]
+        assert_equal 2 [expr {$after - $before}]
+
+        set before [get_field_in_client_list $id [$observer client list id $id] tot-cmds]
         assert_error {WRONGTYPE*} {
             r eval {
                 redis.call('set', KEYS[1], 'second')
@@ -2825,6 +2833,9 @@ start_server {tags {"scripting"}} {
                 redis.call('del', KEYS[1])
             } 1 scriptkey
         }
+        set after [get_field_in_client_list $id [$observer client list id $id] tot-cmds]
+        $observer close
+        assert_equal 3 [expr {$after - $before}]
         assert_equal $id [r client id]
         assert_equal second [r get scriptkey]
         assert_match {calls=2,*failed_calls=1*} [cmdrstat eval r]
