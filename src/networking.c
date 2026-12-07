@@ -4320,6 +4320,11 @@ static inline size_t parseShortBulkLength(const char *header, size_t available, 
     return 0;
 }
 
+/* Unit-test access to the decoder's hit/miss result before scalar fallback. */
+size_t testOnlyParseShortBulkLength(const char *header, size_t available, long long *length) {
+    return parseShortBulkLength(header, available, length);
+}
+
 /* Incremental parsing of a command in the client's query buffer.
  *
  * Parser state related to the input buffer are per client and stored in the

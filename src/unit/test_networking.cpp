@@ -80,6 +80,7 @@ void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *repl
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata);
 void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcnt, size_t totlen, size_t totwritten);
 void testOnlyTrimReplyUnusedTailSpace(client *c);
+size_t testOnlyParseShortBulkLength(const char *header, size_t available, long long *length);
 void parseMultibulkBuffer(client *c);
 /* Non-static engine function exercised directly by the deferred-reply tests. */
 void setDeferredReply(client *c, void *node, const char *s, size_t length);
@@ -117,6 +118,12 @@ static void checkBulkHeaderPrefixes(const char *header, size_t len) {
                 consumed = cr - header + 2;
             }
         }
+        /* A scalar success includes three-digit lengths, which the short decoder declines. */
+        size_t digits = consumed && length < 100 ? consumed - 3 : 0;
+        long long decoded = LLONG_MIN;
+        EXPECT_EQ(digits, testOnlyParseShortBulkLength(header, n, &decoded));
+        EXPECT_EQ(digits ? length : LLONG_MIN, decoded);
+
         client c = {};
         c.querybuf = sdscatlen(sdsnew("*1\r\n"), header, n);
         c.read_flags = READ_FLAGS_REPLICATED;
@@ -137,8 +144,9 @@ TEST_F(NetworkingTest, ShortBulkHeadersMatchGeneralScanner) {
         int n = snprintf(header, sizeof(header), "$%d\r\n", length);
         checkBulkHeaderPrefixes(header, n);
     }
-    /* Include non-ASCII bytes and embedded CR/LF in the marker and both digits. */
-    for (int pos = 0; pos < 3; pos++) {
+    /* Include signs, leading zeros, non-ASCII bytes and malformed terminators. */
+    checkBulkHeaderPrefixes("$-1\r\n", 5);
+    for (int pos = 0; pos < 5; pos++) {
         for (int byte = 0; byte <= UCHAR_MAX; byte++) {
             memcpy(header, "$13\r\n", 5);
             header[pos] = (char)byte;

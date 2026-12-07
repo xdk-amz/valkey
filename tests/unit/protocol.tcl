@@ -425,8 +425,14 @@ start_server {tags {"regression"}} {
     }
 }
 
+source tests/support/replication-fragments.tcl
+
 start_server {tags {protocol repl external:skip}} {
+start_server {} {
     test {Fragmented bulk headers and payload terminators preserve command boundaries} {
+        set replica [srv -1 client]
+        set upstream [attach_to_replica $replica]
+        set offset [status $replica slave_repl_offset]
         set stream [attach_to_replication_stream]
         set rd [valkey_client]
         set id [$rd client id]
@@ -444,6 +450,10 @@ start_server {tags {protocol repl external:skip}} {
                     if {$cut > $headerlen && $cut < $headerlen + $len} continue
                     set base [s master_repl_offset]
                     set part "$prefix$head[string range $body 0 $cut-1]"
+                    set end [expr {$offset + [string length $prefix] + [string length $cmd]}]
+                    set first [expr {$cut == [string length $body] ? $end : $offset + [string length $prefix]}]
+                    set context "length $len, cut $cut, predecessor bytes [string length $prefix]"
+                    send_replication_fragment $replica $upstream $part offset $first $context
                     $rd write $part
                     $rd flush
                     incr received [string length $part]
@@ -455,6 +465,7 @@ start_server {tags {protocol repl external:skip}} {
                     if {$cut < [string length $body]} {
                         assert_equal $applied [s master_repl_offset]
                         set rest [string range $body $cut end]
+                        send_replication_fragment $replica $upstream $rest offset $end $context
                         $rd write $rest
                         $rd flush
                         incr received [string length $rest]
@@ -468,7 +479,7 @@ start_server {tags {protocol repl external:skip}} {
         $rd close
         close_replication_stream $stream
     }
-}
+}}
 
 start_server {tags {protocol auth external:skip} overrides {requirepass secret proto-max-bulk-len 1mb}} {
     test {Raw bulk header errors retain precedence, reply order and connection close} {
@@ -492,7 +503,8 @@ start_server {tags {protocol auth external:skip} overrides {requirepass secret p
                 $rd write "$prefix*1\r\n$header"
                 $rd flush
                 # Reading up to EOF also checks that the protocol error closes the socket.
-                assert_equal "$reply-ERR Protocol error: $error\r\n" [$rd rawread]
+                set context "header [string map {\r {\r} \n {\n}} $header], authenticated $authenticated"
+                assert_equal "$reply-ERR Protocol error: $error\r\n" [read_wire_bytes [$rd channel] -1 $context]
                 $rd close
             }
 
