@@ -212,9 +212,9 @@ make-prerequisites:
 	cd .. && $(MAKE) .make-prerequisites
 
 # Count same-translation-unit calls to prepareClientToWrite in networking gtests.
-# Link this object ahead of the ordinary server archive.
-networking_instrumented.o: $(VALKEY_SERVER_LIB)
-	cd .. && $(CC) $(PREV_FINAL_CFLAGS) -Og -fno-lto -finstrument-functions -c networking.c -o unit/$@
+# Use the server's flags after the archive build has initialized its settings.
+networking_instrumented.o: $(VALKEY_SERVER_LIB) networking.mk
+	$(MAKE) -C .. -f Makefile -f unit/networking.mk unit/$@
 
 # Read MALLOC / USE_JEMALLOC setting from parent Makefile
 JEMALLOC_CFLAGS := -DUSE_JEMALLOC -isystem../../deps/jemalloc/include
