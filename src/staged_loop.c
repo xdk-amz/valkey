@@ -631,10 +631,12 @@ static void stagedReconcile(aeEventLoop *el) {
  * accumulated, bounded like aeProcessEvents), the post-sleep hook. */
 static void collectFDs(aeEventLoop *el) {
     uint64_t t0 = stagedNowNs();
-    if (el->beforesleep) {
+    aeBeforeSleepProc *beforesleep = el->beforesleep;
+    monotime before_sleep_us = 0;
+    if (beforesleep) {
         monotime bs = getMonotonicUs();
-        el->beforesleep(el);
-        cronStatsRecord(CRON_JOB_SL_BEFORE_SLEEP, getMonotonicUs() - bs);
+        beforesleep(el);
+        before_sleep_us = getMonotonicUs() - bs;
     }
     uint64_t t1 = stagedNowNs();
     /* Write jobs queued by the pre-sleep hook run in the next phase; do not sleep on them. */
@@ -647,7 +649,7 @@ static void collectFDs(aeEventLoop *el) {
     if (fsync_cap >= 0 && (timeout < 0 || fsync_cap < timeout)) timeout = fsync_cap;
     monotime pl = getMonotonicUs();
     int n = pollerGetNextBatch(sl_poller, timeout);
-    cronStatsRecord(CRON_JOB_SL_POLL, getMonotonicUs() - pl); /* includes sleep when idle */
+    monotime poll_us = getMonotonicUs() - pl; /* includes sleep when idle */
     if (n < 0) {
         serverLog(LL_WARNING, "Staged event loop: poll failed: %s", strerror(errno));
         n = 0;
@@ -656,6 +658,10 @@ static void collectFDs(aeEventLoop *el) {
     if (el->aftersleep) el->aftersleep(el, n);
     sl_main_ns[SL_T_BEFORESLEEP] += (t1 - t0) + (stagedNowNs() - t2);
     sl_main_ns[SL_T_POLL] += t2 - t1;
+    /* A module thread can read or reset cronstats while main polls without the GIL.
+     * Publish both samples after the sleep hook reacquires it. */
+    if (beforesleep) cronStatsRecord(CRON_JOB_SL_BEFORE_SLEEP, before_sleep_us);
+    cronStatsRecord(CRON_JOB_SL_POLL, poll_us);
 }
 
 /* Main, at the start of a read phase: hand the waiting read to whichever worker drains first, which

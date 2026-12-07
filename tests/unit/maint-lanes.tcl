@@ -124,7 +124,16 @@ proc check_cron_histograms {info reset} {
     if {$reset} { assert_equal 0 $total } else { assert_morethan $total 0 }
 }
 
-start_server {tags {"maint external:skip tls:skip"} overrides {io-threads 1}} {
+proc wait_for_cronstats_workers {threads} {
+    wait_for_condition 500 20 {
+        [getInfoProperty [set state [r info server]] io_threads_running] == $threads - 1 &&
+        [getInfoProperty $state io_threads_retiring] == 0
+    } else {
+        fail "Workers did not settle at io-threads $threads: $state"
+    }
+}
+
+start_server {tags {"maint external:skip tls:skip"} overrides {io-threads 1 io-threads-epoll-thread no}} {
     test "Cron histograms account for every call across live thread resizing and reset" {
         set rd [valkey_deferring_client]
         foreach threads {1 2 8 32 8 2 1} {
@@ -134,6 +143,7 @@ start_server {tags {"maint external:skip tls:skip"} overrides {io-threads 1}} {
             assert_equal OK [$rd read]
             assert_equal OK [$rd read]
             assert_equal $threads [$rd read]
+            wait_for_cronstats_workers $threads
             check_cron_histograms [r info cronstats] 0
 
             # Read in the same transaction, before another turn can record a sample.
@@ -145,5 +155,27 @@ start_server {tags {"maint external:skip tls:skip"} overrides {io-threads 1}} {
             check_cron_histograms $info 1
         }
         $rd close
+    }
+}
+
+start_server {tags {"maint modules external:skip tls:skip"} overrides {io-threads 2 io-threads-epoll-thread no}} {
+    test "A module thread reads cleared cronstats while main completes a staged poll" {
+        r module load [file normalize tests/modules/blockedclient.so]
+        r module load [file normalize tests/modules/infotest.so]
+        set empty "calls=0,usec=0,max_usec=0,hist=0[string repeat /0 24]"
+        foreach threads {2 1} {
+            r config set io-threads $threads
+            wait_for_cronstats_workers $threads
+            r config resetstat
+            r ping
+            set poll [r info.gets cronstats cron_sl_poll]
+            assert {[regexp {^calls=(\d+),} $poll -> calls]}
+            assert_equal [expr {$threads > 1 && [s multiplexing_api] eq "epoll"}] [expr {$calls > 0}]
+            foreach field {cron_sl_poll cron_sl_before_sleep} {
+                # The module keeps the GIL between RESETSTAT and GetServerInfo.
+                set row [r do_bg_rm_call info.get_after_reset cronstats $field]
+                assert_equal $empty $row $field
+            }
+        }
     }
 }

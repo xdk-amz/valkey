@@ -83,6 +83,20 @@ int info_gets(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return info_get(ctx, argv, argc, 's');
 }
 
+/* Reset and read within the caller's single acquisition of the module GIL. */
+int info_get_after_reset(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "CONFIG", "c", "RESETSTAT");
+    if (!reply) return ValkeyModule_ReplyWithError(ctx, "RESETSTAT failed");
+    if (ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_ERROR) {
+        ValkeyModule_ReplyWithCallReply(ctx, reply);
+        ValkeyModule_FreeCallReply(reply);
+        return VALKEYMODULE_OK;
+    }
+    ValkeyModule_FreeCallReply(reply);
+    return info_gets(ctx, argv, argc);
+}
+
 int info_getc(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return info_get(ctx, argv, argc, 'c');
 }
@@ -153,6 +167,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_RegisterInfoFunc(ctx, InfoFunc) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx,"info.gets", info_gets,"",0,0,0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "info.get_after_reset", info_get_after_reset, "admin deny-script", 0, 0, 0) ==
+        VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"info.getc", info_getc,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

@@ -75,7 +75,7 @@ typedef enum {
 } cronJob;
 
 /* Record one invocation of job of duration us microseconds. Lock-free, no
- * allocation; safe to call only from the main thread. */
+ * allocation; call from main with the module GIL held when modules are loaded. */
 void cronStatsRecord(int job, uint64_t us);
 
 /* Record one invocation measured in per-thread CPU time (us). Separate from the

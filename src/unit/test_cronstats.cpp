@@ -72,11 +72,12 @@ TEST(CronStatsTest, WallSamplesMatchAllHistogramBuckets) {
     expectedStats stats[CRON_JOB_COUNT] = {};
     cronStatsReset();
     recordWall(stats, CRON_JOB_BS_BLOCKED, 0);
+    expectSection(stats);
     recordWall(stats, CRON_JOB_BS_BLOCKED, 1);
     expectSection(stats); /* One microsecond can set the maximum. */
     for (int b = 1; b < CRON_STATS_HIST_BUCKETS; b++) {
         uint64_t edge = UINT64_C(1) << b;
-        recordWall(stats, CRON_JOB_BS_BLOCKED, edge);
+        for (int i = 0; i < b; i++) recordWall(stats, CRON_JOB_BS_BLOCKED, edge);
         recordWall(stats, CRON_JOB_BS_BLOCKED, 2 * edge - 1);
     }
     recordWall(stats, CRON_JOB_BS_BLOCKED, UINT64_MAX);
