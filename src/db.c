@@ -259,7 +259,26 @@ static int keyspaceShard(sds key) {
         len -= 8;
     }
     uint64_t w = 0;
+#if (BYTE_ORDER == LITTLE_ENDIAN)
+    if (len != 0) {
+        if (s != (const unsigned char *)key) {
+            /* The last eight bytes overlap the prefix. Shift those prefix bytes out. */
+            memcpy(&w, s + len - 8, 8);
+            w >>= 8 * (8 - len);
+        } else {
+            /* No prefix to overlap: build the tail from its high bytes down. */
+            if (len & 4) memcpy(&w, s + (len & 3), 4);
+            if (len & 2) {
+                uint16_t part;
+                memcpy(&part, s + (len & 1), 2);
+                w = (w << 16) | part;
+            }
+            if (len & 1) w = (w << 8) | s[0];
+        }
+    }
+#else
     for (size_t i = 0; i < len; i++) w |= (uint64_t)s[i] << (8 * i);
+#endif
     /* Full 64-bit finalizer: the low bits taken below must depend on every bit of the tail word. */
     h ^= w;
     h ^= h >> 33;

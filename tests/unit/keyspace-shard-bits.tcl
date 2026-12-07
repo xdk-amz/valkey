@@ -66,6 +66,13 @@ start_server {tags {"keyspace-shard-bits" "external:skip"} overrides {io-threads
         assert_equal {0} [configured_shard_bits]
         assert_equal {0} [effective_shard_bits]
     }
+
+    test {explicit zero bits keeps binary keys accessible in a single table} {
+        set keys [list {} A 12345678 "12345678\x00" "{tag}\xff"]
+        foreach key $keys { r set $key $key }
+        assert_equal $keys [r mget {*}$keys]
+        assert_equal [lsort $keys] [lsort [r keys *]]
+    }
 }
 
 start_server {tags {"keyspace-shard-bits" "external:skip"} overrides {io-threads 4 keyspace-shard-bits 6}} {
