@@ -431,10 +431,12 @@ start_server {tags {protocol repl external:skip}} {
 start_server {} {
     test {Fragmented bulk headers and payload terminators preserve command boundaries} {
         set replica [srv -1 client]
+        test_defer [list $replica replicaof no one]
         set upstream [attach_to_replica $replica]
         set offset [status $replica slave_repl_offset]
-        set stream [attach_to_replication_stream]
+        attach_to_replication_stream true
         set rd [valkey_client]
+        test_defer [list $rd close]
         set id [$rd client id]
         # Select the replication stream's DB before measuring command offsets.
         $rd set warmup 1
@@ -476,8 +478,6 @@ start_server {} {
                 }
             }
         }
-        $rd close
-        close_replication_stream $stream
     }
 }}
 
@@ -499,29 +499,31 @@ start_server {tags {protocol auth external:skip} overrides {requirepass secret p
                     "\$1x\r\n" {invalid bulk length} "\$1x\r!" {invalid CRLF in request} \
                     "?1\r!" {expected '$', got '?'} "\$[expr {$limit + 1}]\r\n" $limit_error] {
                 set rd [valkey [srv host] [srv port] 0 $::tls]
-                if {$authenticated} { assert_equal OK [$rd auth secret] }
-                $rd write "$prefix*1\r\n$header"
-                $rd flush
-                # Reading up to EOF also checks that the protocol error closes the socket.
-                set context "header [string map {\r {\r} \n {\n}} $header], authenticated $authenticated"
-                assert_equal "$reply-ERR Protocol error: $error\r\n" [read_wire_bytes [$rd channel] -1 $context]
-                $rd close
+                with_cleanup {
+                    if {$authenticated} { assert_equal OK [$rd auth secret] }
+                    $rd write "$prefix*1\r\n$header"
+                    $rd flush
+                    # Reading up to EOF also checks that the protocol error closes the socket.
+                    set context "header [string map {\r {\r} \n {\n}} $header], authenticated $authenticated"
+                    assert_equal "$reply-ERR Protocol error: $error\r\n" [read_wire_bytes [$rd channel] -1 $context]
+                } {$rd close}
             }
 
             set rd [valkey [srv host] [srv port] 0 $::tls]
-            if {$authenticated} { assert_equal OK [$rd auth secret] }
-            $rd write "$prefix*2\r\n\$6\r\nSTRLEN\r\n\$$limit\r"
-            $rd flush
-            assert_equal $reply [$rd rawread [string length $reply]]
-            # A lone CR at the limit is incomplete. Supplying LF must resume parsing.
-            $rd write "\n[string repeat x $limit]\r\n"
-            $rd flush
-            if {$authenticated} {
-                assert_equal 0 [$rd read]
-            } else {
-                assert_error {NOAUTH Authentication required.} {$rd read}
-            }
-            $rd close
+            with_cleanup {
+                if {$authenticated} { assert_equal OK [$rd auth secret] }
+                $rd write "$prefix*2\r\n\$6\r\nSTRLEN\r\n\$$limit\r"
+                $rd flush
+                assert_equal $reply [$rd rawread [string length $reply]]
+                # A lone CR at the limit is incomplete. Supplying LF must resume parsing.
+                $rd write "\n[string repeat x $limit]\r\n"
+                $rd flush
+                if {$authenticated} {
+                    assert_equal 0 [$rd read]
+                } else {
+                    assert_error {NOAUTH Authentication required.} {$rd read}
+                }
+            } {$rd close}
         }
     }
 }

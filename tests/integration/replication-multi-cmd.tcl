@@ -150,10 +150,11 @@ start_server {tags {"repl external:skip"}} {
 
             test "Chained replication ($policy): fragmented binary transaction forwards exact bytes" {
                 set rd [valkey_client -2]
+                test_defer [list $rd close]
                 test_config_set $primary repl-ping-replica-period 3600
                 $rd set warmup 1
                 assert_primary_replica_consistent $primary $subreplica
-                set stream [attach_to_replication_stream]
+                set stream [attach_to_replication_stream true]
                 set start [status $primary master_repl_offset]
                 # Resume the primary's actual stream at the middle replica's offset.
                 # Relay it ourselves so each fragment is observable on the receiver.
@@ -209,8 +210,6 @@ start_server {tags {"repl external:skip"}} {
                 assert_equal $end [status $subreplica slave_repl_offset]
                 set expected "$before$expected"
                 assert_equal $expected [read_wire_bytes $stream [string length $expected] $policy]
-                close_replication_stream $stream
-                $rd close
             }
 
             test "Chained replication ($policy): PROTO_MBULK_BIG_ARG in pipeline" {
