@@ -108,3 +108,42 @@ start_server {tags {"maint external:skip tls:skip"} overrides {
     } undefined {valgrind:skip}
 }
 }
+
+proc check_cron_histograms {info reset} {
+    set lines [split [string trim $info] "\n"]
+    assert_equal "# Cronstats" [string trim [lindex $lines 0]]
+    assert_morethan [llength $lines] 1
+    set total 0
+    foreach line [lrange $lines 1 end] {
+        assert {[regexp {^cron_\w+:calls=(\d+),.*hist=([0-9/]+)$} [string trim $line] -> calls hist]}
+        set sum 0
+        foreach n [split $hist /] { incr sum $n }
+        assert_equal $calls $sum $line
+        incr total $calls
+    }
+    if {$reset} { assert_equal 0 $total } else { assert_morethan $total 0 }
+}
+
+start_server {tags {"maint external:skip tls:skip"} overrides {io-threads 1}} {
+    test "Cron histograms account for every call across live thread resizing and reset" {
+        set rd [valkey_deferring_client]
+        foreach threads {1 2 8 32 8 2 1} {
+            # Keep reads and writes queued on both sides of the resize.
+            $rd write "SET hist:key $threads\r\nCONFIG SET io-threads $threads\r\nGET hist:key\r\n"
+            $rd flush
+            assert_equal OK [$rd read]
+            assert_equal OK [$rd read]
+            assert_equal $threads [$rd read]
+            check_cron_histograms [r info cronstats] 0
+
+            # Read in the same transaction, before another turn can record a sample.
+            r multi
+            r config resetstat
+            r info cronstats
+            lassign [r exec] ok info
+            assert_equal OK $ok
+            check_cron_histograms $info 1
+        }
+        $rd close
+    }
+}

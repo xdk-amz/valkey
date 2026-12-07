@@ -9,15 +9,15 @@
 
 /* One counter set per tracked cron job. */
 typedef struct cronJobStats {
-    uint64_t calls;
     uint64_t usec;
     uint64_t max_usec;
     uint64_t cpu_calls;
     uint64_t cpu_usec;
     uint64_t cpu_max_usec;
-    uint64_t hist[CRON_STATS_HIST_BUCKETS];
+    uint64_t hist[CRON_STATS_HIST_BUCKETS - 1]; /* Buckets 1 and up. */
 } cronJobStats;
 
+static uint64_t cron_calls[CRON_JOB_COUNT];
 static cronJobStats cron_stats[CRON_JOB_COUNT];
 
 /* Stable INFO names, indexed by cronJob. */
@@ -64,20 +64,22 @@ static const char *cron_job_name[CRON_JOB_COUNT] = {
     [CRON_JOB_OTHER_TIMERS] = "other_timers",
 };
 
-/* floor(log2(us)) clamped to the top bucket; us 0 falls in bucket 0. */
+/* floor(log2(us)) clamped to the top bucket, for samples of at least 2 us. */
 static inline int cronStatsBucket(uint64_t us) {
-    int b = us ? 63 - __builtin_clzll(us) : 0;
+    int b = 63 - __builtin_clzll(us);
     if (b >= CRON_STATS_HIST_BUCKETS) b = CRON_STATS_HIST_BUCKETS - 1;
     return b;
 }
 
 void cronStatsRecord(int job, uint64_t us) {
     if (job < 0 || job >= CRON_JOB_COUNT) return;
+    cron_calls[job]++;
+    if (us == 0) return;
+
     cronJobStats *s = &cron_stats[job];
-    s->calls++;
     s->usec += us;
     if (us > s->max_usec) s->max_usec = us;
-    s->hist[cronStatsBucket(us)]++;
+    if (us >= 2) s->hist[cronStatsBucket(us) - 1]++;
 }
 
 void cronStatsRecordCpu(int job, uint64_t us) {
@@ -89,6 +91,7 @@ void cronStatsRecordCpu(int job, uint64_t us) {
 }
 
 void cronStatsReset(void) {
+    memset(cron_calls, 0, sizeof(cron_calls));
     memset(cron_stats, 0, sizeof(cron_stats));
 }
 
@@ -107,16 +110,19 @@ sds cronStatsInfoString(sds info) {
     for (int j = 0; j < CRON_JOB_COUNT; j++) {
         cronJobStats *s = &cron_stats[j];
         info = sdscatprintf(info, "cron_%s:calls=%llu,usec=%llu,max_usec=%llu", cron_job_name[j],
-                            (unsigned long long)s->calls, (unsigned long long)s->usec,
+                            (unsigned long long)cron_calls[j], (unsigned long long)s->usec,
                             (unsigned long long)s->max_usec);
         if (s->cpu_calls) {
             info = sdscatprintf(info, ",cpu_calls=%llu,cpu_usec=%llu,cpu_max_usec=%llu",
                                 (unsigned long long)s->cpu_calls, (unsigned long long)s->cpu_usec,
                                 (unsigned long long)s->cpu_max_usec);
         }
-        info = sdscat(info, ",hist=");
-        for (int b = 0; b < CRON_STATS_HIST_BUCKETS; b++) {
-            info = sdscatprintf(info, "%s%llu", b ? "/" : "", (unsigned long long)s->hist[b]);
+        /* Zero and one microsecond samples are the calls left over from the other buckets. */
+        uint64_t first = cron_calls[j];
+        for (int b = 1; b < CRON_STATS_HIST_BUCKETS; b++) first -= s->hist[b - 1];
+        info = sdscatprintf(info, ",hist=%llu", (unsigned long long)first);
+        for (int b = 1; b < CRON_STATS_HIST_BUCKETS; b++) {
+            info = sdscatprintf(info, "/%llu", (unsigned long long)s->hist[b - 1]);
         }
         info = sdscat(info, "\r\n");
     }
