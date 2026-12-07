@@ -726,25 +726,15 @@ void replApplyRunLane(int tid) {
     if (slot_stats || histogram || slowlog || server.latency_monitor_threshold) {
         /* Per-op time, as call() measures it on the main path, for the per-slot CPU, the latency
          * histogram, the latency monitor and the commandlog. In cluster mode op->shard is the slot and
-         * one slot maps to one lane, so no two threads touch the same slot counter. A lane op is
-         * sub-microsecond, so per-slot CPU counts nanoseconds and credits whole microseconds as they
-         * accrue (a sub-microsecond residue may land on the next op's slot); the final residual rounds
-         * up once so a lone op is not free. */
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t prev = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec, carry = 0;
+         * one slot maps to one lane, so no two threads touch the same slot counter. */
+        uint64_t prev = stagedNowNs();
         for (int i = 0; i < l->len; i++) {
             replApplyOp *op = &l->ops[i];
             replApplyOne(op);
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t now = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+            uint64_t now = stagedNowNs();
             uint64_t ns = now - prev;
             prev = now;
-            if (slot_stats) {
-                carry += ns;
-                clusterSlotStatsAddCpuDurationForSlot(op->shard, carry / 1000);
-                carry %= 1000;
-            }
+            if (slot_stats) clusterSlotStatsAddLaneCpuNsec(op->shard, ns);
             if (histogram) updateCommandLatencyHistogram(&l->hist, (int64_t)ns);
             long long us = (long long)(ns / 1000);
             if (us > l->max_us) l->max_us = us;
@@ -753,7 +743,6 @@ void replApplyRunLane(int tid) {
             else
                 replApplyFreeArgs(op);
         }
-        if (slot_stats && carry && l->len) clusterSlotStatsAddCpuDurationForSlot(l->ops[l->len - 1].shard, 1);
     } else {
         for (int i = 0; i < l->len; i++) {
             replApplyOp *op = &l->ops[i];

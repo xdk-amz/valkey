@@ -2191,6 +2191,8 @@ static void fpLaneCall(fpLane *L, client *c) {
      * once the phase has run past its first millisecond. */
     if (start >= fp_phase_fresh_mono && ectx->execution_nesting == 0)
         ectx->cmd_time_snapshot = (fp_phase_us + (ustime_t)(start - fp_phase_mono)) / 1000;
+    int track_slot_cpu = clusterSlotStatsCanAddCpuDuration(c);
+    uint64_t slot_start_ns = track_slot_cpu ? stagedNowNs() : 0;
     enterExecutionUnit(0, 0);
     c->flag.executing_command = 1;
     c->flag.buffered_reply = 0;
@@ -2201,6 +2203,7 @@ static void fpLaneCall(fpLane *L, client *c) {
     exitExecutionUnit();
     c->flag.executing_command = 0;
     ustime_t duration = getMonotonicUs() - start;
+    if (track_slot_cpu) clusterSlotStatsAddLaneCpuNsec(c->slot, stagedNowNs() - slot_start_ns);
     dirty = ectx->dirty - dirty;
     if (dirty < 0) dirty = 0;
 
@@ -2235,7 +2238,6 @@ static void fpLaneCall(fpLane *L, client *c) {
     if (server.latency_tracking_enabled && !part) fpLaneHistogram(L, real_cmd, duration * 1000);
     /* A slot maps to exactly one lane (shard % fp_nlanes), and main runs only its own lane in the
      * phase, so no other thread writes this slot's CLUSTER SLOT-STATS counters. */
-    clusterSlotStatsAddCpuDuration(c, duration);
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 
     if (fp_prop_mode != FP_PROP_NONE && !c->flag.prevent_prop && !(c->cmd->flags & CMD_MODULE)) {

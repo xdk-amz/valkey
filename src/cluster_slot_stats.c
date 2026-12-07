@@ -44,11 +44,17 @@ static int markSlotsAssignedToMyShard(unsigned char *assigned_slots, int start_s
     return assigned_slots_count;
 }
 
+uint64_t clusterSlotStatsGetCpuUsec(int slot) {
+    const slotStat *stats = &server.cluster->slot_stats[slot];
+    /* Round the accumulated lane time up once so even a fraction of a microsecond is visible. */
+    return stats->cpu_usec + stats->lane_cpu_nsec / 1000 + (stats->lane_cpu_nsec % 1000 != 0);
+}
+
 static uint64_t getSlotStat(int slot, slotStatType stat_type) {
     uint64_t slot_stat = 0;
     switch (stat_type) {
     case KEY_COUNT: slot_stat = countKeysInSlot(slot); break;
-    case CPU_USEC: slot_stat = server.cluster->slot_stats[slot].cpu_usec; break;
+    case CPU_USEC: slot_stat = clusterSlotStatsGetCpuUsec(slot); break;
     case NETWORK_BYTES_IN: slot_stat = server.cluster->slot_stats[slot].network_bytes_in; break;
     case NETWORK_BYTES_OUT: slot_stat = server.cluster->slot_stats[slot].network_bytes_out; break;
     case SLOT_STAT_COUNT:
@@ -106,7 +112,7 @@ static void addReplySlotStat(client *c, int slot) {
      * and are aggregated and returned based on its server config. */
     if (server.cluster_slot_stats_enabled) {
         addReplyBulkCString(c, "cpu-usec");
-        addReplyLongLong(c, server.cluster->slot_stats[slot].cpu_usec);
+        addReplyLongLong(c, clusterSlotStatsGetCpuUsec(slot));
         addReplyBulkCString(c, "network-bytes-in");
         addReplyLongLong(c, server.cluster->slot_stats[slot].network_bytes_in);
         addReplyBulkCString(c, "network-bytes-out");
@@ -214,7 +220,7 @@ void clusterSlotStatResetAll(void) {
  * Meaning, the accumulation of cpu-usec for these nested commands
  * would equate to repeating the same calculation twice.
  */
-static int canAddCpuDuration(client *c) {
+int clusterSlotStatsCanAddCpuDuration(client *c) {
     return clusterSlotStatsEnabled(c->slot) &&
            (!ectx->execution_nesting ||          /* Either; */
             (ectx->execution_nesting &&          /* 1) Command should not be nested, or */
@@ -222,18 +228,16 @@ static int canAddCpuDuration(client *c) {
 }
 
 void clusterSlotStatsAddCpuDuration(client *c, ustime_t duration) {
-    if (!canAddCpuDuration(c)) return;
+    if (!clusterSlotStatsCanAddCpuDuration(c)) return;
 
     serverAssert(c->slot >= 0 && c->slot < CLUSTER_SLOTS);
     server.cluster->slot_stats[c->slot].cpu_usec += duration;
 }
 
-/* For work done outside a client command, such as a replicated write applied on a lane. The caller
- * guarantees that no other thread accounts to the same slot concurrently. */
-void clusterSlotStatsAddCpuDurationForSlot(int slot, ustime_t duration) {
-    if (!clusterSlotStatsEnabled(slot)) return;
+/* During a lane phase the slot has a single writer. Both lane callers check slot stats before timing. */
+void clusterSlotStatsAddLaneCpuNsec(int slot, uint64_t ns) {
     serverAssert(slot >= 0 && slot < CLUSTER_SLOTS);
-    server.cluster->slot_stats[slot].cpu_usec += duration;
+    server.cluster->slot_stats[slot].lane_cpu_nsec += ns;
 }
 
 static int canAddNetworkBytesIn(client *c) {
