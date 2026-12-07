@@ -80,6 +80,7 @@ void testOnlyAddEncodedBufferToReplyIOV(char *buf, size_t bufpos, replyIOV *repl
 void testOnlyAddBufferToReplyIOV(int encoded, char *buf, size_t bufpos, replyIOV *reply, bufWriteMetadata *metadata);
 void testOnlySaveLastWrittenBuf(client *c, bufWriteMetadata *metadata, int bufcnt, size_t totlen, size_t totwritten);
 void testOnlyTrimReplyUnusedTailSpace(client *c);
+void parseMultibulkBuffer(client *c);
 /* Non-static engine function exercised directly by the deferred-reply tests. */
 void setDeferredReply(client *c, void *node, const char *s, size_t length);
 }
@@ -95,6 +96,56 @@ class NetworkingTest : public ::testing::Test {
         server.debug_client_enforce_reply_list = 0;
     }
 };
+
+/* Exercise the actual parser with just a header, so its decoded length and
+ * position are observable while it waits for the payload. */
+static void checkBulkHeaderPrefixes(const char *header, size_t len) {
+    for (size_t n = 0; n <= len; n++) {
+        const char *cr = (const char *)memchr(header, '\r', n);
+        int error = 0;
+        size_t consumed = 0;
+        long long length = -1;
+        if (cr && (size_t)(cr - header) + 1 < n) {
+            if (header[0] != '$') {
+                error = READ_FLAGS_ERROR_MBULK_UNEXPECTED_CHARACTER;
+            } else if (cr[1] != '\n') {
+                error = READ_FLAGS_ERROR_INVALID_CRLF;
+            } else if (!string2ll(header + 1, cr - (header + 1), &length) || length < 0) {
+                error = READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
+                length = -1;
+            } else {
+                consumed = cr - header + 2;
+            }
+        }
+        client c = {};
+        c.querybuf = sdscatlen(sdsnew("*1\r\n"), header, n);
+        c.read_flags = READ_FLAGS_REPLICATED;
+        parseMultibulkBuffer(&c);
+        EXPECT_EQ(c.read_flags, READ_FLAGS_REPLICATED | error);
+        EXPECT_EQ(c.bulklen, length);
+        EXPECT_EQ(c.qb_pos, 4 + consumed);
+        EXPECT_EQ(c.net_input_bytes_curr_cmd, 4 + consumed);
+        EXPECT_EQ(c.qb_applied, 0u);
+        zfree(c.argv);
+        sdsfree(c.querybuf);
+    }
+}
+
+TEST_F(NetworkingTest, ShortBulkHeadersMatchGeneralScanner) {
+    char header[16];
+    for (int length = 0; length <= 100; length++) {
+        int n = snprintf(header, sizeof(header), "$%d\r\n", length);
+        checkBulkHeaderPrefixes(header, n);
+    }
+    /* Include non-ASCII bytes and embedded CR/LF in the marker and both digits. */
+    for (int pos = 0; pos < 3; pos++) {
+        for (int byte = 0; byte <= UCHAR_MAX; byte++) {
+            memcpy(header, "$13\r\n", 5);
+            header[pos] = (char)byte;
+            checkBulkHeaderPrefixes(header, 5);
+        }
+    }
+}
 
 TEST_F(NetworkingTest, TestWriteToReplica) {
     client *c = (client *)(zcalloc(sizeof(client)));

@@ -146,6 +146,43 @@ start_server {tags {"repl external:skip"}} {
                 $rd close
             }
 
+            test "Chained replication ($policy): fragmented binary transaction forwards exact bytes" {
+                set rd [valkey_client -2]
+                test_config_set $primary repl-ping-replica-period 3600
+                $rd set warmup 1
+                assert_primary_replica_consistent $primary $subreplica
+                set stream [attach_to_replication_stream]
+                set start [status $primary master_repl_offset]
+                set small [format_command SET binary "a\x00b\r\nc\xff"]
+                set large [format_command SET large [string repeat "\x00\xff\r\n" 16384]]
+                set multi [format_command MULTI]
+                set exec [format_command EXEC]
+
+                # End two writes inside headers and one between the final CR and LF.
+                set cut [string first "\$65536" $large]
+                $rd write "$multi[string range $small 0 5]"
+                $rd flush
+                assert_equal OK [$rd read]
+                $rd write "[string range $small 6 end][string range $large 0 $cut+2]"
+                $rd flush
+                assert_equal QUEUED [$rd read]
+                $rd write "[string range $large $cut+3 end][string range $exec 0 end-1]"
+                $rd flush
+                assert_equal QUEUED [$rd read]
+                assert_equal $start [status $primary master_repl_offset]
+                $rd write "\n"
+                $rd flush
+                assert_equal {OK OK} [$rd read]
+
+                set expected "$multi$small$large$exec"
+                assert_primary_replica_consistent $primary $replica
+                assert_primary_replica_consistent $replica $subreplica
+                assert_equal [expr {$start + [string length $expected]}] [status $subreplica slave_repl_offset]
+                assert_equal $expected [read $stream [string length $expected]]
+                close_replication_stream $stream
+                $rd close
+            }
+
             test "Chained replication ($policy): PROTO_MBULK_BIG_ARG in pipeline" {
                 set rd [valkey_deferring_client -2]
                 set big_string [string repeat X 100000]

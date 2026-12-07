@@ -424,3 +424,92 @@ start_server {tags {"regression"}} {
         $rd close
     }
 }
+
+start_server {tags {protocol repl external:skip}} {
+    test {Fragmented bulk headers and payload terminators preserve command boundaries} {
+        set stream [attach_to_replication_stream]
+        set rd [valkey_client]
+        set id [$rd client id]
+        # Select the replication stream's DB before measuring command offsets.
+        $rd set warmup 1
+        set received [get_field_in_client_info [r client list id $id] tot-net-in]
+        foreach len {0 9 10 99 100} {
+            set value [string repeat x $len]
+            set body "\$$len\r\n$value\r\n"
+            set headerlen [string length "\$$len\r\n"]
+            set cmd [format_command SET target $value]
+            set head [string range $cmd 0 end-[string length $body]]
+            foreach prefix [list {} [format_command SET before 1]] {
+                for {set cut 0} {$cut <= [string length $body]} {incr cut} {
+                    if {$cut > $headerlen && $cut < $headerlen + $len} continue
+                    set base [s master_repl_offset]
+                    set part "$prefix$head[string range $body 0 $cut-1]"
+                    $rd write $part
+                    $rd flush
+                    incr received [string length $part]
+                    wait_for_condition 100 10 {
+                        [get_field_in_client_info [r client list id $id] tot-net-in] == $received
+                    } else { fail "server did not read the fragment at $len/$cut" }
+                    if {$prefix ne {}} { assert_equal OK [$rd read] }
+                    set applied [expr {$base + [string length $prefix]}]
+                    if {$cut < [string length $body]} {
+                        assert_equal $applied [s master_repl_offset]
+                        set rest [string range $body $cut end]
+                        $rd write $rest
+                        $rd flush
+                        incr received [string length $rest]
+                    }
+                    assert_equal OK [$rd read]
+                    assert_equal $value [r get target]
+                    assert_equal [expr {$applied + [string length $cmd]}] [s master_repl_offset]
+                }
+            }
+        }
+        $rd close
+        close_replication_stream $stream
+    }
+}
+
+start_server {tags {protocol auth external:skip} overrides {requirepass secret proto-max-bulk-len 1mb}} {
+    test {Raw bulk header errors retain precedence, reply order and connection close} {
+        foreach authenticated {0 1} {
+            set limit [expr {$authenticated ? 1048576 : 16384}]
+            if {$authenticated} {
+                set prefix [format_command PING]
+                set reply "+PONG\r\n"
+                set limit_error {invalid bulk length}
+            } else {
+                set prefix [format_command RESET]
+                set reply "+RESET\r\n"
+                set limit_error {unauthenticated bulk length}
+            }
+            foreach {header error} [list "\$00\r\n" {invalid bulk length} \
+                    "\$+1\r\n" {invalid bulk length} "\$-1\r\n" {invalid bulk length} \
+                    "\$1x\r\n" {invalid bulk length} "\$1x\r!" {invalid CRLF in request} \
+                    "?1\r!" {expected '$', got '?'} "\$[expr {$limit + 1}]\r\n" $limit_error] {
+                set rd [valkey [srv host] [srv port] 0 $::tls]
+                if {$authenticated} { assert_equal OK [$rd auth secret] }
+                $rd write "$prefix*1\r\n$header"
+                $rd flush
+                # Reading up to EOF also checks that the protocol error closes the socket.
+                assert_equal "$reply-ERR Protocol error: $error\r\n" [$rd rawread]
+                $rd close
+            }
+
+            set rd [valkey [srv host] [srv port] 0 $::tls]
+            if {$authenticated} { assert_equal OK [$rd auth secret] }
+            $rd write "$prefix*2\r\n\$6\r\nSTRLEN\r\n\$$limit\r"
+            $rd flush
+            assert_equal $reply [$rd rawread [string length $reply]]
+            # A lone CR at the limit is incomplete. Supplying LF must resume parsing.
+            $rd write "\n[string repeat x $limit]\r\n"
+            $rd flush
+            if {$authenticated} {
+                assert_equal 0 [$rd read]
+            } else {
+                assert_error {NOAUTH Authentication required.} {$rd read}
+            }
+            $rd close
+        }
+    }
+}
