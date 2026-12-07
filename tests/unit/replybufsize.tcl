@@ -10,26 +10,47 @@ proc get_reply_buffer_size {cname} {
 
 start_server {tags {replybufsize needs:debug external:skip} overrides {avoid-copy-reply-mode off io-threads 1}} {
     test {Copied MGET tail at the static buffer boundary} {
-        r debug replybuffer resizing 0
-        r debug replybuffer peak-reset-time never
         set rd [valkey_client]
         set id [$rd client id]
-        set size [get_field_in_client_list $id [r client list] rbs]
         r set tail{t} xyz
-        # Allow for the array header, both bulk frames and the three-byte tail.
-        set exact [expr {$size - 4 - 5 - [string length $size] - 9}]
+        r debug replybuffer peak-reset-time 0
         foreach forced {0 1} {
-            r debug client-enforce-reply-list $forced
-            foreach n [list 64 $exact [expr {$exact + 1}]] {
+            foreach boundary {ample exact spill} {
+                # Cron resets an idle client's peak only while resizing is enabled.
+                r debug replybuffer resizing 1
+                wait_for_condition 100 20 {
+                    [get_field_in_client_list $id [r client list] rbp] == 0
+                } else {
+                    fail "idle reply buffer peak did not reset"
+                }
+                r debug replybuffer resizing 0
+                if {$forced} {
+                    r debug client-enforce-reply-list 0
+                    assert_equal PONG [$rd ping]
+                }
+                set info [r client list]
+                set before [get_field_in_client_list $id $info rbp]
+                set size [get_field_in_client_list $id $info rbs]
+                assert_equal [expr {$forced ? 7 : 0}] $before
+                # Allow for the array header, both bulk frames and the three-byte tail.
+                set exact [expr {$size - 4 - 5 - [string length $size] - 9}]
+                switch $boundary {
+                    ample {set n 64}
+                    exact {set n $exact}
+                    spill {set n [expr {$exact + 1}]}
+                }
                 set pad [string repeat p $n]
                 r set pad{t} $pad
-                set before [get_field_in_client_list $id [r client list] rbp]
+                r debug client-enforce-reply-list $forced
                 $rd write "MGET pad{t} tail{t}\r\n"
                 $rd flush
                 set frame "*2\r\n\$$n\r\n$pad\r\n\$3\r\nxyz\r\n"
                 assert_equal $frame [$rd rawread [string length $frame]]
-                set used [expr {$forced ? 0 : min($size, [string length $frame])}]
-                assert_equal [expr {max($before, $used)}] [get_field_in_client_list $id [r client list] rbp]
+                set used [expr {min($size, [string length $frame])}]
+                assert {$before < $used}
+                set info [r client list]
+                assert_equal $size [get_field_in_client_list $id $info rbs]
+                assert_equal [expr {$forced ? $before : $used}] [get_field_in_client_list $id $info rbp]
             }
         }
         r debug client-enforce-reply-list 0

@@ -67,6 +67,8 @@ else ()
     add_library(valkeylib-gtest STATIC ${VALKEY_SERVER_SRCS})
 endif ()
 
+# Instrument only the gtest copy so tests can count write preparations within networking.c.
+set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/networking.c APPEND PROPERTY COMPILE_OPTIONS -finstrument-functions)
 add_dependencies(valkeylib-gtest release_header)
 target_compile_options(valkeylib-gtest PRIVATE -Og -g -fno-lto)
 target_compile_definitions(valkeylib-gtest PRIVATE "${COMPILE_DEFINITIONS}")

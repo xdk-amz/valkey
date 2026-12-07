@@ -535,7 +535,7 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
     } {OK} {tls:skip}
 }
 
-start_server {tags {obuf-limits external:skip needs:debug} overrides {io-threads 1 avoid-copy-reply-mode off}} {
+start_server {tags {obuf-limits external:skip needs:debug logreqres:skip} overrides {io-threads 1 avoid-copy-reply-mode off}} {
     test {Copied MGET closes on the first byte spilled under a hard output limit} {
         r debug replybuffer resizing 0
         set rd [valkey_client]

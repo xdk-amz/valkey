@@ -474,6 +474,33 @@ static void freeReplyOffloadClient(client *c) {
     zfree(c);
 }
 
+/* The unit build instruments networking.c. Same-file calls, including failed
+ * preparations, cannot be observed with a linker wrapper. */
+static thread_local unsigned int write_preparations;
+
+extern "C" void __cyg_profile_func_enter(void *fn, void *) {
+    if (fn == (void *)prepareClientToWrite) write_preparations++;
+}
+
+extern "C" void __cyg_profile_func_exit(void *, void *) {}
+
+static void checkBulkPreparations(client *c, robj *value, unsigned int expected) {
+    write_preparations = 0;
+    addReplyBulk(c, value);
+    EXPECT_EQ(expected, write_preparations);
+}
+
+struct BulkAppend {
+    client *c;
+    robj *value;
+};
+
+static void *appendBulkOffMain(void *arg) {
+    BulkAppend *append = (BulkAppend *)arg;
+    checkBulkPreparations(append->c, append->value, 3);
+    return NULL;
+}
+
 TEST_F(NetworkingTest, CopiedBulkFitsOrSpillsIntoReplyList) {
     const char wire[] = "*1\r\n$3\r\na\0b\r\n";
     const size_t length = sizeof(wire) - 1;
@@ -496,9 +523,11 @@ TEST_F(NetworkingTest, CopiedBulkFitsOrSpillsIntoReplyList) {
 
     for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
         client *c = createTestClient();
+        SCOPED_TRACE(capacities[i]);
         c->buf_usable_size = capacities[i];
+        listInitNode(&c->clients_pending_write_node, c);
         addReplyProto(c, wire, 4);
-        addReplyBulk(c, value);
+        checkBulkPreparations(c, value, capacities[i] >= length ? 1 : 3);
 
         size_t used = capacities[i] < length ? capacities[i] : length;
         EXPECT_EQ(used, c->bufpos);
@@ -534,34 +563,53 @@ TEST_F(NetworkingTest, CopiedBulkRespectsReplyRoutingAndSilencing) {
         ForcedList,
         Deferred,
         Push,
+        SilencedPush,
+        CloseAfterCommand,
         CloseAsap,
         CloseAfterReply,
         ReplyOff,
         ReplySkip,
         Fake,
         Primary,
+        ForcedPrimary,
+        CachedResponse,
         Script,
         Module,
         Executor,
         Pubsub,
         Monitor,
+        ReplicaMonitor,
         Blocked,
+        ImportSource,
+        Partitioned,
+        FastPath,
+        QueuedRead,
+        DeferredRead,
         NumCases
     };
     ClientFlags flags[NumCases] = {};
     flags[Push].pushing = 1;
-    flags[Push].reply_off = 1;
+    flags[SilencedPush].pushing = flags[SilencedPush].reply_off = 1;
+    flags[CloseAfterCommand].close_after_command = 1;
     flags[CloseAsap].close_asap = 1;
     flags[CloseAfterReply].close_after_reply = 1;
     flags[ReplyOff].reply_off = 1;
     flags[ReplySkip].reply_skip = 1;
     flags[Fake].fake = 1;
     flags[Primary].primary = 1;
+    flags[ForcedPrimary].primary = flags[ForcedPrimary].primary_force_reply = 1;
+    flags[CachedResponse].fake = 1;
     flags[Script].script = 1;
     flags[Module].module = 1;
     flags[Executor].executor = 1;
     flags[Pubsub].pubsub = 1;
-    flags[Monitor].replica = flags[Monitor].monitor = 1;
+    flags[Monitor].monitor = 1;
+    flags[ReplicaMonitor].replica = flags[ReplicaMonitor].monitor = 1;
+    flags[ImportSource].import_source = 1;
+    flags[Partitioned].partitioned = 1;
+    flags[FastPath].fastpath = 1;
+    flags[QueuedRead].pending_read = 1;
+    flags[DeferredRead].pending_read_deferred = 1;
     flags[Blocked].blocked = 1;
 
     /* Use a non-shared length so this fixture only needs the reply buffers. */
@@ -583,12 +631,17 @@ TEST_F(NetworkingTest, CopiedBulkRespectsReplyRoutingAndSilencing) {
     list *pushes = server.pending_push_messages;
     client *current = ectx->current_client;
     client *executing = ectx->executing_client;
+    fakeConnection *conn = connCreateFake();
     for (int i = 0; i < NumCases; i++) {
         SCOPED_TRACE(i);
         client *c = createTestClient();
         c->buf[0] = '+';
         c->bufpos = 1;
         c->flag = flags[i];
+        c->conn = &conn->conn;
+        if (i == CachedResponse) c->id = CLIENT_ID_CACHED_RESPONSE;
+        if (i == Fake) c->id = CLIENT_ID_AOF;
+        if (i == Fake || i == Script || i == Module || i == Executor) c->conn = NULL;
         list *destination = NULL;
         if (i == ForcedList) {
             server.debug_client_enforce_reply_list = 1;
@@ -597,12 +650,12 @@ TEST_F(NetworkingTest, CopiedBulkRespectsReplyRoutingAndSilencing) {
             destination = c->deferred_reply = listCreate();
             listSetFreeMethod(destination, freeClientReplyValue);
             c->deferred_reply_bytes = 0;
-        } else if (i == Push) {
+        } else if (i == Push || i == SilencedPush) {
             ectx->current_client = ectx->executing_client = c;
             destination = server.pending_push_messages = listCreate();
             listSetFreeMethod(destination, freeClientReplyValue);
         }
-        addReplyBulk(c, value);
+        checkBulkPreparations(c, value, 3);
         bool dropped = i >= CloseAsap && i <= Primary;
         EXPECT_EQ(dropped ? 0u : sdslen(frame), c->net_output_bytes_curr_cmd);
         EXPECT_EQ(0u, c->flag.pending_write);
@@ -625,20 +678,95 @@ TEST_F(NetworkingTest, CopiedBulkRespectsReplyRoutingAndSilencing) {
         ectx->current_client = current;
         ectx->executing_client = executing;
     }
-    /* A policy match can still fail write preparation on a silenced client. */
     client *c = createTestClient();
-    c->bufpos = 1;
+    c->conn = &conn->conn;
+    _addReplyToBufferOrList(c, "+OK\r\n", 5);
+    /* Keep appending to the same buffer as ownership moves back to main. */
+    const struct {
+        int threads;
+        int read_state;
+        int write_state;
+        bool partitioned;
+        unsigned int preparations;
+    } states[] = {
+        {1, CLIENT_IDLE, CLIENT_IDLE, false, 1},
+        {2, CLIENT_IDLE, CLIENT_IDLE, false, 3},
+        {8, CLIENT_IDLE, CLIENT_IDLE, false, 3},
+        {32, CLIENT_IDLE, CLIENT_IDLE, false, 3},
+        {8, CLIENT_IDLE, CLIENT_IDLE, false, 3},
+        {2, CLIENT_IDLE, CLIENT_IDLE, false, 3},
+        {1, CLIENT_IDLE, CLIENT_IDLE, true, 3},
+        {1, CLIENT_PENDING_IO, CLIENT_IDLE, false, 3},
+        {1, CLIENT_COMPLETED_IO, CLIENT_IDLE, false, 3},
+        {1, CLIENT_IDLE, CLIENT_PENDING_IO, false, 3},
+        {1, CLIENT_IDLE, CLIENT_COMPLETED_IO, false, 3},
+        {1, CLIENT_IDLE, CLIENT_IDLE, false, 1},
+    };
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        SCOPED_TRACE(i);
+        server.io_threads_num = states[i].threads;
+        c->flag.partitioned = states[i].partitioned;
+        c->io_read_state = states[i].read_state;
+        c->io_write_state = states[i].write_state;
+        size_t start = c->bufpos;
+        checkBulkPreparations(c, value, states[i].preparations);
+        EXPECT_EQ(start + sdslen(frame), c->bufpos);
+        EXPECT_EQ(0, memcmp(frame, c->buf + start, sdslen(frame)));
+    }
+    BulkAppend append = {c, value};
+    pthread_t worker;
+    size_t start = c->bufpos;
+    ASSERT_EQ(0, pthread_create(&worker, NULL, appendBulkOffMain, &append));
+    ASSERT_EQ(0, pthread_join(worker, NULL));
+    EXPECT_EQ(start + sdslen(frame), c->bufpos);
+    EXPECT_EQ(0, memcmp(frame, c->buf + start, sdslen(frame)));
+
+    /* Pending encoded output still needs its payload header after policy changes. */
+    c->bufpos = 0;
+    int min_threads = server.min_io_threads_copy_avoid;
+    server.copy_avoid_mode = COPY_AVOID_MODE_STATIC;
+    server.min_io_threads_copy_avoid = 1;
+    _addReplyToBufferOrList(c, "+OK\r\n", 5);
+    EXPECT_TRUE(c->flag.buf_encoded);
+    server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
+    start = c->bufpos;
+    checkBulkPreparations(c, value, 3);
+    EXPECT_EQ(start + sdslen(frame), c->bufpos);
+    EXPECT_EQ(5 + sdslen(frame), c->last_header->payload_len);
+    EXPECT_EQ(0, memcmp(frame, c->buf + start, sdslen(frame)));
+    c->bufpos = 0;
+    c->last_header = NULL;
+    _addReplyToBufferOrList(c, "+", 1);
+    EXPECT_FALSE(c->flag.buf_encoded);
+    c->net_output_bytes_curr_cmd = 0;
+    server.min_io_threads_copy_avoid = min_threads;
+
+    /* A policy match can still fail write preparation on a silenced client. */
     c->flag.reply_off = 1;
     int floor = server.min_string_size_copy_avoid;
     server.copy_avoid_mode = COPY_AVOID_MODE_STATIC;
     server.min_string_size_copy_avoid = 1;
     EXPECT_TRUE(testOnlyIsCopyAvoidPreferred(c, value));
-    addReplyBulk(c, value);
+    checkBulkPreparations(c, value, 4);
     EXPECT_EQ(1u, c->bufpos);
     EXPECT_EQ(0u, c->bulk_str_refs_added);
     EXPECT_EQ(0u, c->net_output_bytes_curr_cmd);
     EXPECT_EQ(1u, value->refcount);
+    c->flag.reply_off = 0;
+    checkBulkPreparations(c, value, 1);
+    EXPECT_EQ(1u, c->bufpos);
+    EXPECT_EQ(1u, c->bulk_str_refs_added);
+    EXPECT_EQ(2u, value->refcount);
+    if (listLength(c->reply) == 1) {
+        clientReplyBlock *block = (clientReplyBlock *)listNodeValue(listFirst(c->reply));
+        EXPECT_EQ(BULK_STR_REF, block->last_header->payload_type);
+    } else {
+        ADD_FAILURE() << "expected one referenced bulk on the reply list";
+    }
+    releaseReplyReferences(c);
+    EXPECT_EQ(1u, value->refcount);
     freeReplyOffloadClient(c);
+    connFreeFake(conn);
     server.min_string_size_copy_avoid = floor;
     DefaultUser = previous_user;
     server.main_thread_id = main_thread;

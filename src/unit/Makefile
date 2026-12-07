@@ -12,7 +12,7 @@ endif
 
 .DEFAULT_GOAL := all
 SOURCES := $(filter-out generated_wrappers.cpp, $(wildcard *.cpp))
-ALL_OBJECTS := $(patsubst %.cpp,%.o,$(SOURCES))
+ALL_OBJECTS := $(patsubst %.cpp,%.o,$(SOURCES)) networking_instrumented.o
 DEPENDS := $(patsubst %.cpp,%.d,$(SOURCES))
 
 # Inherit CFLAGS from parent Makefile
@@ -210,6 +210,11 @@ $(VALKEY_SERVER_LIB): make-prerequisites
 .PHONY: make-prerequisites
 make-prerequisites:
 	cd .. && $(MAKE) .make-prerequisites
+
+# Count same-translation-unit calls to prepareClientToWrite in networking gtests.
+# Link this object ahead of the ordinary server archive.
+networking_instrumented.o: $(VALKEY_SERVER_LIB)
+	cd .. && $(CC) $(PREV_FINAL_CFLAGS) -Og -fno-lto -finstrument-functions -c networking.c -o unit/$@
 
 # Read MALLOC / USE_JEMALLOC setting from parent Makefile
 JEMALLOC_CFLAGS := -DUSE_JEMALLOC -isystem../../deps/jemalloc/include

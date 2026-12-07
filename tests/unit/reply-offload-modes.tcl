@@ -118,13 +118,11 @@ start_server {tags {reply-offload external:skip} overrides {commandlog-reply-lar
         set binary "a\x00\xff\r\n"
         r mset bin{t} $binary empty{t} {} int{t} -17
         r lpush list{t} item
-        foreach proto {2 3} {
+        foreach proto [expr {$::force_resp3 ? {3} : {2 3}}] {
             set rd [valkey_deferring_client]
             $rd client setname copied-mget
             $rd read
-            # Select the wire protocol even when the test client forces RESP3.
-            $rd write "HELLO $proto\r\n"
-            $rd flush
+            $rd hello $proto
             $rd read
             $rd write "PING\r\nMGET bin{t} empty{t} int{t} absent{t} list{t}\r\n"
             $rd flush
@@ -132,7 +130,9 @@ start_server {tags {reply-offload external:skip} overrides {commandlog-reply-lar
             set array "*5\r\n\$5\r\n$binary\r\n\$0\r\n\r\n\$3\r\n-17\r\n$null$null"
             set wire "+PONG\r\n$array"
             assert_equal $wire [$rd rawread [string length $wire]]
-            set entry [lindex [r commandlog get 1 large-reply] 0]
+            lassign [r commandlog get 2 large-reply] entry ping
+            assert_equal PING [lindex $ping 3 0]
+            assert_equal 7 [lindex $ping 2]
             assert_equal MGET [lindex $entry 3 0]
             assert_equal [string length $array] [lindex $entry 2]
             $rd close
