@@ -133,6 +133,12 @@ test {SCAN and expiry indices survive io-thread resizing with queued key accesse
             $rd write $batch
             $rd flush
             foreach expected [list OK 0 OK OK $threads] { assert_equal $expected [$rd read] }
+
+            # Both nine-byte keys exercise the overlapping tail at the new thread count.
+            foreach {key value expiry} [list stable:10 10 -1 stable:11 11 $deadline] {
+                assert_equal $value [$primary get $key] "GET $key with io-threads $threads"
+                assert_equal $expiry [$primary pexpiretime $key] "PEXPIRETIME $key with io-threads $threads"
+            }
         }
         $rd close
 
