@@ -1148,3 +1148,53 @@ start_server {tags {"tracking network"}} {
         r CLIENT GETREDIR
     } {-1}
 }
+
+start_server {tags {tracking external:skip logreqres:skip} overrides {io-threads 1 avoid-copy-reply-mode static min-string-size-avoid-copy-reply 1024}} {
+    test {A partially drained tracked MGET preserves references and push order through thread resizing} {
+        set rd [valkey_deferring_client]
+        $rd hello 3
+        $rd read
+        $rd client setname tracked-mget
+        $rd read
+        $rd client id
+        set id [$rd read]
+        $rd client tracking on
+        assert_equal OK [$rd read]
+
+        set value [string repeat v 524288]
+        r mset big{t} $value small{t} old
+        set baseline [r object refcount big{t}]
+        set count 32
+        $rd write "MGET small{t}\r\nMGET [join [lrepeat $count big{t}]]\r\n"
+        $rd flush
+        set header "*1\r\n\$3\r\nold\r\n*$count\r\n"
+        assert_equal $header [$rd rawread [string length $header]]
+        assert_morethan [r object refcount big{t}] $baseline
+        r set small{t} new
+
+        set done [get_field_in_client_list $id [r client list] tot-cmds]
+        foreach threads {2 8 32 8 2 1} mode {off static off static off static} {
+            r config set io-threads $threads avoid-copy-reply-mode $mode
+            $rd mget small{t}
+            incr done
+            wait_for_condition 100 50 {
+                [get_field_in_client_list $id [r client list] tot-cmds] == $done
+            } else {
+                fail "Tracked MGET did not execute with $threads threads"
+            }
+        }
+        set frame "\$[string length $value]\r\n$value\r\n"
+        for {set i 0} {$i < $count} {incr i} {
+            assert_equal $frame [$rd rawread [string length $frame]]
+        }
+        set push ">2\r\n\$10\r\ninvalidate\r\n*1\r\n\$8\r\nsmall{t}\r\n"
+        set tail "$push[string repeat "*1\r\n\$3\r\nnew\r\n" 6]"
+        assert_equal $tail [$rd rawread [string length $tail]]
+        wait_for_condition 100 50 {
+            [r object refcount big{t}] == $baseline
+        } else {
+            fail "MGET kept a reference after the reply drained"
+        }
+        $rd close
+    }
+}

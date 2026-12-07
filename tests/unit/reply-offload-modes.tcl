@@ -112,3 +112,30 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
         assert_equal PONG [r ping]
     }
 }
+
+start_server {tags {reply-offload external:skip} overrides {commandlog-reply-larger-than 0 avoid-copy-reply-mode off}} {
+    test {Copied MGET elements preserve wire bytes and command byte counts in RESP2 and RESP3} {
+        set binary "a\x00\xff\r\n"
+        r mset bin{t} $binary empty{t} {} int{t} -17
+        r lpush list{t} item
+        foreach proto {2 3} {
+            set rd [valkey_deferring_client]
+            $rd client setname copied-mget
+            $rd read
+            # Select the wire protocol even when the test client forces RESP3.
+            $rd write "HELLO $proto\r\n"
+            $rd flush
+            $rd read
+            $rd write "PING\r\nMGET bin{t} empty{t} int{t} absent{t} list{t}\r\n"
+            $rd flush
+            set null [expr {$proto == 2 ? "$-1\r\n" : "_\r\n"}]
+            set array "*5\r\n\$5\r\n$binary\r\n\$0\r\n\r\n\$3\r\n-17\r\n$null$null"
+            set wire "+PONG\r\n$array"
+            assert_equal $wire [$rd rawread [string length $wire]]
+            set entry [lindex [r commandlog get 1 large-reply] 0]
+            assert_equal MGET [lindex $entry 3 0]
+            assert_equal [string length $array] [lindex $entry 2]
+            $rd close
+        }
+    }
+}

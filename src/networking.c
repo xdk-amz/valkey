@@ -1624,6 +1624,26 @@ static int tryAvoidBulkStrCopyToReply(client *c, robj *obj) {
 
 /* Add an Object as a bulk reply */
 void addReplyBulk(client *c, robj *obj) {
+    /* A spill can close the client between fragments. Prepare once only when
+     * all three fragments can append to the same pending plain buffer. */
+    if (onServerMainThread() && server.io_threads_num == 1 && c->io_read_state == CLIENT_IDLE &&
+        c->io_write_state == CLIENT_IDLE && c->conn && !c->flag.partitioned && !c->flag.fastpath &&
+        !c->flag.pending_read && !c->flag.pending_read_deferred && c->bufpos && !c->flag.buf_encoded &&
+        !c->flag.executor && !c->flag.fake && !c->flag.module && !c->flag.script && !c->flag.primary &&
+        !c->flag.replica && !c->flag.monitor && !c->flag.pubsub && !c->slot_migration_job && !c->flag.blocked &&
+        !c->flag.import_source && !c->flag.pushing && !c->flag.close_after_reply && !c->flag.close_after_command &&
+        !c->flag.close_asap && !c->flag.reply_off && !c->flag.reply_skip &&
+        !server.debug_client_enforce_reply_list && !isDeferredReplyEnabled(c) && !listLength(c->reply) &&
+        sdsEncodedObject(obj) && !isCopyAvoidPreferred(c, obj)) {
+        sds value = objectGetVal(obj);
+        size_t len = sdslen(value);
+        size_t framing = len < OBJ_SHARED_BULKHDR_LEN ? OBJ_SHARED_HDR_STRLEN(len) + 2 : LONG_STR_SIZE + 5;
+        size_t available = c->buf_usable_size - c->bufpos;
+        if (available >= framing && len <= available - framing) {
+            addReplyBulkCBuffer(c, value, len);
+            return;
+        }
+    }
     if (tryAvoidBulkStrCopyToReply(c, obj) == C_OK) {
         /* If copy avoidance allowed, then we explicitly maintain net_output_bytes_curr_cmd.
          * We determine per-reply if tracking is enabled by checking the config in the main thread. */

@@ -474,6 +474,180 @@ static void freeReplyOffloadClient(client *c) {
     zfree(c);
 }
 
+TEST_F(NetworkingTest, CopiedBulkFitsOrSpillsIntoReplyList) {
+    const char wire[] = "*1\r\n$3\r\na\0b\r\n";
+    const size_t length = sizeof(wire) - 1;
+    const size_t capacities[] = {length + 16, length, length - 1};
+    user default_user = {};
+    default_user.flags = USER_FLAG_NOPASS;
+    user *previous_user = DefaultUser;
+    DefaultUser = &default_user;
+    pthread_t main_thread = server.main_thread_id;
+    server.main_thread_id = pthread_self();
+    int threads = server.io_threads_num;
+    int mode = server.copy_avoid_mode;
+    server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
+    list *pending = server.clients_pending_write;
+    robj *previous_header = shared.bulkhdr[3];
+    shared.bulkhdr[3] = createStringObject("$3\r\n", 4);
+    robj *value = createStringObject("a\0b", 3);
+    server.io_threads_num = 1;
+    server.clients_pending_write = listCreate();
+
+    for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
+        client *c = createTestClient();
+        c->buf_usable_size = capacities[i];
+        addReplyProto(c, wire, 4);
+        addReplyBulk(c, value);
+
+        size_t used = capacities[i] < length ? capacities[i] : length;
+        EXPECT_EQ(used, c->bufpos);
+        EXPECT_EQ(used, c->buf_peak);
+        EXPECT_EQ(0, memcmp(wire, c->buf, used));
+        EXPECT_EQ(length, c->net_output_bytes_curr_cmd);
+        EXPECT_EQ(1u, value->refcount);
+        EXPECT_EQ(1u, c->flag.pending_write);
+        EXPECT_EQ(1u, listLength(server.clients_pending_write));
+        EXPECT_EQ(&c->clients_pending_write_node, listFirst(server.clients_pending_write));
+        EXPECT_EQ(used < length ? 1u : 0u, listLength(c->reply));
+        if (listFirst(c->reply)) {
+            clientReplyBlock *tail = (clientReplyBlock *)listNodeValue(listFirst(c->reply));
+            EXPECT_EQ(1u, tail->used);
+            EXPECT_EQ('\n', tail->buf[0]);
+        }
+        listUnlinkNode(server.clients_pending_write, &c->clients_pending_write_node);
+        freeReplyOffloadClient(c);
+    }
+    listRelease(server.clients_pending_write);
+    server.clients_pending_write = pending;
+    DefaultUser = previous_user;
+    server.main_thread_id = main_thread;
+    server.io_threads_num = threads;
+    server.copy_avoid_mode = mode;
+    decrRefCount(value);
+    decrRefCount(shared.bulkhdr[3]);
+    shared.bulkhdr[3] = previous_header;
+}
+
+TEST_F(NetworkingTest, CopiedBulkRespectsReplyRoutingAndSilencing) {
+    enum {
+        ForcedList,
+        Deferred,
+        Push,
+        CloseAsap,
+        CloseAfterReply,
+        ReplyOff,
+        ReplySkip,
+        Fake,
+        Primary,
+        Script,
+        Module,
+        Executor,
+        Pubsub,
+        Monitor,
+        Blocked,
+        NumCases
+    };
+    ClientFlags flags[NumCases] = {};
+    flags[Push].pushing = 1;
+    flags[Push].reply_off = 1;
+    flags[CloseAsap].close_asap = 1;
+    flags[CloseAfterReply].close_after_reply = 1;
+    flags[ReplyOff].reply_off = 1;
+    flags[ReplySkip].reply_skip = 1;
+    flags[Fake].fake = 1;
+    flags[Primary].primary = 1;
+    flags[Script].script = 1;
+    flags[Module].module = 1;
+    flags[Executor].executor = 1;
+    flags[Pubsub].pubsub = 1;
+    flags[Monitor].replica = flags[Monitor].monitor = 1;
+    flags[Blocked].blocked = 1;
+
+    /* Use a non-shared length so this fixture only needs the reply buffers. */
+    char text[100];
+    memset(text, 'x', sizeof(text));
+    robj *value = createRawStringObject(text, sizeof(text));
+    sds frame = sdscatlen(sdsnew("$100\r\n"), text, sizeof(text));
+    frame = sdscatlen(frame, "\r\n", 2);
+    user default_user = {};
+    default_user.flags = USER_FLAG_NOPASS;
+    user *previous_user = DefaultUser;
+    DefaultUser = &default_user;
+    pthread_t main_thread = server.main_thread_id;
+    server.main_thread_id = pthread_self();
+    int threads = server.io_threads_num;
+    int mode = server.copy_avoid_mode;
+    server.io_threads_num = 1;
+    server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
+    list *pushes = server.pending_push_messages;
+    client *current = ectx->current_client;
+    client *executing = ectx->executing_client;
+    for (int i = 0; i < NumCases; i++) {
+        SCOPED_TRACE(i);
+        client *c = createTestClient();
+        c->buf[0] = '+';
+        c->bufpos = 1;
+        c->flag = flags[i];
+        list *destination = NULL;
+        if (i == ForcedList) {
+            server.debug_client_enforce_reply_list = 1;
+            destination = c->reply;
+        } else if (i == Deferred) {
+            destination = c->deferred_reply = listCreate();
+            listSetFreeMethod(destination, freeClientReplyValue);
+            c->deferred_reply_bytes = 0;
+        } else if (i == Push) {
+            ectx->current_client = ectx->executing_client = c;
+            destination = server.pending_push_messages = listCreate();
+            listSetFreeMethod(destination, freeClientReplyValue);
+        }
+        addReplyBulk(c, value);
+        bool dropped = i >= CloseAsap && i <= Primary;
+        EXPECT_EQ(dropped ? 0u : sdslen(frame), c->net_output_bytes_curr_cmd);
+        EXPECT_EQ(0u, c->flag.pending_write);
+        EXPECT_EQ(1u, value->refcount);
+        if (destination) {
+            EXPECT_EQ(1u, listLength(destination));
+            if (listFirst(destination)) {
+                clientReplyBlock *block = (clientReplyBlock *)listNodeValue(listFirst(destination));
+                EXPECT_EQ(sdslen(frame), block->used);
+                EXPECT_EQ(0, memcmp(frame, block->buf, sdslen(frame)));
+            }
+        } else if (!dropped) {
+            EXPECT_EQ(0, memcmp(frame, c->buf + 1, sdslen(frame)));
+        }
+        EXPECT_EQ(destination || dropped ? 1u : 1 + sdslen(frame), c->bufpos);
+        if (destination && destination != c->reply) listRelease(destination);
+        freeReplyOffloadClient(c);
+        server.debug_client_enforce_reply_list = 0;
+        server.pending_push_messages = pushes;
+        ectx->current_client = current;
+        ectx->executing_client = executing;
+    }
+    /* A policy match can still fail write preparation on a silenced client. */
+    client *c = createTestClient();
+    c->bufpos = 1;
+    c->flag.reply_off = 1;
+    int floor = server.min_string_size_copy_avoid;
+    server.copy_avoid_mode = COPY_AVOID_MODE_STATIC;
+    server.min_string_size_copy_avoid = 1;
+    EXPECT_TRUE(testOnlyIsCopyAvoidPreferred(c, value));
+    addReplyBulk(c, value);
+    EXPECT_EQ(1u, c->bufpos);
+    EXPECT_EQ(0u, c->bulk_str_refs_added);
+    EXPECT_EQ(0u, c->net_output_bytes_curr_cmd);
+    EXPECT_EQ(1u, value->refcount);
+    freeReplyOffloadClient(c);
+    server.min_string_size_copy_avoid = floor;
+    DefaultUser = previous_user;
+    server.main_thread_id = main_thread;
+    server.io_threads_num = threads;
+    server.copy_avoid_mode = mode;
+    decrRefCount(value);
+    sdsfree(frame);
+}
+
 /* Each bulk offload puts 2 pointers to a reply buffer */
 #define PTRS_LEN (sizeof(void *) * 2)
 

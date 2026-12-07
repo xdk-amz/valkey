@@ -8,6 +8,35 @@ proc get_reply_buffer_size {cname} {
     return $rbufsize
 }
 
+start_server {tags {replybufsize needs:debug external:skip} overrides {avoid-copy-reply-mode off io-threads 1}} {
+    test {Copied MGET tail at the static buffer boundary} {
+        r debug replybuffer resizing 0
+        r debug replybuffer peak-reset-time never
+        set rd [valkey_client]
+        set id [$rd client id]
+        set size [get_field_in_client_list $id [r client list] rbs]
+        r set tail{t} xyz
+        # Allow for the array header, both bulk frames and the three-byte tail.
+        set exact [expr {$size - 4 - 5 - [string length $size] - 9}]
+        foreach forced {0 1} {
+            r debug client-enforce-reply-list $forced
+            foreach n [list 64 $exact [expr {$exact + 1}]] {
+                set pad [string repeat p $n]
+                r set pad{t} $pad
+                set before [get_field_in_client_list $id [r client list] rbp]
+                $rd write "MGET pad{t} tail{t}\r\n"
+                $rd flush
+                set frame "*2\r\n\$$n\r\n$pad\r\n\$3\r\nxyz\r\n"
+                assert_equal $frame [$rd rawread [string length $frame]]
+                set used [expr {$forced ? 0 : min($size, [string length $frame])}]
+                assert_equal [expr {max($before, $used)}] [get_field_in_client_list $id [r client list] rbp]
+            }
+        }
+        r debug client-enforce-reply-list 0
+        $rd close
+    }
+}
+
 start_server {tags {"replybufsize"}} {
     # Disable copy avoidance because it affects memory usage
     r config set min-io-threads-avoid-copy-reply 0

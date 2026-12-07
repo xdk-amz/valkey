@@ -534,3 +534,37 @@ start_server {tags {"obuf-limits external:skip logreqres:skip"}} {
         r config set io-threads 1
     } {OK} {tls:skip}
 }
+
+start_server {tags {obuf-limits external:skip needs:debug} overrides {io-threads 1 avoid-copy-reply-mode off}} {
+    test {Copied MGET closes on the first byte spilled under a hard output limit} {
+        r debug replybuffer resizing 0
+        set rd [valkey_client]
+        set id [$rd client id]
+        set size [get_field_in_client_list $id [r client list] rbs]
+        set n [expr {$size - 4 - 5 - [string length $size] - 9}]
+        set pad [string repeat p $n]
+        r mset pad{t} $pad tail{t} xyz
+        r config set client-output-buffer-limit {normal 1 0 0}
+        assert_equal [list $pad xyz] [$rd mget pad{t} tail{t}]
+        r append tail{t} z
+        set before [getInfoProperty [r info stats] client_output_buffer_limit_disconnections]
+        $rd write "MGET pad{t} tail{t}\r\n"
+        $rd flush
+        assert_equal {} [$rd rawread]
+        assert_equal [expr {$before + 1}] [getInfoProperty [r info stats] client_output_buffer_limit_disconnections]
+        $rd close
+
+        # Leave one byte for the next bulk header. Its list allocation closes
+        # the client before the payload or final CRLF can be accounted for.
+        set rd [valkey_client]
+        r append pad{t} xxxxxxxx
+        r config set commandlog-reply-larger-than 1
+        $rd write "MGET pad{t} tail{t}\r\n"
+        $rd flush
+        assert_equal {} [$rd rawread]
+        set entry [lindex [r commandlog get 1 large-reply] 0]
+        assert_equal MGET [lindex $entry 3 0]
+        assert_equal [expr {$size - 1 + 4}] [lindex $entry 2]
+        $rd close
+    }
+}
