@@ -1,6 +1,7 @@
 #include "valkeymodule.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 static size_t external_memory_used = 0;
@@ -97,6 +98,52 @@ int info_get_after_reset(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int ar
     return info_gets(ctx, argv, argc);
 }
 
+/* Sample the two staged rows on either side of a reset in AFTER_SLEEP. */
+static enum { SLEEP_IDLE, WAIT_AFTER_SLEEP, WAIT_BEFORE_SLEEP } sleep_phase;
+static long long sleep_counts[4];
+
+static void sleep_event(ValkeyModuleCtx *ctx, ValkeyModuleEvent event, uint64_t subevent, void *data) {
+    VALKEYMODULE_NOT_USED(event);
+    VALKEYMODULE_NOT_USED(data);
+    int after = subevent == VALKEYMODULE_SUBEVENT_EVENTLOOP_AFTER_SLEEP && sleep_phase == WAIT_AFTER_SLEEP;
+    int before = subevent == VALKEYMODULE_SUBEVENT_EVENTLOOP_BEFORE_SLEEP && sleep_phase == WAIT_BEFORE_SLEEP;
+    if (!after && !before) return;
+
+    ValkeyModuleServerInfoData *info = ValkeyModule_GetServerInfo(ctx, "cronstats");
+    const char *fields[] = {"cron_sl_before_sleep", "cron_sl_poll"};
+    for (int i = 0; i < 2; i++) {
+        const char *row = ValkeyModule_ServerInfoGetFieldC(info, fields[i]);
+        ValkeyModule_Assert(row && sscanf(row, "calls=%lld,", &sleep_counts[(after ? 0 : 2) + i]) == 1);
+    }
+    ValkeyModule_FreeServerInfo(ctx, info);
+    if (after) {
+        ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "CONFIG", "c", "RESETSTAT");
+        ValkeyModule_Assert(reply && ValkeyModule_CallReplyType(reply) == VALKEYMODULE_REPLY_STRING);
+        ValkeyModule_FreeCallReply(reply);
+        sleep_phase = WAIT_BEFORE_SLEEP;
+    } else {
+        sleep_phase = SLEEP_IDLE;
+    }
+}
+
+static int info_arm_sleep_counts(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    if (ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_EventLoop, sleep_event) == VALKEYMODULE_ERR)
+        return ValkeyModule_ReplyWithError(ctx, "Could not subscribe to sleep events");
+    sleep_phase = WAIT_AFTER_SLEEP;
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+static int info_sleep_counts(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    if (argc != 1) return ValkeyModule_WrongArity(ctx);
+    if (sleep_phase != SLEEP_IDLE) return ValkeyModule_ReplyWithSimpleString(ctx, "pending");
+    ValkeyModule_ReplyWithArray(ctx, 4);
+    for (int i = 0; i < 4; i++) ValkeyModule_ReplyWithLongLong(ctx, sleep_counts[i]);
+    return VALKEYMODULE_OK;
+}
+
 int info_getc(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return info_get(ctx, argv, argc, 'c');
 }
@@ -170,6 +217,11 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "info.get_after_reset", info_get_after_reset, "admin deny-script", 0, 0, 0) ==
         VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "info.arm_sleep_counts", info_arm_sleep_counts, "admin deny-script", 0, 0, 0) ==
+        VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "info.sleep_counts", info_sleep_counts, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx,"info.getc", info_getc,"",0,0,0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

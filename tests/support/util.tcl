@@ -177,6 +177,15 @@ proc getInfoProperty {infostr property} {
     }
 }
 
+proc wait_for_io_workers {workers} {
+    wait_for_condition 500 20 {
+        [getInfoProperty [set state [r info server]] io_threads_running] == $workers &&
+        [getInfoProperty $state io_threads_retiring] == 0
+    } else {
+        fail "Expected $workers running I/O workers and none retiring: $state"
+    }
+}
+
 # Return value for INFO property
 proc status {r property} {
     set _ [getInfoProperty [{*}$r info] $property]

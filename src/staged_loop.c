@@ -627,16 +627,31 @@ static void stagedReconcile(aeEventLoop *el) {
     stagedFollowMainLane();
 }
 
+/* Main lends afterSleep this iteration's samples until it has the module GIL.
+ * Only main accesses the pointer, and it is cleared before calling subscribers. */
+static struct stagedSleepSamples {
+    bool ran_before_sleep;
+    monotime before_sleep_us;
+    monotime poll_us;
+} *sl_pending_sleep;
+
+void stagedRecordSleepSamples(void) {
+    if (!sl_pending_sleep) return;
+    if (sl_pending_sleep->ran_before_sleep) cronStatsRecord(CRON_JOB_SL_BEFORE_SLEEP, sl_pending_sleep->before_sleep_us);
+    cronStatsRecord(CRON_JOB_SL_POLL, sl_pending_sleep->poll_us);
+    sl_pending_sleep = NULL;
+}
+
 /* Collect: the pre-sleep hook, the next ready batch from the epoll thread (waiting only when none
  * accumulated, bounded like aeProcessEvents), the post-sleep hook. */
 static void collectFDs(aeEventLoop *el) {
     uint64_t t0 = stagedNowNs();
     aeBeforeSleepProc *beforesleep = el->beforesleep;
-    monotime before_sleep_us = 0;
+    struct stagedSleepSamples samples = {.ran_before_sleep = beforesleep != NULL};
     if (beforesleep) {
         monotime bs = getMonotonicUs();
         beforesleep(el);
-        before_sleep_us = getMonotonicUs() - bs;
+        samples.before_sleep_us = getMonotonicUs() - bs;
     }
     uint64_t t1 = stagedNowNs();
     /* Write jobs queued by the pre-sleep hook run in the next phase; do not sleep on them. */
@@ -649,19 +664,18 @@ static void collectFDs(aeEventLoop *el) {
     if (fsync_cap >= 0 && (timeout < 0 || fsync_cap < timeout)) timeout = fsync_cap;
     monotime pl = getMonotonicUs();
     int n = pollerGetNextBatch(sl_poller, timeout);
-    monotime poll_us = getMonotonicUs() - pl; /* includes sleep when idle */
+    samples.poll_us = getMonotonicUs() - pl; /* includes sleep when idle */
     if (n < 0) {
         serverLog(LL_WARNING, "Staged event loop: poll failed: %s", strerror(errno));
         n = 0;
     }
     uint64_t t2 = stagedNowNs();
+    sl_pending_sleep = &samples;
     if (el->aftersleep) el->aftersleep(el, n);
     sl_main_ns[SL_T_BEFORESLEEP] += (t1 - t0) + (stagedNowNs() - t2);
     sl_main_ns[SL_T_POLL] += t2 - t1;
-    /* A module thread can read or reset cronstats while main polls without the GIL.
-     * Publish both samples after the sleep hook reacquires it. */
-    if (beforesleep) cronStatsRecord(CRON_JOB_SL_BEFORE_SLEEP, before_sleep_us);
-    cronStatsRecord(CRON_JOB_SL_POLL, poll_us);
+    /* No hook or no GIL handoff: the samples are still pending. */
+    stagedRecordSleepSamples();
 }
 
 /* Main, at the start of a read phase: hand the waiting read to whichever worker drains first, which
@@ -962,6 +976,8 @@ void testOnlyStagedStop(void) {
 
 void stagedMain(struct aeEventLoop *el) {
     aeMain(el);
+}
+void stagedRecordSleepSamples(void) {
 }
 int stagedLoopActive(void) {
     return 0;

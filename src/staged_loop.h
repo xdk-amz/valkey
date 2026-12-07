@@ -48,6 +48,8 @@ struct client;
 
 /* Main loop: staged iterations while staged mode is wanted, stock ae iterations otherwise. */
 void stagedMain(struct aeEventLoop *el);
+/* Main, with the module GIL: publish any pending staged before-sleep and poll samples. */
+void stagedRecordSleepSamples(void);
 /* Main thread: staged mode is on for the current iteration. */
 int stagedLoopActive(void);
 /* Main thread: IO threads enrolled in the staged loop. */

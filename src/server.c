@@ -2371,6 +2371,7 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
             moduleAcquireGIL();
             atomic_store_explicit(&server.module_gil_acquiring, 0, memory_order_relaxed);
             atomic_store_explicit(&server.module_gil_acquired, 1, memory_order_relaxed);
+            stagedRecordSleepSamples();
             moduleFireServerEvent(VALKEYMODULE_EVENT_EVENTLOOP, VALKEYMODULE_SUBEVENT_EVENTLOOP_AFTER_SLEEP, NULL);
             latencyEndMonitor(latency);
             latencyAddSampleIfNeeded("module-acquire-GIL", latency);
