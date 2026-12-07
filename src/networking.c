@@ -4597,8 +4597,9 @@ void commandProcessed(client *c) {
  * of processing the command; otherwise, C_OK is returned. */
 int processCommandAndResetClient(client *c) {
     int deadclient = 0;
-    client *old_client = ectx->current_client;
-    ectx->current_client = c;
+    execContext *const ctx = ectx;
+    client *old_client = ctx->current_client;
+    ctx->current_client = c;
     /* Commands of blocked clients served after this command can evict clients. Mark this
      * client so evictClients() skips it while it is still up the call stack. A client is
      * never processed again while it is already processing a command. */
@@ -4612,7 +4613,7 @@ int processCommandAndResetClient(client *c) {
         c->flag.processing_command = 0;
     }
 
-    if (ectx->current_client == NULL) {
+    if (ctx->current_client == NULL) {
         deadclient = 1;
     } else {
         /* processCommand() may return C_ERR with the client only scheduled for an
@@ -4622,11 +4623,11 @@ int processCommandAndResetClient(client *c) {
     /*
      * Restore the old client, this is needed because when a script
      * times out, we will get into this code from processEventsWhileBlocked.
-     * Which will cause to set the ectx->current_client. If not restored
+     * Which will cause to set the ctx->current_client. If not restored
      * we will return 1 to our caller which will falsely indicate the client
      * is dead and will stop reading from its buffer.
      */
-    ectx->current_client = old_client;
+    ctx->current_client = old_client;
     /* performEvictions may flush replica output buffers. This may
      * result in a replica, that may be the active client, to be
      * freed. */

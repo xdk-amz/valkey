@@ -122,6 +122,40 @@ start_server {tags {"modules"}} {
         r cmdresult.unsubscribe
     }
 
+    test {Module commandresult - EXEC reports each nested result in completion order} {
+        cleanup_callback
+        set repl [attach_to_replication_stream]
+        r set marker before
+        assert_replication_stream $repl {{select *} {set marker before}}
+        set id [r client id]
+        r cmdresult.register all
+        r multi
+        r SET value string
+        r lrange value 0 -1
+        assert_error {WRONGTYPE*} {r exec}
+
+        set results {}
+        foreach entry [lreverse [r cmdresult.getlog 4]] {
+            assert_equal $id [dict get $entry client_id]
+            lappend results [list [dict get $entry command] [dict get $entry status] [dict get $entry dirty]]
+        }
+        assert_equal {{multi success 0} {set success 1} {lrange failure 0} {exec success 1}} $results
+        r cmdresult.unsubscribe
+
+        # One write propagates on its own. The marker delimits the transaction's output.
+        r SET marker after
+        set expected [format_command SET value string][format_command SET marker after]
+        fconfigure $repl -blocking 0
+        set bytes {}
+        wait_for_condition 100 10 {
+            [string length [append bytes [read $repl]]] >= [string length $expected]
+        } else {
+            fail "Incomplete replication stream: $bytes"
+        }
+        assert_equal $expected $bytes
+        close_replication_stream $repl
+    } {} {needs:repl}
+
     test {Module commandresult - Client ID is captured} {
         cleanup_callback
         r cmdresult.register all

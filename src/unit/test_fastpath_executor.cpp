@@ -112,6 +112,48 @@ class FastpathExecutorTest : public ::testing::Test {
     }
 };
 
+TEST_F(FastpathExecutorTest, DispatchAccountsToTheActiveContext) {
+    execContext *saved = ectx;
+    execContext contexts[2] = {};
+    client *clients[2] = {createClient(NULL), createClient(NULL)};
+    for (int i = 0; i < 2; i++) {
+        clients[i]->flag.fake = 1;
+        contexts[i].current_client = clients[1 - i];
+        contexts[i].executing_client = clients[1 - i];
+    }
+
+    robj *key = createStringObject("counter", 7);
+    /* Re-enter the first context after processing a command in the second. */
+    for (int turn = 0; turn < 3; turn++) {
+        int i = turn % 2;
+        client *c = clients[i];
+        c->argc = c->argv_len = 2;
+        c->argv = (robj **)zmalloc(2 * sizeof(*c->argv));
+        c->argv[0] = createStringObject("incr", 4);
+        incrRefCount(key);
+        c->argv[1] = key;
+        c->argv_len_sum = 4 + 7;
+        c->read_flags = READ_FLAGS_PARSING_COMPLETED;
+        prepareCommand(c);
+        ectx = &contexts[i];
+        EXPECT_EQ(processCommandAndResetClient(c), C_OK);
+        EXPECT_EQ(ectx, &contexts[i]);
+        EXPECT_EQ(ectx->current_client, clients[1 - i]);
+        EXPECT_EQ(ectx->executing_client, clients[1 - i]);
+        EXPECT_EQ(ectx->in_call, 0);
+        EXPECT_EQ(ectx->execution_nesting, 0);
+        ectx = saved;
+    }
+    for (int i = 0; i < 2; i++) {
+        EXPECT_EQ(contexts[i].dirty, 2 - i);
+        EXPECT_EQ(contexts[i].stat_numcommands, 2 - i);
+        EXPECT_EQ(clients[i]->commands_processed, 2u - i);
+        freeClient(clients[i]);
+    }
+    dbDelete(server.db[0], key);
+    decrRefCount(key);
+}
+
 TEST_F(FastpathExecutorTest, MainExecutesWithOriginOnlyWhileClientIsUnmapped) {
     int sv[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);

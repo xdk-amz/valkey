@@ -49,6 +49,41 @@ start_server {} {
         assert {[$slave get foo] == 3}
     }
 
+    test {A woken client keeps its command count, tracking and write offset} {
+        set rd [valkey_deferring_client -1]
+        $rd hello 3
+        set id [dict get [$rd read] id]
+        set before [get_field_in_client_list $id [$master client list id $id] tot-cmds]
+        $rd blpop queue 0
+        wait_for_blocked_clients_count 1 100 10 -1
+        assert_equal $before [get_field_in_client_list $id [$master client list id $id] tot-cmds]
+        $master rpush queue item
+        assert_equal {queue item} [$rd read]
+        assert_equal [expr {$before + 1}] [get_field_in_client_list $id [$master client list id $id] tot-cmds]
+
+        $rd client tracking on
+        assert_equal OK [$rd read]
+        $rd get watched
+        assert_equal {} [$rd read]
+        $master set watched changed
+        assert_equal {invalidate watched} [$rd read]
+        assert_equal 1 [$master wait 1 5000]
+
+        # The replica has acknowledged the earlier commands but cannot acknowledge this write yet.
+        pause_process $slave_pid
+        $rd set committed value
+        set reply [$rd read]
+        $rd wait 1 100
+        set acks [$rd read]
+        resume_process $slave_pid
+        assert_equal OK $reply
+        assert_equal 0 $acks
+        $rd wait 1 5000
+        assert_equal 1 [$rd read]
+        assert_equal value [$slave get committed]
+        $rd close
+    }
+
     test {WAIT should not acknowledge 2 additional copies of the data} {
         $master incr foo
         assert {[$master wait 2 1000] <= 1}

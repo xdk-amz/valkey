@@ -2814,6 +2814,25 @@ start_server {tags {"scripting"}} {
 
 # Additional eval only tests
 start_server {tags {"scripting"}} {
+    test {Nested script calls restore the client after a command error} {
+        set id [r client id]
+        r config resetstat
+        assert_equal OK [r eval {return redis.call('set', KEYS[1], 'first')} 1 scriptkey]
+        assert_error {WRONGTYPE*} {
+            r eval {
+                redis.call('set', KEYS[1], 'second')
+                redis.call('lrange', KEYS[1], 0, -1)
+                redis.call('del', KEYS[1])
+            } 1 scriptkey
+        }
+        assert_equal $id [r client id]
+        assert_equal second [r get scriptkey]
+        assert_match {calls=2,*failed_calls=1*} [cmdrstat eval r]
+        assert_match {calls=2,*failed_calls=0*} [cmdrstat set r]
+        assert_match {calls=1,*failed_calls=1*} [cmdrstat lrange r]
+        assert_match {calls=1,*failed_calls=0*} [cmdrstat get r]
+    }
+
     test "Consistent eval error reporting" {
         r config resetstat
         r config set maxmemory 1
