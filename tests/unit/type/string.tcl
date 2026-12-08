@@ -298,6 +298,28 @@ start_server {tags {"string"}} {
         assert_equal final [r get route-rdb{t}]
     } {} {needs:repl}
 
+    foreach sync {{PSYNC ? -1} {SYNC}} {
+        test "MSET and MGET after a refused [lindex $sync 0] in the same pipeline" {
+            r set route-sync-a{t} old
+            r set route-sync-b{t} old
+            set rd [valkey_deferring_client]
+            test_defer [list $rd close]
+            # A named client's PING runs on main, keeping PONG pending through the handshake.
+            $rd client setname route-sync
+            assert_equal OK [$rd read]
+            set bytes [format_command PING]
+            append bytes [format_command {*}$sync] \
+                         [format_command MSET route-sync-a{t} a route-sync-b{t} b] \
+                         [format_command MGET route-sync-a{t} route-sync-b{t}]
+            $rd write $bytes
+            $rd flush
+            assert_equal PONG [$rd read]
+            assert_error {ERR SYNC and PSYNC are invalid with pending output} {$rd read}
+            assert_equal OK [$rd read]
+            assert_equal {a b} [$rd read]
+        } {} {needs:repl}
+    }
+
     test {MGET and MSET before and after leaving script debug mode} {
         set sha [r script load {return 42}]
         set rd [valkey_deferring_client]

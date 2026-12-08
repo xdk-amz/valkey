@@ -4876,7 +4876,7 @@ static int addKeysToIncrFindBatch(client *c,
             if (ht == NULL) continue;
             hashtableIncrementalFindInit(&incr_states[num++], ht, objectGetVal(keyobj));
         }
-    } else if (cmd->proc == clientImportSourceCommand || cmd->proc == replconfCommand ||
+    } else if (cmd->proc == clientImportSourceCommand || cmd->proc == replconfCommand || cmd->proc == syncCommand ||
                (cmd->proc == scriptCommand && !strcmp(cmd->declared_name, "debug"))) {
         /* Resume lookahead after the command has set the connection's role. */
         *max = num;
