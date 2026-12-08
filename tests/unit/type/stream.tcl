@@ -2147,6 +2147,9 @@ start_server {tags {stream needs:debug external:skip} overrides {io-threads 1}} 
         set frame "*2\r\n*2\r\n\$3\r\n1-0\r\n*2\r\n\$1\r\nf\r\n\$5\r\n$value\r\n"
         append frame "*2\r\n\$3\r\n2-0\r\n*2\r\n\$1\r\ng\r\n\$0\r\n\r\n"
         append frame "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n+PONG\r\n"
+        set padding [string repeat x [expr {8*1024*1024}]]
+        set header "\$[string length $padding]\r\n"
+        r set wire-padding $padding
         foreach force_list {0 1} {
             r debug client-enforce-reply-list $force_list
             foreach proto {2 3} {
@@ -2154,8 +2157,15 @@ start_server {tags {stream needs:debug external:skip} overrides {io-threads 1}} 
                 $rd write "HELLO $proto\r\n"
                 $rd flush
                 $rd read
-                # Withhold reads until the whole pipeline has executed. QUIT
-                # terminates the byte stream so extra or missing bytes are visible.
+                $rd client id
+                set id [$rd read]
+                set before [get_field_in_client_info [r client list id $id] tot-net-out]
+                $rd get wire-padding
+                assert_equal $header [$rd rawread [string length $header]]
+                assert {[get_field_in_client_info [r client list id $id] omem] > 0}
+
+                # Append behind a partially sent bulk. Hold the reader here until
+                # the marker shows the server has processed the whole pipeline.
                 $rd write [string repeat "XRANGE wirestream - +\r\nGET wirestream\r\nPING\r\n" 256]
                 $rd write "SET wire-done $proto-$force_list\r\nQUIT\r\n"
                 $rd flush
@@ -2164,7 +2174,12 @@ start_server {tags {stream needs:debug external:skip} overrides {io-threads 1}} 
                 } else {
                     fail "XRANGE pipeline did not drain"
                 }
-                assert_equal "[string repeat $frame 256]+OK\r\n+OK\r\n" [$rd rawread]
+                set info [r client list id $id]
+                set sent [expr {[get_field_in_client_info $info tot-net-out] - $before}]
+                assert {$sent >= [string length $header] && $sent < [string length $header] + [string length $padding]}
+                assert_equal 0 [string compare $padding [$rd rawread [string length $padding]]]
+                # QUIT terminates the stream so a trailing byte is visible too.
+                assert_equal "\r\n[string repeat $frame 256]+OK\r\n+OK\r\n" [$rd rawread]
                 $rd close
             }
         }

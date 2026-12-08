@@ -64,6 +64,7 @@ int inMainThread(void);
 int clusterSlotStatsEnabled(int slot);
 
 /* Wrapper functions for static functions in networking.c */
+bool testOnlyAddReplyBulkCBuffer(client *c, const void *p, size_t len, int (*ioThreadCount)(void));
 void testOnlyPostWriteToReplica(client *c);
 void testOnlyWriteToReplica(client *c);
 void testOnlyBackupAndUpdateClientArgv(client *c, int new_argc, robj **new_argv);
@@ -774,6 +775,35 @@ static clientReplyBlock *makePlainReplyBlock(size_t size, size_t used, char fill
     return blk;
 }
 
+static int singleIOThread(void) {
+    return 1;
+}
+
+static int unexpectedWorkerThreadCountRead(void) {
+    ADD_FAILURE() << "Module reply worker consulted the configured I/O thread count";
+    return 1;
+}
+
+static void *appendModuleBulkReply(void *arg) {
+    client *c = (client *)arg;
+    EXPECT_FALSE(testOnlyAddReplyBulkCBuffer(c, "abc", 3, unexpectedWorkerThreadCountRead));
+    return NULL;
+}
+
+TEST_F(NetworkingTest, ModuleBulkReplyAvoidsThreadCountRead) {
+    if (!shared.bulkhdr[0]) createSharedObjects();
+    client *c = createTestClient();
+    c->conn = NULL;
+    c->flag.module = c->flag.fake = 1;
+    pthread_t worker;
+    ASSERT_EQ(0, pthread_create(&worker, NULL, appendModuleBulkReply, c));
+    ASSERT_EQ(0, pthread_join(worker, NULL));
+    EXPECT_EQ(9u, c->bufpos);
+    EXPECT_EQ(0, memcmp(c->buf, "$3\r\nabc\r\n", 9));
+    EXPECT_EQ(9u, c->net_output_bytes_curr_cmd);
+    freeReplyOffloadClient(c);
+}
+
 TEST_F(NetworkingTest, BulkCBufferFrameBoundaries) {
     if (!shared.bulkhdr[0]) createSharedObjects();
     int old_threads = server.io_threads_num;
@@ -813,7 +843,8 @@ TEST_F(NetworkingTest, BulkCBufferFrameBoundaries) {
                     start[-1] = 'B';
                 }
 
-                addReplyBulkCBuffer(c, payload, len);
+                bool direct = testOnlyAddReplyBulkCBuffer(c, payload, len, singleIOThread);
+                EXPECT_EQ(!spill && len <= 512, direct);
                 EXPECT_EQ(7 + framelen, c->net_output_bytes_curr_cmd);
                 EXPECT_EQ(0, memcmp(start, frame, fit));
                 EXPECT_EQ(use_list ? 'T' : 'B', start[-1]);

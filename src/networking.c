@@ -1651,9 +1651,7 @@ void addReplyBulk(client *c, robj *obj) {
  * fragment writer. A deferred aggregate length can precede a writable tail. */
 static bool tryAppendShortBulk(client *c, const void *p, size_t len) {
     if (c->io_read_state != CLIENT_IDLE || c->io_write_state != CLIENT_IDLE || c->io_last_written.buf ||
-        c->flag.close_after_reply || c->flag.pushing || c->flag.fake || c->flag.script || c->flag.module ||
-        c->flag.executor || c->flag.blocked || c->flag.replica || getClientType(c) != CLIENT_TYPE_NORMAL ||
-        isDeferredReplyEnabled(c))
+        getClientType(c) != CLIENT_TYPE_NORMAL || isDeferredReplyEnabled(c))
         return false;
 
     size_t hdrlen = len < OBJ_SHARED_BULKHDR_LEN ? OBJ_SHARED_HDR_STRLEN(len) : 3 + digits10(len);
@@ -1698,13 +1696,32 @@ static bool tryAppendShortBulk(client *c, const void *p, size_t len) {
     return true;
 }
 
-/* Add a C buffer as bulk reply */
-void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
-    if (prepareClientToWrite(c) != C_OK) return;
-    if (server.io_threads_num == 1 && len <= BULK_REPLY_FUSE_LIMIT && tryAppendShortBulk(c, p, len)) return;
+static int bulkReplyIOThreadCount(void) {
+    return server.io_threads_num;
+}
+
+/* Return whether the whole frame was appended directly. */
+static inline bool appendBulkCBuffer(client *c, const void *p, size_t len, int (*ioThreadCount)(void)) {
+    if (prepareClientToWrite(c) != C_OK) return false;
+    /* A module worker may reply without the module lock. Exclude worker-owned
+     * clients before consulting configuration that main can change. */
+    if (len <= BULK_REPLY_FUSE_LIMIT && !c->flag.close_after_reply && !c->flag.pushing && !c->flag.fake &&
+        !c->flag.script && !c->flag.module && !c->flag.blocked && !c->flag.replica && !c->flag.executor &&
+        ioThreadCount() == 1 && tryAppendShortBulk(c, p, len))
+        return true;
     _addReplyLongLongWithPrefix(c, len, '$');
     _addReplyToBufferOrList(c, p, len);
     _addReplyToBufferOrList(c, "\r\n", 2);
+    return false;
+}
+
+/* Add a C buffer as bulk reply */
+void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
+    appendBulkCBuffer(c, p, len, bulkReplyIOThreadCount);
+}
+
+bool testOnlyAddReplyBulkCBuffer(client *c, const void *p, size_t len, int (*ioThreadCount)(void)) {
+    return appendBulkCBuffer(c, p, len, ioThreadCount);
 }
 
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
