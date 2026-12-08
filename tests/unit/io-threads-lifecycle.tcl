@@ -676,28 +676,38 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"}} {
 start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io-threads 1 io-threads-always-active yes}} {
     test {Lifecycle: existing sockets keep numbered SET and GET replies through a full resize} {
         set clients [list [lc_client] [lc_client]]
+        foreach c $clients { test_defer [list $c close] }
+        test_defer {r client unpause}
         set seq 0
         foreach threads {1 2 8 32 8 2 1} {
+            r client pause 30000 write
             foreach c $clients {
                 set p {}
                 for {set i $seq} {$i < $seq + 64} {incr i} {
-                    append p [lc_resp SET lc:$c $i] [lc_resp GET lc:$c]
+                    append p [lc_resp SET lc:$c $c-$i] [lc_resp GET lc:$c]
                 }
                 $c write $p
                 $c flush
             }
-            incr seq 64
+            # Both first SETs must still be waiting when CONFIG changes the count.
+            wait_for_blocked_clients_count 2
             assert_equal OK [r config set io-threads $threads]
+            assert_equal 2 [s blocked_clients]
+            r client unpause
+            foreach c $clients {
+                for {set i $seq} {$i < $seq + 64} {incr i} {
+                    assert_equal OK [$c read]
+                    assert_equal $c-$i [$c read]
+                }
+                $c echo end-$c-$seq
+                assert_equal end-$c-$seq [$c read]
+            }
+            incr seq 64
         }
         lc_wait_settled
         foreach c $clients {
-            $c echo end
-            for {set i 0} {$i < $seq} {incr i} {
-                assert_equal OK [$c read]
-                assert_equal $i [$c read]
-            }
-            assert_equal end [$c read]
-            $c close
+            $c ping
+            assert_equal PONG [$c read]
         }
     }
 
@@ -721,26 +731,28 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io
     }
 }
 
+source tests/support/replication-fragments.tcl
+
 start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io-threads 2 io-threads-always-active yes}} {
     test {Lifecycle: drain a partial bulk and issue another read on its socket after downscale} {
         set c [lc_ctl_client]
+        test_defer [list $c close]
         $c client id
         set id [$c read]
         set value [string repeat 0123456789abcdef 1048576]
         r set lc:pressure $value
         $c get lc:pressure
+        set fd [$c channel]
+        set prefix "\$[string length $value]\r\n[string range $value 0 4095]"
+        assert_equal $prefix [read_wire_bytes $fd [string length $prefix] "bulk prefix before downscale"]
         wait_for_condition 100 20 {
             [get_field_in_client_info [r client list id $id] omem] > 0
         } else { fail "client output did not back up" }
         assert_equal OK [r config set io-threads 1]
         lc_wait_settled
-        set fd [$c channel]
-        assert_equal "\$[string length $value]\r" [gets $fd]
-        assert_equal [string range $value 0 4095] [read $fd 4096]
         $c echo after-bulk
         assert_equal [string range $value 4096 end] [read $fd [expr {[string length $value] - 4096}]]
         assert_equal "\r\n" [read $fd 2]
         assert_equal after-bulk [$c read]
-        $c close
     }
 }

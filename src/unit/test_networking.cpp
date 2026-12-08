@@ -533,6 +533,50 @@ static void freeReplyOffloadClient(client *c) {
     zfree(c);
 }
 
+TEST_F(NetworkingTest, PendingWriteAtSocketCapacity) {
+    const char reply[] = "$4\r\nbulk\r\n";
+    const size_t len = sizeof(reply) - 1;
+    list *saved_pending = server.clients_pending_write;
+    int saved_threads = server.io_threads_num;
+    int saved_active = server.active_io_threads_num;
+    server.clients_pending_write = listCreate();
+    server.io_threads_num = server.active_io_threads_num = 1;
+
+    for (size_t capacity = len - 1; capacity <= len; capacity++) {
+        fakeConnection *fc = connCreateFake(2 * len);
+        fc->buf_size = capacity;
+        fc->conn.state = CONN_STATE_CONNECTED;
+        client *c = createTestClient();
+        c->conn = &fc->conn;
+        connSetPrivateData(c->conn, c);
+        memcpy(c->buf, reply, len);
+        c->bufpos = len;
+        listInitNode(&c->clients_pending_write_node, c);
+        putClientInPendingWriteQueue(c);
+
+        EXPECT_EQ(handleClientsWithPendingWrites(), 1);
+        EXPECT_EQ(listLength(server.clients_pending_write), 0u);
+        EXPECT_EQ(fc->written, capacity);
+        EXPECT_EQ(memcmp(fc->buffer, reply, capacity), 0);
+        EXPECT_EQ(connHasWriteHandler(c->conn), capacity < len);
+        if (c->conn->write_handler) {
+            /* Leave room for a duplicate so that a restarted write is observable. */
+            fc->buf_size = 2 * len;
+            c->conn->write_handler(c->conn);
+        }
+        EXPECT_EQ(fc->written, len);
+        EXPECT_EQ(memcmp(fc->buffer, reply, len), 0);
+        EXPECT_FALSE(clientHasPendingReplies(c));
+        EXPECT_FALSE(connHasWriteHandler(c->conn));
+        connFreeFake(fc);
+        freeReplyOffloadClient(c);
+    }
+    listRelease(server.clients_pending_write);
+    server.clients_pending_write = saved_pending;
+    server.io_threads_num = saved_threads;
+    server.active_io_threads_num = saved_active;
+}
+
 /* Each bulk offload puts 2 pointers to a reply buffer */
 #define PTRS_LEN (sizeof(void *) * 2)
 

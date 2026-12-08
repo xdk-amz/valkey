@@ -292,6 +292,16 @@ start_server {tags {"aof wait external:skip tls:skip logreqres:skip"} overrides 
     }
 }
 
+source tests/support/replication-fragments.tcl
+
+proc fao_ack_offset {tap primary offset} {
+    puts -nonewline $tap [fao_resp REPLCONF ACK $offset]
+    flush $tap
+    wait_for_condition 100 10 {
+        [string match "*offset=$offset,*" [$primary info replication]]
+    } else { fail "primary did not observe ACK $offset" }
+}
+
 start_server {tags {"aof repl external:skip tls:skip"} overrides {io-threads 1 appendonly yes appendfsync always repl-diskless-sync no save ""}} {
     set primary [srv 0 client]
     $primary select 0
@@ -314,19 +324,36 @@ start_server {tags {"aof repl external:skip tls:skip"} overrides {io-threads 1 a
             set getack [fao_resp REPLCONF GETACK *]
             foreach n {2 8 32 8 2 1} {
                 set offset [status $primary master_repl_offset]
-                $c write "[fao_resp CONFIG SET io-threads $n][fao_resp MULTI][fao_resp SET fao:seq before-$n][fao_resp GETSET fao:seq after-$n][fao_resp EXEC][fao_resp WAIT 1 5000][fao_resp GET fao:seq]"
+                # Only the capture socket may acknowledge this transaction during WAIT.
+                pause_process [srv 0 pid]
+                $c write "[fao_resp CONFIG SET io-threads $n][fao_resp MULTI][fao_resp SET fao:seq before-$n][fao_resp GETSET fao:seq after-$n][fao_resp EXEC]"
                 $c flush
-                foreach reply [list OK OK QUEUED QUEUED [list OK before-$n] 1 after-$n] {
+                # GETSET propagates as SET. Count through the last byte of EXEC.
+                set frames "[fao_resp MULTI][fao_resp SET fao:seq before-$n][fao_resp SET fao:seq after-$n][fao_resp EXEC]"
+                set target [expr {$offset + [string length $frames]}]
+                assert_equal $frames [read_wire_bytes $tap [string length $frames] "rewritten transaction"]
+                assert_equal $target [status $primary master_repl_offset]
+                append aof $frames
+
+                fao_ack_offset $tap $primary [expr {$target - 1}]
+                $c write "[fao_resp WAIT 1 100][fao_resp GET fao:seq]"
+                $c flush
+                foreach reply [list OK OK QUEUED QUEUED [list OK before-$n] 0 after-$n] {
                     assert_equal $reply [$c read]
                 }
-                # GETSET is propagated as SET. GETACK, if needed by WAIT, is replica-only.
-                set frames "[fao_resp MULTI][fao_resp SET fao:seq before-$n][fao_resp SET fao:seq after-$n][fao_resp EXEC]"
-                append aof $frames
+                assert_equal $getack [read_wire_bytes $tap [string length $getack] "replica GETACK"]
+                set end [expr {$target + [string length $getack]}]
+                assert_equal $end [status $primary master_repl_offset]
+
+                # The issuing socket still waits on EXEC. Its satisfied WAIT sends no GETACK.
+                fao_ack_offset $tap $primary $target
+                $c write "[fao_resp WAIT 1 30000][fao_resp GET fao:seq]"
+                $c flush
+                assert_equal ":1\r\n" [read_wire_bytes [$c channel] 4 "WAIT at the EXEC offset"]
+                assert_equal after-$n [$c read]
+                assert_equal $end [status $primary master_repl_offset]
                 assert_equal $aof [read_binary_file $path]
-                set end [status $primary master_repl_offset]
-                if {$end > $offset + [string length $frames]} { append frames $getack }
-                assert_equal [expr {$offset + [string length $frames]}] $end
-                assert_equal $frames [read $tap [string length $frames]]
+                resume_process [srv 0 pid]
                 wait_for_ofs_sync $primary $replica
                 assert_equal [$primary debug digest] [$replica debug digest]
             }
