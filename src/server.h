@@ -1541,32 +1541,16 @@ typedef struct client {
     ClientModuleData *module_data;    /* Required for Module operations. lazily initialized when first needed */
     multiState *mstate;               /* MULTI/EXEC state, lazily initialized when first needed */
     blockingState *bstate;            /* Blocking state, lazily initialized when first needed */
-    /* Output buffer and reply handling */
-    long duration;                       /* Current command duration. Used for measuring latency of blocking/non-blocking cmds */
-    char *buf;                           /* Output buffer */
-    size_t buf_usable_size;              /* Usable size of buffer. */
-    list *reply;                         /* List of reply objects to send to the client. */
-    listNode *io_last_reply_block;       /* Last client reply block when sent to IO thread */
-    size_t io_last_bufpos;               /* The client's bufpos at the time it was sent to the IO thread */
-    LastWrittenBuf io_last_written;      /* Track state for last written buffer */
-    unsigned long long reply_bytes;      /* Tot bytes of objects in reply list. */
-    listNode clients_pending_write_node; /* list node in clients_pending_write or in clients_pending_io_write list */
-    listNode clients_pending_read_node;  /* list node in clients_pending_read (strict-offload deferred reads) */
+    long duration;                    /* Current command duration. Used for measuring latency of blocking/non-blocking cmds */
 
-    uint64_t bulk_str_refs_added;                           /* Object references ever added to the reply buffers. */
-    uint64_t bulk_str_refs_released;                        /* Object references ever released from them. */
-    struct pendingDatabaseFreeWaits *pending_db_free_waits; /* Async flushes waiting on this client's references. */
-
+    /* Keep the fields used together by ordinary reply appends contiguous. */
+    char *buf;                                    /* Output buffer */
+    size_t buf_usable_size;                       /* Usable size of buffer. */
     size_t bufpos;
-    payloadHeader *last_header; /* Pointer to the last header in a buffer when using copy avoidance */
-    int original_argc;          /* Num of arguments of original command if arguments were rewritten. */
-    robj **original_argv;       /* Arguments of original command if arguments were rewritten. */
-    uint32_t redact_arg_bitmap; /* Bitmap of argument indexes that should be redacted in logs. */
-    uint32_t acl_epoch_seen;    /* acl-offload: low 32 bits of the ACL epoch the IO thread observed before
-                                 * tagging this command's ALLOW verdict; on the executor, copied from the
-                                 * entry before processCommand. Main honours READ_FLAGS_ACL_ALLOWED only
-                                 * while this still equals the global epoch. Fills the padding hole next to
-                                 * redact_arg_bitmap; unused when acl-offload is off. */
+    list *reply;                                  /* List of reply objects to send to the client. */
+    unsigned long long net_output_bytes_curr_cmd; /* Total network output bytes sent to this client, by the current command. */
+    size_t buf_peak;                              /* Peak used size of buffer in last 5 sec interval. */
+
     /* Client flags and state indicators */
     union {
         struct {
@@ -1586,18 +1570,22 @@ typedef struct client {
     uint8_t resp;                         /* RESP protocol version. Can be 2 or 3. */
     uint8_t cur_tid;                      /* ID of IO thread currently performing IO for this client */
     uint8_t io_tid;                       /* IO thread whose epoll set watches this client's socket (partitioned clients only) */
-    uint8_t ring_seen;                    /* Commands of this client seen so far in the ring batch being formed (main thread only) */
-    uint32_t fp_inflight;                 /* Fast path: commands of this client batched for main and not yet replied */
-    uint16_t fp_held;                     /* Fast path: commands main handed back unexecuted, now first in argv + cmd_queue */
-    sds fp_out;                           /* Fast path: output not yet written */
-    listNode io_owner_node;               /* Link in main's list of staged fast-path clients, or of the IO thread a partitioned client is routed to */
-    listNode fp_stage_node;               /* Staged loop: link in the leaving list of the IO thread that saw the client leave */
-    PeerIdentity fp_peer;                 /* Fast path: peer captured at admission, copied by the IO thread into each command entry */
-    PeerIdentity fp_local;                /* Fast path: local address captured at admission */
-    int8_t fp_conn_type;                  /* Fast path: origin connection type (CONN_TYPE_*) captured at admission, copied into each command entry */
-    uint8_t fp_read_wants_write;          /* Fast path: the last read of the transport waits for the socket to be writable (TLS) */
-    const CommandOrigin *origin;          /* Executor only: origin of the entry being executed, valid until the batch returns */
-    struct ClientControl *control;        /* Fast-path control: allocated at the first fast-path admission, reclaimed at free. NULL until then. */
+
+    listNode *io_last_reply_block;       /* Last client reply block when sent to IO thread */
+    size_t io_last_bufpos;               /* The client's bufpos at the time it was sent to the IO thread */
+    LastWrittenBuf io_last_written;      /* Track state for last written buffer */
+    unsigned long long reply_bytes;      /* Tot bytes of objects in reply list. */
+    listNode clients_pending_write_node; /* list node in clients_pending_write or in clients_pending_io_write list */
+
+    payloadHeader *last_header; /* Pointer to the last header in a buffer when using copy avoidance */
+    int original_argc;          /* Num of arguments of original command if arguments were rewritten. */
+    robj **original_argv;       /* Arguments of original command if arguments were rewritten. */
+    uint32_t redact_arg_bitmap; /* Bitmap of argument indexes that should be redacted in logs. */
+    uint32_t acl_epoch_seen;    /* acl-offload: low 32 bits of the ACL epoch the IO thread observed before
+                                 * tagging this command's ALLOW verdict; on the executor, copied from the
+                                 * entry before processCommand. Main honours READ_FLAGS_ACL_ALLOWED only
+                                 * while this still equals the global epoch. Fills the padding hole next to
+                                 * redact_arg_bitmap; unused when acl-offload is off. */
     /* In updateClientMemoryUsage() we track the memory usage of
      * each client and add it to the sum of all the clients of a given type,
      * however we need to remember what was the old contribution of each
@@ -1610,9 +1598,7 @@ typedef struct client {
     unsigned long long net_input_bytes_curr_cmd;  /* Total network input bytes read for the* execution of this client's current command. */
     unsigned long long net_output_bytes;          /* Total network output bytes sent to this client. */
     unsigned long long commands_processed;        /* Total count of commands this client executed. */
-    unsigned long long net_output_bytes_curr_cmd; /* Total network output bytes sent to this client, by the current command. */
     _Atomic(size_t) io_tracked_reply_len;         /* Unreleased BULK_STR_REF reply bytes, counted by main as added. */
-    size_t buf_peak;                              /* Peak used size of buffer in last 5 sec interval. */
     int nwritten;                                 /* Number of bytes of the last write. */
     int nread;                                    /* Number of bytes of the last read. */
     int read_flags;                               /* Client Read flags - used to communicate the client read state. */
@@ -1647,6 +1633,26 @@ typedef struct client {
     listNode *throttle_node;           /* Node in throttler's client_queue */
     monotime throttle_start;           /* When this client was queued for throttling */
     struct trendCalculator *cob_trend; /* Per-replica COB size trend (NULL if not replica) */
+
+    listNode clients_pending_read_node; /* list node in clients_pending_read (strict-offload deferred reads) */
+
+    uint64_t bulk_str_refs_added;                           /* Object references ever added to the reply buffers. */
+    uint64_t bulk_str_refs_released;                        /* Object references ever released from them. */
+    struct pendingDatabaseFreeWaits *pending_db_free_waits; /* Async flushes waiting on this client's references. */
+
+    /* State used for staged command execution. */
+    uint8_t ring_seen;                    /* Commands of this client seen so far in the ring batch being formed (main thread only) */
+    uint32_t fp_inflight;                 /* Fast path: commands of this client batched for main and not yet replied */
+    uint16_t fp_held;                     /* Fast path: commands main handed back unexecuted, now first in argv + cmd_queue */
+    sds fp_out;                           /* Fast path: output not yet written */
+    listNode io_owner_node;               /* Link in main's list of staged fast-path clients, or of the IO thread a partitioned client is routed to */
+    listNode fp_stage_node;               /* Staged loop: link in the leaving list of the IO thread that saw the client leave */
+    PeerIdentity fp_peer;                 /* Fast path: peer captured at admission, copied by the IO thread into each command entry */
+    PeerIdentity fp_local;                /* Fast path: local address captured at admission */
+    int8_t fp_conn_type;                  /* Fast path: origin connection type (CONN_TYPE_*) captured at admission, copied into each command entry */
+    uint8_t fp_read_wants_write;          /* Fast path: the last read of the transport waits for the socket to be writable (TLS) */
+    const CommandOrigin *origin;          /* Executor only: origin of the entry being executed, valid until the batch returns */
+    struct ClientControl *control;        /* Fast-path control: allocated at the first fast-path admission, reclaimed at free. NULL until then. */
 #ifdef LOG_REQ_RES
     clientReqResInfo reqres;
 #endif

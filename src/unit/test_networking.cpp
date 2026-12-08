@@ -533,6 +533,91 @@ static void freeReplyOffloadClient(client *c) {
     zfree(c);
 }
 
+TEST_F(NetworkingTest, OrdinaryReplyFieldSpan) {
+    /* Measure offsets within the record, independently of the allocation address. */
+    client c;
+    size_t span = offsetof(client, buf_peak) + sizeof(c.buf_peak) - offsetof(client, buf);
+    size_t fields = sizeof(c.buf) + sizeof(c.buf_usable_size) + sizeof(c.bufpos) +
+                    sizeof(c.reply) + sizeof(c.net_output_bytes_curr_cmd) + sizeof(c.buf_peak);
+    EXPECT_LT(offsetof(client, buf), offsetof(client, buf_usable_size));
+    EXPECT_LT(offsetof(client, buf_usable_size), offsetof(client, bufpos));
+    EXPECT_LT(offsetof(client, bufpos), offsetof(client, reply));
+    EXPECT_LT(offsetof(client, reply), offsetof(client, net_output_bytes_curr_cmd));
+    EXPECT_LT(offsetof(client, net_output_bytes_curr_cmd), offsetof(client, buf_peak));
+    /* A 32-bit ABI may require padding before the 64-bit counter. */
+    EXPECT_LE(span, fields + alignof(unsigned long long) - 1);
+    EXPECT_EQ(offsetof(client, spec_acl_ok) % alignof(uint8_t), 0u);
+    EXPECT_EQ(offsetof(client, io_tracked_reply_len) % alignof(size_t), 0u);
+}
+
+TEST_F(NetworkingTest, PartialWriteAcrossStaticAndReferencedReplies) {
+    client *c = createTestClient();
+    const char expected[] = "+OK\r\n$5\r\na\0bcd\r\n";
+    size_t total = sizeof(expected) - 1;
+    size_t prefix = 5; /* The plain +OK reply. */
+    size_t partial = prefix + 6; /* Stop inside the referenced value. */
+    fakeConnection *fc = connCreateFake(total);
+    c->conn = &fc->conn;
+    fc->conn.state = CONN_STATE_CONNECTED;
+    size_t base_mem = getClientMemoryUsage(c, NULL);
+
+    user *saved_user = DefaultUser;
+    user u = {};
+    u.flags = USER_FLAG_NOPASS;
+    DefaultUser = &u;
+    int saved_mode = server.copy_avoid_mode;
+    int saved_floor = server.copy_avoid_current_floor;
+    server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
+    _addReplyToBufferOrList(c, expected, prefix);
+    /* The plain static buffer cannot hold a reference. The bulk goes on the list. */
+    server.copy_avoid_mode = COPY_AVOID_MODE_ADAPTIVE;
+    server.copy_avoid_current_floor = 1;
+    server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold = 0;
+    robj *obj = createRawStringObject("a\0bcd", 5);
+    addReplyBulk(c, obj);
+    server.copy_avoid_mode = saved_mode;
+    server.copy_avoid_current_floor = saved_floor;
+    server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold = -1;
+    DefaultUser = saved_user;
+
+    EXPECT_EQ(c->bufpos, prefix);
+    EXPECT_EQ(c->buf_peak, prefix);
+    EXPECT_EQ(listLength(c->reply), 1u);
+    EXPECT_EQ(c->bulk_str_refs_added, 1u);
+    EXPECT_EQ(c->net_output_bytes_curr_cmd, total);
+    EXPECT_EQ(c->net_output_bytes, 0u);
+    size_t output = 0;
+    size_t queued = c->reply_bytes + sizeof(listNode) + sizeof(clientReplyBlock) + total - prefix;
+    EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem + queued);
+    EXPECT_EQ(output, queued);
+
+    fc->buf_size = partial;
+    EXPECT_EQ(writeToClient(c), C_OK);
+    EXPECT_EQ(fc->written, partial);
+    EXPECT_EQ(memcmp(fc->buffer, expected, partial), 0);
+    EXPECT_EQ(c->net_output_bytes, partial);
+    EXPECT_EQ(c->bufpos, 0u);
+    EXPECT_EQ(obj->refcount, 2u);
+    EXPECT_EQ(c->bulk_str_refs_released, 0u);
+    EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem + queued);
+    EXPECT_EQ(output, queued);
+
+    fc->buf_size = total;
+    EXPECT_EQ(writeToClient(c), C_OK);
+    EXPECT_EQ(fc->written, total);
+    EXPECT_EQ(memcmp(fc->buffer, expected, total), 0);
+    EXPECT_EQ(c->net_output_bytes, total);
+    EXPECT_EQ(c->net_output_bytes_curr_cmd, total);
+    EXPECT_EQ(c->bulk_str_refs_released, 1u);
+    EXPECT_EQ(obj->refcount, 1u);
+    EXPECT_FALSE(clientHasPendingReplies(c));
+    EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem);
+    EXPECT_EQ(output, 0u);
+    decrRefCount(obj);
+    connFreeFake(fc);
+    freeReplyOffloadClient(c);
+}
+
 /* Each bulk offload puts 2 pointers to a reply buffer */
 #define PTRS_LEN (sizeof(void *) * 2)
 

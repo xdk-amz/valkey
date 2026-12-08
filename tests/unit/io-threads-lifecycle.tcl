@@ -514,6 +514,46 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io
     }
 }
 
+start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io-threads 1 io-threads-always-active yes io-threads-epoll-thread no}} {
+    test {Lifecycle: pending replies stay with their sockets through a full IO resize} {
+        r client setname fp-control
+        r select 0
+        set clients {}
+        for {set i 0} {$i < 2} {incr i} {
+            set c [lc_client]
+            $c client id
+            set id [$c read]
+            lassign [fconfigure [$c channel] -sockname] ip _ port
+            dict set clients $c [list $id "$ip:$port"]
+        }
+        foreach n {2 8 32 8 2 1} {
+            # Hold each socket's next command behind its own blocked read until
+            # after the resize. Distinct values expose crossed or reused nodes.
+            dict for {c identity} $clients {
+                lassign $identity id peer
+                $c blpop lc:q:$id 0
+                $c echo tail:$id:$n
+                $c flush
+            }
+            wait_for_blocked_clients_count [dict size $clients]
+            assert_equal OK [r config set io-threads $n]
+            lc_wait_settled
+            lc_wait_running [expr {$n - 1}]
+            dict for {c identity} $clients {
+                lassign $identity id peer
+                assert_match "id=$id addr=$peer *" [r client list id $id]
+                r lpush lc:q:$id value:$id:$n
+            }
+            dict for {c identity} $clients {
+                lassign $identity id peer
+                assert_equal [list lc:q:$id value:$id:$n] [$c read]
+                assert_equal tail:$id:$n [$c read]
+            }
+        }
+        dict for {c identity} $clients { $c close }
+    }
+}
+
 proc lc_epoll {} {
     return [getInfoProperty [r info fastpath] staged_epoll_thread]
 }
