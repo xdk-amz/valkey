@@ -1611,7 +1611,23 @@ void dismissHashtable(hashtable *ht) {
  * if found is provided. Returns false if no matching entry was found. */
 bool hashtableFind(hashtable *ht, const void *key, void **found) {
     if (hashtableSize(ht) == 0) return false;
-    uint64_t hash = hashKey(ht, key);
+    return hashtableFindWithHash(ht, key, hashKey(ht, key), found);
+}
+
+/* Hint the first bucket a find would visit. The caller retains only the hash,
+ * so a later find can rehash or use a different bucket array. */
+void hashtablePrefetchBucket(hashtable *ht, uint64_t hash) {
+    if (hashtableSize(ht) == 0) return;
+    size_t index = hash & expToMask(ht->bucket_exp[0]);
+    int table = 0;
+    if (ht->used[0] == 0 || (ht->rehash_idx >= 0 && index < (size_t)ht->rehash_idx)) {
+        table = 1;
+        index = hash & expToMask(ht->bucket_exp[1]);
+    }
+    valkey_prefetch(&ht->tables[table][index]);
+}
+
+bool hashtableFindWithHash(hashtable *ht, const void *key, uint64_t hash, void **found) {
     int pos_in_bucket = 0;
     bucket *b = findBucket(ht, hash, key, &pos_in_bucket, NULL);
     if (b) {

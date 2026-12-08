@@ -57,6 +57,7 @@ static int keyIsExpiredWithDictIndex(serverDb *db, robj *key, int dict_index);
 static int objectIsExpired(robj *val);
 static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref);
 static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
+static int removeExpireWithDictIndex(serverDb *db, robj *key, int dict_index);
 
 /* Lookup a key for read or write operations, or return NULL if the key is not
  * found in the specified DB. This function implements the functionality of
@@ -85,9 +86,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * Even if the key expiry is primary-driven, we can correctly report a key is
  * expired on replicas even if the primary is lagging expiring our key via DELs
  * in the replication link. */
-robj *lookupKey(serverDb *db, robj *key, int flags) {
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
-    robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
+static robj *lookupKeyResult(serverDb *db, robj *key, int flags, int dict_index, robj *val) {
     if (val) {
         /* Forcing deletion of expired keys on a replica makes the replica
          * inconsistent with the primary. We forbid it on readonly replicas, but
@@ -134,6 +133,23 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
     hotkeysRecordLookup(key, db->id, flags);
 
     return val;
+}
+
+robj *lookupKey(serverDb *db, robj *key, int flags) {
+    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+    robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
+    return lookupKeyResult(db, key, flags, dict_index, val);
+}
+
+robj *lookupKeyWithRoute(serverDb *db, robj *key, int flags, const keyRoute *route) {
+    void *val = NULL;
+    if (route->has_hash) {
+        kvstoreHashtableFindWithHash(db->keys, route->dict_index, objectGetVal(key), route->hash, &val);
+    } else {
+        /* An earlier write in this window may have populated this shard. */
+        val = dbFindWithDictIndex(db, objectGetVal(key), route->dict_index);
+    }
+    return lookupKeyResult(db, key, flags, route->dict_index, val);
 }
 
 /* Lookup a key for read operations, or return NULL if the key is not found
@@ -210,8 +226,7 @@ void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o) {
  *
  * If the update_if_existing argument is false, the program is aborted
  * if the key already exists; otherwise, it can fall back to dbOverwrite. */
-static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_existing) {
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+static void dbAddWithDictIndex(serverDb *db, robj *key, robj **valref, int update_if_existing, int dict_index) {
     void **oldref = NULL;
     if (update_if_existing) {
         oldref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
@@ -236,6 +251,10 @@ static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_
         notifyKeyspaceEvent(NOTIFY_NEW, "new", key, db->id);
     }
     *valref = val;
+}
+
+static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_existing) {
+    dbAddWithDictIndex(db, key, valref, update_if_existing, getKVStoreIndexUsingCachedSlot(objectGetVal(key)));
 }
 
 void dbAdd(serverDb *db, robj *key, robj **valref) {
@@ -374,11 +393,11 @@ int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
  * value should be stored.
  *
  * The program is aborted if the key was not already present. */
-static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref) {
+static void dbSetValueWithDictIndex(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref, int dict_index) {
     robj *val = *valref;
     if (oldref == NULL) {
-        int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
-        oldref = kvstoreHashtableFindRef(db->keys, dict_index, objectGetVal(key));
+        int index = dict_index >= 0 ? dict_index : getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+        oldref = kvstoreHashtableFindRef(db->keys, index, objectGetVal(key));
     }
     serverAssertWithInfo(NULL, key, oldref != NULL);
     robj *old = *oldref;
@@ -424,7 +443,7 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
         *oldref = new;
         /* Replace the old value at its location in the expire space. */
         if (expire >= 0) {
-            int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+            if (dict_index < 0) dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
             void **expireref = kvstoreHashtableFindRef(db->expires, dict_index, objectGetVal(key));
             serverAssert(expireref != NULL);
             *expireref = new;
@@ -443,6 +462,10 @@ static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, vo
 
     freeValueNeverOnMain(key, old, db->id);
     *valref = new;
+}
+
+static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref) {
+    dbSetValueWithDictIndex(db, key, valref, overwrite, oldref, -1);
 }
 
 /* Replace an existing key with a new value, we just replace value and don't
@@ -466,7 +489,7 @@ void dbReplaceValue(serverDb *db, robj *key, robj **valref) {
  * All the new keys in the database should be created via this interface.
  * The client 'c' argument may be set to NULL if the operation is performed
  * in a context where there is no clear client performing the operation. */
-void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+static inline void setKeyInternal(client *c, serverDb *db, robj *key, robj **valref, int flags, const keyRoute *route) {
     int keyfound = 0;
 
     if (flags & SETKEY_ALREADY_EXIST)
@@ -474,18 +497,34 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
     else if (flags & SETKEY_ADD_OR_UPDATE)
         keyfound = -1;
     else if (!(flags & SETKEY_DOESNT_EXIST))
-        keyfound = (lookupKeyWrite(db, key) != NULL);
+        keyfound = (route ? lookupKeyWithRoute(db, key, LOOKUP_WRITE, route) : lookupKeyWrite(db, key)) != NULL;
 
     if (!keyfound) {
-        dbAdd(db, key, valref);
+        if (route)
+            dbAddWithDictIndex(db, key, valref, 0, route->dict_index);
+        else
+            dbAdd(db, key, valref);
     } else if (keyfound < 0) {
         dbAddInternal(db, key, valref, 1);
     } else {
-        dbSetValue(db, key, valref, 1, NULL);
+        dbSetValueWithDictIndex(db, key, valref, 1, NULL, route ? route->dict_index : -1);
     }
     bgIteration_dbEntryModified(*valref);
-    if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
+    if (!(flags & SETKEY_KEEPTTL)) {
+        if (route)
+            removeExpireWithDictIndex(db, key, route->dict_index);
+        else
+            removeExpire(db, key);
+    }
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
+}
+
+void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
+    setKeyInternal(c, db, key, valref, flags, NULL);
+}
+
+void setKeyWithRoute(client *c, robj *key, robj **valref, const keyRoute *route) {
+    setKeyInternal(c, c->db, key, valref, 0, route);
 }
 
 /* Return a random key, in form of an Object.
@@ -2053,7 +2092,10 @@ void swapdbCommand(client *c) {
  *----------------------------------------------------------------------------*/
 
 int removeExpire(serverDb *db, robj *key) {
-    int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
+    return removeExpireWithDictIndex(db, key, getKVStoreIndexUsingCachedSlot(objectGetVal(key)));
+}
+
+static int removeExpireWithDictIndex(serverDb *db, robj *key, int dict_index) {
     void *popped;
     if (kvstoreHashtablePop(db->expires, dict_index, objectGetVal(key), &popped)) {
         robj *val = popped;

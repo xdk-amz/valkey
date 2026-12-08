@@ -71,6 +71,55 @@ class KvstoreTest : public ::testing::Test {
     }
 };
 
+/* Use a few seeded hashes to force chains of binary keys. */
+static uint64_t hashBinaryPair(const void *key) {
+    char group = ((const unsigned char *)key)[1] % 3;
+    return hashtableGenHashFunction(&group, 1);
+}
+
+static int compareBinaryPair(const void *a, const void *b) {
+    return memcmp(a, b, 2) == 0;
+}
+
+TEST_F(KvstoreTest, PrehashedFind) {
+    hashtableType type = KvstoreHashtableTestType;
+    type.hashFunction = hashBinaryPair;
+    type.keyCompare = compareBinaryPair;
+    type.entryDestructor = NULL;
+    kvstore *kvs = kvstoreCreate(&type, 1, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    unsigned char keys[36][2] = {};
+    for (int i = 0; i < 32; i++) {
+        keys[i][1] = i;
+        ASSERT_TRUE(kvstoreHashtableAdd(kvs, 0, keys[i]));
+    }
+    while (kvstoreRehashHashtable(kvs, 0, 1000)) {}
+    ASSERT_TRUE(kvstoreHashtableExpand(kvs, 0, 1024));
+    hashtable *ht = kvstoreGetHashtable(kvs, 0);
+    ASSERT_TRUE(hashtableIsRehashing(ht));
+    hashtablePauseRehashing(ht);
+    for (int i = 32; i < 36; i++) {
+        keys[i][1] = i;
+        ASSERT_TRUE(kvstoreHashtableAdd(kvs, 0, keys[i]));
+    }
+    for (int i = 0; i <= 36; i++) {
+        unsigned char query[2] = {0, (unsigned char)i};
+        uint64_t hash = kvstoreGetHash(kvs, query);
+        hashtablePrefetchBucket(ht, hash);
+        for (int shard = 0; shard <= 1; shard++) {
+            void *ordinary = NULL, *prehashed = NULL;
+            bool found = kvstoreHashtableFind(kvs, shard, query, &ordinary);
+            ASSERT_EQ(found, shard == 0 && i < 36);
+            ASSERT_EQ(found, kvstoreHashtableFindWithHash(kvs, shard, query, hash, &prehashed));
+            ASSERT_EQ(ordinary, prehashed);
+            if (found) {
+                ASSERT_EQ(prehashed, keys[i]);
+            }
+        }
+    }
+    hashtableResumeRehashing(ht);
+    kvstoreRelease(kvs);
+}
+
 TEST_F(KvstoreTest, kvstoreAdd16Keys) {
     int i;
 

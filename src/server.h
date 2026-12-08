@@ -4399,6 +4399,15 @@ robj *lookupKeyRead(serverDb *db, robj *key);
 robj *lookupKeyWrite(serverDb *db, robj *key);
 robj *lookupKeyReadOrReply(client *c, robj *key, robj *reply);
 robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply);
+/* Execution-local routing information for one MGET or MSET argument. */
+typedef struct keyRoute {
+    int dict_index;
+    bool has_hash;
+    uint64_t hash;
+} keyRoute;
+bool canRouteMultiKeyCommand(client *c);
+robj *lookupKeyWithRoute(serverDb *db, robj *key, int flags, const keyRoute *route);
+void setKeyWithRoute(client *c, robj *key, robj **valref, const keyRoute *route);
 robj *lookupKeyReadWithFlags(serverDb *db, robj *key, int flags);
 robj *lookupKeyWriteWithFlags(serverDb *db, robj *key, int flags);
 robj *objectCommandLookup(client *c, robj *key);

@@ -33,6 +33,7 @@
  */
 
 #include "server.h"
+#include "module.h"
 #include <math.h> /* isnan(), isinf() */
 #include <float.h>
 
@@ -569,12 +570,59 @@ void getrangeCommand(client *c) {
     }
 }
 
+/* Both queue lookahead and execution check this. Earlier queued commands can
+ * change the thread count or load a module before the command runs. */
+bool canRouteMultiKeyCommand(client *c) {
+    if (server.io_threads_num != 1 || !server.keyspace_shard_bits || server.cluster_enabled ||
+        server.main_read_batch || !c->conn || c->flag.primary || c->flag.replica || c->flag.pubsub ||
+        c->flag.blocked || c->flag.unblocked || c->flag.reexecuting_command || c->flag.multi ||
+        c->flag.argv_borrowed || c->slot_migration_job || server.in_exec || ProcessingEventsWhileBlocked)
+        return false;
+
+    /* The default build registers its built-in Lua engine as a static module. */
+    if (moduleCount() == 0) return true;
+    if (moduleCount() != 1) return false;
+    ValkeyModule *module = listNodeValue(listFirst(modules));
+    return module->is_static_module && !strcmp(module->name, "lua");
+}
+
+#define KEY_ROUTE_WINDOW 16
+
+/* Return the argument index just past this window. Hints are optional and
+ * only scalars survive to the lookup, including for duplicate MSET keys. */
+static int prepareKeyRoutes(client *c, int first, int stride, keyRoute *routes) {
+    int count = min(KEY_ROUTE_WINDOW, max(1, server.prefetch_batch_max_size));
+    count = min(count, (c->argc - first) / stride);
+    for (int i = 0; i < count; i++) {
+        sds key = objectGetVal(c->argv[first + stride * i]);
+        keyRoute *route = &routes[i];
+        route->dict_index = getKVStoreIndexForKey(key);
+        route->has_hash = false;
+        if (count > 1) {
+            hashtable *ht = kvstoreGetHashtable(c->db->keys, route->dict_index);
+            if (ht && hashtableSize(ht)) {
+                route->hash = kvstoreGetHash(c->db->keys, key);
+                route->has_hash = true;
+                hashtablePrefetchBucket(ht, route->hash);
+            }
+        }
+    }
+    return first + stride * count;
+}
+
 void mgetCommand(client *c) {
-    int j;
+    bool routed = canRouteMultiKeyCommand(c) && ectx->execution_nesting == 1;
+    keyRoute routes[KEY_ROUTE_WINDOW];
+    int first = 1, end = 1;
 
     addReplyArrayLen(c, c->argc - 1);
-    for (j = 1; j < c->argc; j++) {
-        robj *o = lookupKeyRead(c->db, c->argv[j]);
+    for (int j = 1; j < c->argc; j++) {
+        if (routed && j == end) {
+            first = j;
+            end = prepareKeyRoutes(c, first, 1, routes);
+        }
+        robj *o = routed ? lookupKeyWithRoute(c->db, c->argv[j], LOOKUP_NONE, &routes[j - first])
+                         : lookupKeyRead(c->db, c->argv[j]);
         if (o == NULL) {
             addReplyNull(c);
         } else {
@@ -606,8 +654,15 @@ void msetGenericCommand(client *c, int nx) {
         }
     }
 
+    bool routed = !nx && canRouteMultiKeyCommand(c) && ectx->execution_nesting == 1;
+    keyRoute routes[KEY_ROUTE_WINDOW];
+    int first = 1, end = 1;
     int setkey_flags = nx ? SETKEY_DOESNT_EXIST : 0;
     for (j = 1; j < c->argc; j += 2) {
+        if (routed && j == end) {
+            first = j;
+            end = prepareKeyRoutes(c, first, 2, routes);
+        }
         robj *val = c->argv[j + 1];
         if (c->flag.argv_borrowed) {
             /* If the client does not own the argv, we need to ensure that the value
@@ -617,7 +672,10 @@ void msetGenericCommand(client *c, int nx) {
             rewriteClientCommandArgument(c, j + 1, val);
         } else {
             if (!val->hasembkey) val = tryObjectEncoding(val);
-            setKey(c, c->db, c->argv[j], &val, setkey_flags);
+            if (routed)
+                setKeyWithRoute(c, c->argv[j], &val, &routes[(j - first) / 2]);
+            else
+                setKey(c, c->db, c->argv[j], &val, setkey_flags);
             incrRefCount(val);
             c->argv[j + 1] = val;
         }

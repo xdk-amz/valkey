@@ -239,6 +239,74 @@ start_server {tags {"string"}} {
         r mget foo{t} baazz{t} bar{t} myset{t}
     } {BAR {} FOO {}}
 
+    test {MGET across windows preserves raw replies and accounts for each lookup} {
+        r set route-hit{t} "x\x00y"
+        r sadd route-set{t} member
+        r debug set-active-expire 0
+        test_defer {r debug set-active-expire 1}
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        set keys [concat [lrepeat 14 route-hit{t}] {route-set{t} route-exp{t} route-hit{t} route-miss{t} route-exp{t}}]
+        set bulk "\$3\r\nx\x00y\r\n"
+        foreach proto {2 3} {
+            $rd write [format_command HELLO $proto]
+            $rd flush
+            $rd read
+            set null [expr {$proto == 2 ? "\$-1\r\n" : "_\r\n"}]
+            set expected "*19\r\n[string repeat $bulk 14]$null$null$bulk$null$null"
+            foreach batch {0 1 7 16 128} {
+                test_config_set r prefetch-batch-max-size $batch
+                r set route-exp{t} stale px 1
+                after 5
+                set hits [s keyspace_hits]
+                set misses [s keyspace_misses]
+                $rd mget {*}$keys
+                assert_equal $expected [$rd rawread [string length $expected]]
+                assert_equal 16 [expr {[s keyspace_hits] - $hits}]
+                assert_equal 3 [expr {[s keyspace_misses] - $misses}]
+            }
+        }
+    } {} {needs:debug}
+
+    test {MSET repeats a volatile key across windows in argument order} {
+        set key route-volatile{t}
+        r set $key old ex 3600
+        set watcher [valkey_client]
+        test_defer [list $watcher close]
+        $watcher watch $key
+        test_config_set r prefetch-batch-max-size 16
+        test_config_set r notify-keyspace-events {En$}
+        set sub [valkey_deferring_client]
+        test_defer [list $sub close]
+        psubscribe $sub {__keyevent@*}
+        set repl [attach_to_replication_stream true]
+        set pairs [list $key first]
+        set events [list set $key]
+        for {set i 1} {$i < 16} {incr i} {
+            lappend pairs route-$i{t} $i
+            lappend events new route-$i{t} set route-$i{t}
+        }
+        lappend pairs $key "last\x00value"
+        lappend events set $key
+        assert_equal OK [r MSET {*}$pairs]
+        assert_equal -1 [r pttl $key]
+        assert_equal "last\x00value" [r get $key]
+        $watcher multi
+        $watcher ping
+        assert_equal {} [$watcher exec]
+        foreach {event k} $events {
+            assert_match "pmessage __keyevent@* __keyevent@*__:$event $k" [$sub read]
+        }
+        assert_replication_stream $repl {{select *}}
+        set expected [format_command MSET {*}$pairs]
+        set captured ""
+        fconfigure $repl -blocking 0
+        wait_for_condition 100 10 {
+            [string length [append captured [read $repl]]] >= [string length $expected]
+        } else {fail "incomplete MSET replication frame"}
+        assert_equal $expected $captured
+    } {} {needs:repl}
+
     test {GETSET (set new value)} {
         r del foo
         list [r getset foo xyz] [r get foo]

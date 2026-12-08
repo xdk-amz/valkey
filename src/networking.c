@@ -4842,14 +4842,21 @@ void discardCommandQueue(client *c) {
     queue->off = queue->len = queue->cap = 0;
 }
 
-/* Returns the number of keys in the the incr_states array after adding keys. */
+/* Returns the number of keys in the incr_states array after adding keys. */
 static int addKeysToIncrFindBatch(client *c,
                                   struct serverCommand *cmd,
                                   robj **argv,
                                   int argc,
                                   hashtableIncrementalFindState *incr_states,
                                   int num,
-                                  int max) {
+                                  int *max) {
+    if ((cmd->proc == mgetCommand || (cmd->proc == msetCommand && argc % 2 == 1)) && canRouteMultiKeyCommand(c)) {
+        /* Execution will prefetch these keys. Charge their positions against
+         * lookahead without leaving holes in the incremental find states. */
+        int count = cmd->proc == mgetCommand ? argc - 1 : (argc - 1) / 2;
+        *max -= min(count, *max - num);
+        return num;
+    }
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
@@ -4860,7 +4867,7 @@ static int addKeysToIncrFindBatch(client *c,
             kvstore_idx = keyHashSlot(objectGetVal(first_key), sdslen(objectGetVal(first_key)));
         }
         hashtable *ht = kvstoreGetHashtable(c->db->keys, kvstore_idx);
-        for (int i = 0; i < numkeys && num < max; i++) {
+        for (int i = 0; i < numkeys && num < *max; i++) {
             robj *keyobj = argv[result.keys[i].pos];
             /* Standalone shards hold keys by their own hash, not by the first key's. */
             if (!server.cluster_enabled && server.keyspace_shard_bits)
@@ -4883,7 +4890,7 @@ static void prefetchCommandQueueKeys(client *c) {
     c->read_flags |= READ_FLAGS_PREFETCHED;
 
     /* Prefetching states */
-    const int max_keys = server.prefetch_batch_max_size;
+    int max_keys = server.prefetch_batch_max_size;
     if (max_keys <= 1) return; /* No point to prefetch a single key */
     int num_keys = 0;
     hashtableIncrementalFindState key_incr_states[max_keys];
@@ -4894,7 +4901,7 @@ static void prefetchCommandQueueKeys(client *c) {
          * more, and processCommand() looks the command up again before it runs. */
         if (!parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen))
             num_keys = addKeysToIncrFindBatch(c, c->parsed_cmd, c->argv, c->argc,
-                                              key_incr_states, num_keys, max_keys);
+                                              key_incr_states, num_keys, &max_keys);
     } else {
         /* Command is already found to be incomplete, non-existing, etc. */
         debugServerAssert(!(c->read_flags & READ_FLAGS_PARSING_COMPLETED) ||
@@ -4918,7 +4925,7 @@ static void prefetchCommandQueueKeys(client *c) {
             continue;
         }
         num_keys = addKeysToIncrFindBatch(c, p->cmd, p->argv, p->argc,
-                                          key_incr_states, num_keys, max_keys);
+                                          key_incr_states, num_keys, &max_keys);
     }
     if (num_keys <= 1) return; /* No point to prefetch a single key */
 

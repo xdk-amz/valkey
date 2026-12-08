@@ -16,6 +16,45 @@ start_server {tags {"keyspace-shard-bits" "external:skip"} overrides {io-threads
         assert_equal {-1} [configured_shard_bits]
         assert_equal {8} [effective_shard_bits]
     }
+
+    test {Queued ten-key commands follow SELECT and thread-count changes} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        set keys {}
+        for {set i 0} {$i < 10} {incr i} {lappend keys route:$i}
+        set bytes [format_command SELECT 0]
+        set replies {OK}
+        set db 0
+        set values(0) [lrepeat 10 {}]
+        set values(1) $values(0)
+        set seq 0
+        foreach threads {1 2 8 32 8 2 1} {
+            append bytes [format_command MGET {*}$keys] [format_command CONFIG SET io-threads $threads]
+            lappend replies $values($db) OK
+            set db [expr {1 - $db}]
+            append bytes [format_command SELECT $db] [format_command MGET {*}$keys]
+            lappend replies OK $values($db)
+            set pairs {}
+            set values($db) {}
+            foreach k $keys {
+                lappend pairs $k $seq
+                lappend values($db) $seq
+                incr seq
+            }
+            append bytes [format_command MSET {*}$pairs] [format_command MGET {*}$keys]
+            lappend replies OK $values($db)
+        }
+        $rd write $bytes
+        $rd flush
+        foreach reply $replies {assert_equal $reply [$rd read]}
+        foreach db {0 1} {
+            $rd select $db
+            assert_equal OK [$rd read]
+            $rd mget {*}$keys
+            assert_equal $values($db) [$rd read]
+        }
+    } {} {singledb:skip}
+
 }
 
 start_server {tags {"keyspace-shard-bits" "external:skip" "tls:skip"} overrides {io-threads 1 io-threads-parallel-writes-min 1}} {

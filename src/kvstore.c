@@ -1072,6 +1072,11 @@ uint64_t kvstoreGetHash(kvstore *kvs, const void *key) {
     return kvs->dtype->hashFunction(key);
 }
 
+bool kvstoreHashtableFindWithHash(kvstore *kvs, int didx, void *key, uint64_t hash, void **found) {
+    hashtable *ht = kvstoreGetHashtable(kvs, didx);
+    return ht && hashtableFindWithHash(ht, key, hash, found);
+}
+
 bool kvstoreHashtableFind(kvstore *kvs, int didx, void *key, void **found) {
     hashtable *ht = kvstoreGetHashtable(kvs, didx);
     if (!ht) return false;
