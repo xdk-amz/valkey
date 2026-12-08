@@ -268,9 +268,62 @@ start_server {tags {"string"}} {
         }
     } {} {needs:debug}
 
+    test {MGET and MSET follow queued import-source changes} {
+        test_defer {r del route-import{t} route-copy{t}}
+        test_config_set r import-mode yes
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        r set route-import{t} stale pxat 1
+        set bytes [format_command CLIENT IMPORT-SOURCE ON]
+        append bytes [format_command MSET route-copy{t} imported] \
+                     [format_command MGET route-import{t} route-copy{t}] \
+                     [format_command CLIENT IMPORT-SOURCE OFF] \
+                     [format_command MGET route-import{t} route-copy{t}]
+        $rd write $bytes
+        $rd flush
+        foreach expected {OK OK {stale imported} OK {{} imported}} {
+            assert_equal $expected [$rd read]
+        }
+    } {} {external:skip cluster:skip}
+
+    test {MGET and MSET on an RDB channel before PSYNC} {
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        set bytes [format_command REPLCONF rdb-channel 1]
+        append bytes [format_command MSET route-rdb{t} initial route-rdb{t} final] \
+                     [format_command MGET route-rdb{t} route-absent{t}]
+        $rd write $bytes
+        $rd flush
+        foreach expected {OK OK {final {}}} {assert_equal $expected [$rd read]}
+        assert_equal final [r get route-rdb{t}]
+    } {} {needs:repl}
+
+    test {MGET and MSET before and after leaving script debug mode} {
+        set sha [r script load {return 42}]
+        set rd [valkey_deferring_client]
+        test_defer [list $rd close]
+        foreach mode {YES NO} {
+            set bytes [format_command SCRIPT DEBUG $mode]
+            append bytes [format_command MSET route-debug{t} $mode] \
+                         [format_command MGET route-debug{t} route-absent{t}] \
+                         [format_command EVALSHA $sha 0]
+            $rd write $bytes
+            $rd flush
+            assert_equal OK [$rd read]
+            assert_equal OK [$rd read]
+            assert_equal [list $mode {}] [$rd read]
+            if {$mode eq "YES"} {
+                assert_error {*use EVAL instead of EVALSHA for debugging*} {$rd read}
+            } else {
+                assert_equal 42 [$rd read]
+            }
+        }
+    } {} {scripting}
+
     test {MSET repeats a volatile key across windows in argument order} {
         set key route-volatile{t}
         r set $key old ex 3600
+        r set route-marker{t} start
         set watcher [valkey_client]
         test_defer [list $watcher close]
         $watcher watch $key
@@ -289,6 +342,8 @@ start_server {tags {"string"}} {
         lappend pairs $key "last\x00value"
         lappend events set $key
         assert_equal OK [r MSET {*}$pairs]
+        assert_equal OK [r SET route-marker{t} end]
+        lappend events set route-marker{t}
         assert_equal -1 [r pttl $key]
         assert_equal "last\x00value" [r get $key]
         $watcher multi
@@ -298,12 +353,13 @@ start_server {tags {"string"}} {
             assert_match "pmessage __keyevent@* __keyevent@*__:$event $k" [$sub read]
         }
         assert_replication_stream $repl {{select *}}
-        set expected [format_command MSET {*}$pairs]
+        set marker [format_command SET route-marker{t} end]
+        set expected [format_command MSET {*}$pairs]$marker
         set captured ""
         fconfigure $repl -blocking 0
         wait_for_condition 100 10 {
-            [string length [append captured [read $repl]]] >= [string length $expected]
-        } else {fail "incomplete MSET replication frame"}
+            [string first $marker [append captured [read $repl]]] >= 0
+        } else {fail "missing SET marker after MSET in replication stream"}
         assert_equal $expected $captured
     } {} {needs:repl}
 

@@ -4850,7 +4850,8 @@ static int addKeysToIncrFindBatch(client *c,
                                   hashtableIncrementalFindState *incr_states,
                                   int num,
                                   int *max) {
-    if ((cmd->proc == mgetCommand || (cmd->proc == msetCommand && argc % 2 == 1)) && canRouteMultiKeyCommand(c)) {
+    if (cmd->arity < 0 && (cmd->proc == mgetCommand || (cmd->proc == msetCommand && argc % 2 == 1)) &&
+        canRouteMultiKeyCommand(c)) {
         /* Execution will prefetch these keys. Charge their positions against
          * lookahead without leaving holes in the incremental find states. */
         int count = cmd->proc == mgetCommand ? argc - 1 : (argc - 1) / 2;
@@ -4875,6 +4876,10 @@ static int addKeysToIncrFindBatch(client *c,
             if (ht == NULL) continue;
             hashtableIncrementalFindInit(&incr_states[num++], ht, objectGetVal(keyobj));
         }
+    } else if (cmd->proc == clientImportSourceCommand || cmd->proc == replconfCommand ||
+               (cmd->proc == scriptCommand && !strcmp(cmd->declared_name, "debug"))) {
+        /* Resume lookahead after the command has set the connection's role. */
+        *max = num;
     }
     getKeysFreeResult(&result);
     return num;

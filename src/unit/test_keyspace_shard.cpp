@@ -65,3 +65,70 @@ TEST_F(KeyspaceShardTest, EveryKeyBitReachesTheTable) {
         }
     }
 }
+
+class MultiKeyRouteTest : public KeyspaceShardTest {
+  protected:
+    pthread_t saved_main_thread;
+    int saved_threads;
+    list *saved_modules;
+    list empty_modules = {};
+    connection conn = {};
+    client c = {};
+
+    void SetUp() override {
+        KeyspaceShardTest::SetUp();
+        saved_main_thread = server.main_thread_id;
+        saved_threads = server.io_threads_num;
+        saved_modules = modules;
+        server.main_thread_id = pthread_self();
+        server.io_threads_num = 1;
+        modules = &empty_modules;
+        c.conn = &conn;
+    }
+
+    void TearDown() override {
+        modules = saved_modules;
+        server.io_threads_num = saved_threads;
+        server.main_thread_id = saved_main_thread;
+        KeyspaceShardTest::TearDown();
+    }
+};
+
+static void *checkWorkerRoute(void *arg) {
+    EXPECT_FALSE(canRouteMultiKeyCommand((client *)arg));
+    return NULL;
+}
+
+TEST_F(MultiKeyRouteTest, OnlyMainCanRouteAtOneThread) {
+    ASSERT_TRUE(canRouteMultiKeyCommand(&c));
+    pthread_t worker;
+    ASSERT_EQ(0, pthread_create(&worker, NULL, checkWorkerRoute, &c));
+    ASSERT_EQ(0, pthread_join(worker, NULL));
+}
+
+TEST_F(MultiKeyRouteTest, SpecialConnectionsUseOrdinaryLookup) {
+    c.flag.tracking = 1;
+    c.flag.no_touch = 1;
+    multiState watched = {};
+    listNode key = {};
+    listLinkNodeTail(&watched.watched_keys, &key);
+    c.mstate = &watched;
+    ASSERT_TRUE(canRouteMultiKeyCommand(&c));
+
+    c.flag.import_source = 1;
+    EXPECT_FALSE(canRouteMultiKeyCommand(&c));
+    c.flag.import_source = 0;
+    EXPECT_TRUE(canRouteMultiKeyCommand(&c));
+
+    c.flag.lua_debug = 1;
+    EXPECT_FALSE(canRouteMultiKeyCommand(&c));
+    c.flag.lua_debug = 0;
+    EXPECT_TRUE(canRouteMultiKeyCommand(&c));
+
+    c.flag.repl_rdb_channel = 1;
+    EXPECT_FALSE(canRouteMultiKeyCommand(&c));
+    c.flag.repl_rdb_channel = 0;
+    ClientReplicationData repl = {};
+    c.repl_data = &repl;
+    EXPECT_FALSE(canRouteMultiKeyCommand(&c));
+}

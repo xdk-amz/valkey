@@ -573,15 +573,18 @@ void getrangeCommand(client *c) {
 /* Both queue lookahead and execution check this. Earlier queued commands can
  * change the thread count or load a module before the command runs. */
 bool canRouteMultiKeyCommand(client *c) {
+    if (!onServerMainThread()) return false;
     if (server.io_threads_num != 1 || !server.keyspace_shard_bits || server.cluster_enabled ||
-        server.main_read_batch || !c->conn || c->flag.primary || c->flag.replica || c->flag.pubsub ||
+        server.main_read_batch || !c->conn || c->flag.primary || c->flag.replica || c->flag.import_source ||
+        c->flag.repl_rdb_channel || c->repl_data || c->flag.lua_debug || c->flag.pubsub ||
         c->flag.blocked || c->flag.unblocked || c->flag.reexecuting_command || c->flag.multi ||
         c->flag.argv_borrowed || c->slot_migration_job || server.in_exec || ProcessingEventsWhileBlocked)
         return false;
 
     /* The default build registers its built-in Lua engine as a static module. */
-    if (moduleCount() == 0) return true;
-    if (moduleCount() != 1) return false;
+    size_t count = moduleCount();
+    if (count == 0) return true;
+    if (count != 1) return false;
     ValkeyModule *module = listNodeValue(listFirst(modules));
     return module->is_static_module && !strcmp(module->name, "lua");
 }
@@ -610,28 +613,56 @@ static int prepareKeyRoutes(client *c, int first, int stride, keyRoute *routes) 
     return first + stride * count;
 }
 
-void mgetCommand(client *c) {
-    bool routed = canRouteMultiKeyCommand(c) && ectx->execution_nesting == 1;
-    keyRoute routes[KEY_ROUTE_WINDOW];
-    int first = 1, end = 1;
+static inline void mgetReply(client *c, robj *value) {
+    if (value && value->type == OBJ_STRING)
+        addReplyBulk(c, value);
+    else
+        addReplyNull(c);
+}
 
+/* Keep the route window off the ordinary command's stack. */
+static __attribute__((noinline)) void mgetWithRoutes(client *c) {
+    keyRoute routes[KEY_ROUTE_WINDOW];
+    for (int first = 1, end; first < c->argc; first = end) {
+        end = prepareKeyRoutes(c, first, 1, routes);
+        for (int j = first; j < end; j++)
+            mgetReply(c, lookupKeyWithRoute(c->db, c->argv[j], LOOKUP_NONE, &routes[j - first]));
+    }
+}
+
+void mgetCommand(client *c) {
     addReplyArrayLen(c, c->argc - 1);
-    for (int j = 1; j < c->argc; j++) {
-        if (routed && j == end) {
-            first = j;
-            end = prepareKeyRoutes(c, first, 1, routes);
-        }
-        robj *o = routed ? lookupKeyWithRoute(c->db, c->argv[j], LOOKUP_NONE, &routes[j - first])
-                         : lookupKeyRead(c->db, c->argv[j]);
-        if (o == NULL) {
-            addReplyNull(c);
-        } else {
-            if (o->type != OBJ_STRING) {
-                addReplyNull(c);
-            } else {
-                addReplyBulk(c, o);
-            }
-        }
+    if (canRouteMultiKeyCommand(c) && ectx->execution_nesting == 1) {
+        mgetWithRoutes(c);
+    } else {
+        for (int j = 1; j < c->argc; j++) mgetReply(c, lookupKeyRead(c->db, c->argv[j]));
+    }
+}
+
+static inline void msetPair(client *c, int j, int flags, const keyRoute *route) {
+    robj *val = c->argv[j + 1];
+    if (!route && c->flag.argv_borrowed) {
+        /* Keep the borrowed value alive when adding it to the database. */
+        incrRefCount(val);
+        setKey(c, c->db, c->argv[j], &val, flags);
+        rewriteClientCommandArgument(c, j + 1, val);
+    } else {
+        if (!val->hasembkey) val = tryObjectEncoding(val);
+        if (route)
+            setKeyWithRoute(c, c->argv[j], &val, route);
+        else
+            setKey(c, c->db, c->argv[j], &val, flags);
+        incrRefCount(val);
+        c->argv[j + 1] = val;
+    }
+    notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[j], c->db->id);
+}
+
+static __attribute__((noinline)) void msetWithRoutes(client *c) {
+    keyRoute routes[KEY_ROUTE_WINDOW];
+    for (int first = 1, end; first < c->argc; first = end) {
+        end = prepareKeyRoutes(c, first, 2, routes);
+        for (int j = first; j < end; j += 2) msetPair(c, j, 0, &routes[(j - first) / 2]);
     }
 }
 
@@ -654,35 +685,15 @@ void msetGenericCommand(client *c, int nx) {
         }
     }
 
-    bool routed = !nx && canRouteMultiKeyCommand(c) && ectx->execution_nesting == 1;
-    keyRoute routes[KEY_ROUTE_WINDOW];
-    int first = 1, end = 1;
-    int setkey_flags = nx ? SETKEY_DOESNT_EXIST : 0;
-    for (j = 1; j < c->argc; j += 2) {
-        if (routed && j == end) {
-            first = j;
-            end = prepareKeyRoutes(c, first, 2, routes);
+    if (!nx && canRouteMultiKeyCommand(c) && ectx->execution_nesting == 1) {
+        msetWithRoutes(c);
+    } else {
+        int flags = nx ? SETKEY_DOESNT_EXIST : 0;
+        for (j = 1; j < c->argc; j += 2) {
+            msetPair(c, j, flags, NULL);
+            /* Subsequent MSETNX pairs can repeat a key we just inserted. */
+            if (nx) flags = SETKEY_ADD_OR_UPDATE;
         }
-        robj *val = c->argv[j + 1];
-        if (c->flag.argv_borrowed) {
-            /* If the client does not own the argv, we need to ensure that the value
-             * object is not released when adding it to the database. */
-            incrRefCount(val);
-            setKey(c, c->db, c->argv[j], &val, setkey_flags);
-            rewriteClientCommandArgument(c, j + 1, val);
-        } else {
-            if (!val->hasembkey) val = tryObjectEncoding(val);
-            if (routed)
-                setKeyWithRoute(c, c->argv[j], &val, &routes[(j - first) / 2]);
-            else
-                setKey(c, c->db, c->argv[j], &val, setkey_flags);
-            incrRefCount(val);
-            c->argv[j + 1] = val;
-        }
-        notifyKeyspaceEvent(NOTIFY_STRING, "set", c->argv[j], c->db->id);
-        /* In MSETNX, It could be that we're overriding the same key, we can't be sure it doesn't exist. */
-        if (nx)
-            setkey_flags = SETKEY_ADD_OR_UPDATE;
     }
     ectx->dirty += (c->argc - 1) / 2;
     addReply(c, nx ? shared.cone : shared.ok);
