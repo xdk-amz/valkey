@@ -6,6 +6,8 @@
 
 #include "generated_wrappers.hpp"
 
+#include "fake_connection.hpp"
+
 extern "C" {
 #include "server.h"
 }
@@ -178,4 +180,104 @@ TEST_F(CmdFlagsTest, CachedGetIsLookedUpAgainAfterCommandRemoval) {
     decrRefCount(first[0]);
     decrRefCount(repeat[0]);
     decrRefCount(key);
+}
+
+/* Command execution is stubbed, so the only successful keyspace finds during
+ * processInputBuffer are the queue's incremental finds. */
+static int prefetch_hits;
+
+static bool countPrefetchHit(hashtable *, void *) {
+    prefetch_hits++;
+    return true;
+}
+
+static void checkPingLookahead(client *c) {
+    EXPECT_EQ(c->parsed_cmd->proc, pingCommand);
+    ASSERT_EQ(c->cmd_queue.len - c->cmd_queue.off, 3);
+    parsedCommand *queued = c->cmd_queue.cmds + c->cmd_queue.off;
+    EXPECT_EQ(queued[0].cmd->proc, syncCommand);
+    EXPECT_EQ(queued[1].cmd->proc, msetCommand);
+    EXPECT_EQ(queued[2].cmd->proc, mgetCommand);
+    EXPECT_TRUE(queued[0].read_flags & READ_FLAGS_PREFETCHED);
+    EXPECT_FALSE(queued[1].read_flags & READ_FLAGS_PREFETCHED);
+    EXPECT_FALSE(queued[2].read_flags & READ_FLAGS_PREFETCHED);
+}
+
+static void refuseSyncWithPendingOutput(client *c) {
+    EXPECT_EQ(prefetch_hits, 0);
+    /* SYNC and PSYNC initialize replication data before refusing pending output. */
+    initClientReplicationData(c);
+}
+
+static void checkMsetLookahead(client *c) {
+    EXPECT_EQ(c->parsed_cmd->proc, msetCommand);
+    ASSERT_EQ(c->cmd_queue.len - c->cmd_queue.off, 1);
+    EXPECT_TRUE(c->cmd_queue.cmds[c->cmd_queue.off].read_flags & READ_FLAGS_PREFETCHED);
+    EXPECT_EQ(prefetch_hits, 4); /* Both keys for MSET and both keys for MGET. */
+}
+
+static void checkSyncPrefetchBoundary(const char *handshake) {
+    user default_user = {};
+    user *saved_user = DefaultUser;
+    list empty_modules = {};
+    list *saved_modules = modules;
+    int saved_bits = server.keyspace_shard_bits;
+    int saved_batch = server.prefetch_batch_max_size;
+    long long saved_bulk_len = server.proto_max_bulk_len;
+    default_user.flags = USER_FLAG_NOPASS;
+    DefaultUser = &default_user;
+    modules = &empty_modules;
+    server.keyspace_shard_bits = 1;
+    server.prefetch_batch_max_size = 16;
+    server.proto_max_bulk_len = 1024;
+
+    hashtableType type = kvstoreKeysHashtableType;
+    type.validateEntry = countPrefetchHit;
+    serverDb db = {};
+    db.keys = kvstoreCreate(&type, server.keyspace_shard_bits, KVSTORE_ALLOCATE_HASHTABLES_ON_DEMAND);
+    const char *names[] = {"a", "b"};
+    for (int i = 0; i < 2; i++) {
+        sds key = sdsnew(names[i]);
+        robj *value = createStringObjectWithKeyAndExpire("old", 3, key, -1);
+        EXPECT_TRUE(kvstoreHashtableAdd(db.keys, getKVStoreIndexForKey(key), value));
+        sdsfree(key);
+    }
+
+    fakeConnection *conn = connCreateFake();
+    client c = {};
+    c.conn = &conn->conn;
+    c.db = &db;
+    c.bulklen = -1;
+    c.deferred_reply_bytes = ULLONG_MAX;
+    c.querybuf = sdscatprintf(sdsempty(), "*1\r\n$4\r\nPING\r\n%s"
+                                         "*5\r\n$4\r\nMSET\r\n$1\r\na\r\n$1\r\nx\r\n$1\r\nb\r\n$1\r\ny\r\n"
+                                         "*3\r\n$4\r\nMGET\r\n$1\r\na\r\n$1\r\nb\r\n", handshake);
+    EXPECT_TRUE(canRouteMultiKeyCommand(&c));
+    prefetch_hits = 0;
+    MockValkey mock;
+    EXPECT_CALL(mock, processCommand(&c))
+        .WillOnce(DoAll(Invoke(checkPingLookahead), Return(C_OK)))
+        .WillOnce(DoAll(Invoke(refuseSyncWithPendingOutput), Return(C_OK)))
+        .WillOnce(DoAll(Invoke(checkMsetLookahead), Return(C_OK)))
+        .WillOnce(Return(C_OK));
+    EXPECT_EQ(processInputBuffer(&c), C_OK);
+
+    freeClientReplicationData(&c);
+    discardCommandQueue(&c);
+    sdsfree(c.querybuf);
+    connFreeFake(conn);
+    kvstoreRelease(db.keys);
+    server.proto_max_bulk_len = saved_bulk_len;
+    server.prefetch_batch_max_size = saved_batch;
+    server.keyspace_shard_bits = saved_bits;
+    modules = saved_modules;
+    DefaultUser = saved_user;
+}
+
+TEST_F(CmdFlagsTest, QueuePrefetchStopsAtSync) {
+    checkSyncPrefetchBoundary("*1\r\n$4\r\nSYNC\r\n");
+}
+
+TEST_F(CmdFlagsTest, QueuePrefetchStopsAtPsync) {
+    checkSyncPrefetchBoundary("*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n");
 }
