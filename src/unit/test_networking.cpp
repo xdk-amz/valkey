@@ -550,6 +550,13 @@ TEST_F(NetworkingTest, OrdinaryReplyFieldSpan) {
     EXPECT_EQ(offsetof(client, io_tracked_reply_len) % alignof(size_t), 0u);
 }
 
+static size_t singleReplyBlockCharge(client *c) {
+    void *block = listNodeValue(listFirst(c->reply));
+    size_t usable = zmalloc_usable_size(block);
+    EXPECT_EQ(c->reply_bytes, usable - sizeof(clientReplyBlock));
+    return usable + sizeof(listNode);
+}
+
 TEST_F(NetworkingTest, PartialWriteAcrossStaticAndReferencedReplies) {
     client *c = createTestClient();
     const char expected[] = "+OK\r\n$5\r\na\0bcd\r\n";
@@ -582,12 +589,12 @@ TEST_F(NetworkingTest, PartialWriteAcrossStaticAndReferencedReplies) {
 
     EXPECT_EQ(c->bufpos, prefix);
     EXPECT_EQ(c->buf_peak, prefix);
-    EXPECT_EQ(listLength(c->reply), 1u);
+    ASSERT_EQ(listLength(c->reply), 1u);
     EXPECT_EQ(c->bulk_str_refs_added, 1u);
     EXPECT_EQ(c->net_output_bytes_curr_cmd, total);
     EXPECT_EQ(c->net_output_bytes, 0u);
     size_t output = 0;
-    size_t queued = c->reply_bytes + sizeof(listNode) + sizeof(clientReplyBlock) + total - prefix;
+    size_t queued = singleReplyBlockCharge(c) + total - prefix;
     EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem + queued);
     EXPECT_EQ(output, queued);
 
@@ -616,6 +623,58 @@ TEST_F(NetworkingTest, PartialWriteAcrossStaticAndReferencedReplies) {
     decrRefCount(obj);
     connFreeFake(fc);
     freeReplyOffloadClient(c);
+}
+
+TEST_F(NetworkingTest, ReferencedReplyAtStaticBufferBoundary) {
+    const char wire[] = "$5\r\na\0bcd\r\n";
+    size_t total = sizeof(wire) - 1;
+    for (size_t short_by = 0; short_by <= 1; short_by++) {
+        client *c = createTestClient();
+        fakeConnection *fc = connCreateFake(total);
+        c->conn = &fc->conn;
+        fc->conn.state = CONN_STATE_CONNECTED;
+        c->buf_usable_size = sizeof(payloadHeader) + sizeof(bulkStrRef) - short_by;
+        size_t base_mem = getClientMemoryUsage(c, NULL);
+        robj *obj = createRawStringObject("a\0bcd", 5);
+        user *saved_user = DefaultUser;
+        user u = {};
+        u.flags = USER_FLAG_NOPASS;
+        DefaultUser = &u;
+        testOnlyAddBulkStrRefToBufferOrList(c, obj);
+        DefaultUser = saved_user;
+
+        ASSERT_EQ(listLength(c->reply), short_by);
+        size_t queued = total;
+        if (short_by) {
+            EXPECT_EQ(c->bufpos, 0u);
+            queued += singleReplyBlockCharge(c);
+        } else {
+            EXPECT_EQ(c->bufpos, c->buf_usable_size);
+            EXPECT_EQ(c->reply_bytes, 0u);
+        }
+        size_t output = 0;
+        EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem + queued);
+        EXPECT_EQ(output, queued);
+        fc->buf_size = 6; /* Stop just after the NUL in the value. */
+        EXPECT_EQ(writeToClient(c), C_OK);
+        EXPECT_EQ(fc->written, fc->buf_size);
+        EXPECT_EQ(memcmp(fc->buffer, wire, fc->buf_size), 0);
+        EXPECT_EQ(obj->refcount, 2u);
+        EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem + queued);
+        EXPECT_EQ(output, queued);
+
+        fc->buf_size = total;
+        EXPECT_EQ(writeToClient(c), C_OK);
+        EXPECT_EQ(fc->written, total);
+        EXPECT_EQ(memcmp(fc->buffer, wire, total), 0);
+        EXPECT_EQ(obj->refcount, 1u);
+        EXPECT_EQ(c->reply_bytes, 0u);
+        EXPECT_EQ(getClientMemoryUsage(c, &output), base_mem);
+        EXPECT_EQ(output, 0u);
+        decrRefCount(obj);
+        connFreeFake(fc);
+        freeReplyOffloadClient(c);
+    }
 }
 
 /* Each bulk offload puts 2 pointers to a reply buffer */

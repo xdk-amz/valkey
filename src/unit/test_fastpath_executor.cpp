@@ -30,6 +30,7 @@ extern hashtableType commandSetType;
 extern dictType keylistDictType;
 void createSharedObjects(void);
 void ACLFreeUser(user *u);
+int postponeClientRead(client *c);
 int modulePopulateClientInfoStructure(void *ci, client *client, int structver);
 }
 
@@ -111,6 +112,54 @@ class FastpathExecutorTest : public ::testing::Test {
         return n > 0 ? std::string(buf, n) : std::string();
     }
 };
+
+#ifdef HAVE_FASTPATH_EPOLL
+TEST_F(FastpathExecutorTest, DeferredReadsKeepTheirEmbeddedNodesInOrder) {
+    list *saved_pending = server.clients_pending_read;
+    int saved_active = server.active_io_threads_num;
+    int saved_count = server.io_threads_num;
+    long long saved_deferred = server.stat_strict_deferred_reads;
+    server.clients_pending_read = listCreate();
+    /* Two configured threads enable strict offload. With only main active,
+     * readiness queues a read for retry. */
+    server.io_threads_num = 2;
+    server.active_io_threads_num = 1;
+    connection conns[2] = {};
+    client *clients[2];
+    for (int i = 0; i < 2; i++) {
+        clients[i] = createClient(NULL);
+        clients[i]->conn = &conns[i];
+        connSetPrivateData(&conns[i], clients[i]);
+        readQueryFromClient(&conns[i]);
+    }
+    /* Repeated readiness on the head must leave it ahead of the second client. */
+    readQueryFromClient(&conns[0]);
+    for (int i = 0; i < 2; i++) {
+        EXPECT_TRUE(clients[i]->flag.pending_read_deferred);
+        EXPECT_EQ(clients[i]->clients_pending_read_node.value, clients[i]);
+    }
+    EXPECT_EQ(server.stat_strict_deferred_reads, saved_deferred + 2);
+    EXPECT_EQ(listLength(server.clients_pending_read), 2u);
+    EXPECT_EQ(listFirst(server.clients_pending_read), &clients[0]->clients_pending_read_node);
+    EXPECT_EQ(listLast(server.clients_pending_read), &clients[1]->clients_pending_read_node);
+
+    server.io_threads_num = 1;
+    for (int i = 0; i < 2; i++) {
+        EXPECT_EQ(listFirst(server.clients_pending_read), &clients[i]->clients_pending_read_node);
+        EXPECT_TRUE(clients[i]->flag.pending_read_deferred);
+        EXPECT_EQ(postponeClientRead(clients[i]), 0);
+        EXPECT_FALSE(clients[i]->flag.pending_read_deferred);
+        EXPECT_EQ(listLength(server.clients_pending_read), (unsigned long)(1 - i));
+        clients[i]->conn = NULL;
+        freeClient(clients[i]);
+    }
+    listRelease(server.clients_pending_read);
+    server.clients_pending_read = saved_pending;
+    server.active_io_threads_num = saved_active;
+    server.io_threads_num = saved_count;
+    server.stat_strict_deferred_reads = saved_deferred;
+}
+#endif
 
 TEST_F(FastpathExecutorTest, MainExecutesWithOriginOnlyWhileClientIsUnmapped) {
     int sv[2];

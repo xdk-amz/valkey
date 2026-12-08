@@ -554,6 +554,47 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io
     }
 }
 
+start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io-threads 1 io-threads-always-active yes io-threads-epoll-thread no appendonly yes appendfsync always}} {
+    test {Lifecycle: queued subscriber writes stay with their sockets through a full IO resize} {
+        r client setname fp-control
+        set subscribers {}
+        for {set i 0} {$i < 2} {incr i} {
+            set c [lc_client]
+            $c client id
+            set id [$c read]
+            lassign [fconfigure [$c channel] -sockname] ip _ port
+            assert_equal 1 [subscribe $c lc:channel:$id]
+            dict set subscribers $c [list $id "$ip:$port"]
+        }
+        set round 0
+        foreach n {2 8 32 8 2 1} {
+            incr round
+            # Both publishes queue a subscriber write. With appendfsync always,
+            # neither write can drain before the resize in the same EXEC.
+            r multi
+            dict for {c identity} $subscribers {
+                lassign $identity id peer
+                r publish lc:channel:$id payload:$id:$round
+            }
+            r config set io-threads $n
+            assert_equal {1 1 OK} [r exec]
+            lc_wait_settled
+            lc_wait_running [expr {$n - 1}]
+            dict for {c identity} $subscribers {
+                lassign $identity id peer
+                assert_match "id=$id addr=$peer *" [r client list id $id]
+                assert_equal [list message lc:channel:$id payload:$id:$round] [$c read]
+            }
+        }
+        # The acknowledgment must be next, even after the last resize.
+        dict for {c identity} $subscribers {
+            lassign $identity id peer
+            assert_equal 0 [unsubscribe $c lc:channel:$id]
+            $c close
+        }
+    }
+}
+
 proc lc_epoll {} {
     return [getInfoProperty [r info fastpath] staged_epoll_thread]
 }
