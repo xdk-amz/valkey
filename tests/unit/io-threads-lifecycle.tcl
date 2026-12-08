@@ -585,6 +585,12 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io
                 assert_match "id=$id addr=$peer *" [r client list id $id]
                 assert_equal [list message lc:channel:$id payload:$id:$round] [$c read]
             }
+            # Queue one subscriber at a time so swapping their write nodes is observable.
+            dict for {c identity} $subscribers {
+                lassign $identity id
+                assert_equal 1 [r publish lc:channel:$id solo:$id:$round]
+                assert_equal [list message lc:channel:$id solo:$id:$round] [$c read]
+            }
         }
         # The acknowledgment must be next, even after the last resize.
         dict for {c identity} $subscribers {
