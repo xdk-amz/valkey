@@ -1643,17 +1643,69 @@ void addReplyBulk(client *c, robj *obj) {
     addReplyProto(c, "\r\n", 2);
 }
 
+/* Bound short-frame formatting, including the write-prepared API's stack buffer. */
+#define BULK_REPLY_FUSE_LIMIT 512
+
+/* Append a short bulk directly when all its bytes fit in existing plain storage.
+ * Leave splits and allocations (including their output-limit checks) to the
+ * fragment writer. A deferred aggregate length can precede a writable tail. */
+static bool tryAppendShortBulk(client *c, const void *p, size_t len) {
+    if (c->io_read_state != CLIENT_IDLE || c->io_write_state != CLIENT_IDLE || c->io_last_written.buf ||
+        c->flag.close_after_reply || c->flag.pushing || c->flag.fake || c->flag.script || c->flag.module ||
+        c->flag.executor || c->flag.blocked || c->flag.replica || getClientType(c) != CLIENT_TYPE_NORMAL ||
+        isDeferredReplyEnabled(c))
+        return false;
+
+    size_t hdrlen = len < OBJ_SHARED_BULKHDR_LEN ? OBJ_SHARED_HDR_STRLEN(len) : 3 + digits10(len);
+    size_t framelen = hdrlen + len + 2;
+    listNode *ln = listLast(c->reply);
+    clientReplyBlock *tail = NULL;
+    char *dst;
+    if (ln) {
+        tail = listNodeValue(ln);
+        if (!tail || tail->flag.buf_encoded || framelen > tail->size - tail->used || isCopyAvoidPreferred(c, NULL))
+            return false;
+        dst = tail->buf + tail->used;
+    } else {
+        if (server.debug_client_enforce_reply_list || framelen > c->buf_usable_size - c->bufpos ||
+            (c->bufpos ? c->flag.buf_encoded : isCopyAvoidPreferred(c, NULL)))
+            return false;
+        dst = c->buf + c->bufpos;
+    }
+
+    c->net_output_bytes_curr_cmd += framelen;
+    reqresSaveClientReplyOffset(c);
+    if (len < OBJ_SHARED_BULKHDR_LEN) {
+        memcpy(dst, objectGetVal(shared.bulkhdr[len]), hdrlen);
+    } else {
+        dst[0] = '$';
+        ull2string(dst + 1, hdrlen - 1, len);
+        memcpy(dst + hdrlen - 2, "\r\n", 2);
+    }
+    if (len) memcpy(dst + hdrlen, p, len);
+    memcpy(dst + hdrlen + len, "\r\n", 2);
+
+    /* _addReplyToBuffer selects the encoding of an empty static buffer even
+     * when the bytes ultimately go to the list. */
+    if (!c->bufpos) c->flag.buf_encoded = 0;
+    if (tail) {
+        tail->used += framelen;
+        c->last_header = NULL;
+    } else {
+        c->bufpos += framelen;
+        if (c->buf_peak < c->bufpos) c->buf_peak = c->bufpos;
+    }
+    return true;
+}
+
 /* Add a C buffer as bulk reply */
 void addReplyBulkCBuffer(client *c, const void *p, size_t len) {
     if (prepareClientToWrite(c) != C_OK) return;
+    if (server.io_threads_num == 1 && len <= BULK_REPLY_FUSE_LIMIT && tryAppendShortBulk(c, p, len)) return;
     _addReplyLongLongWithPrefix(c, len, '$');
     _addReplyToBufferOrList(c, p, len);
     _addReplyToBufferOrList(c, "\r\n", 2);
 }
-
-/* Fuse small bulk replies into one append to avoid repeating reply-routing
- * bookkeeping. The limit bounds the additional copy and stack usage. */
-#define BULK_REPLY_FUSE_LIMIT 512
 
 void addWritePreparedReplyBulkCBuffer(writePreparedClient *wpc, const void *p, size_t len) {
     client *c = (client *)wpc;

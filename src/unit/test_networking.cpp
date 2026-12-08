@@ -59,6 +59,7 @@ typedef struct replyIOV {
 
 /* Forward declarations for helper functions from networking.c */
 void _addReplyToBufferOrList(client *c, const char *s, size_t len);
+void createSharedObjects(void);
 int inMainThread(void);
 int clusterSlotStatsEnabled(int slot);
 
@@ -771,6 +772,73 @@ static clientReplyBlock *makePlainReplyBlock(size_t size, size_t used, char fill
     blk->last_header = NULL;
     memset(blk->buf, fill, used);
     return blk;
+}
+
+TEST_F(NetworkingTest, BulkCBufferFrameBoundaries) {
+    if (!shared.bulkhdr[0]) createSharedObjects();
+    int old_threads = server.io_threads_num;
+    int old_mode = server.copy_avoid_mode;
+    user *old_user = DefaultUser;
+    user u = {};
+    u.flags = USER_FLAG_NOPASS;
+    DefaultUser = &u;
+    server.io_threads_num = 1;
+    server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
+    const size_t lengths[] = {0, 1, 9, 10, 31, 32, 99, 100, 511, 512, 513};
+    char payload[513], frame[530];
+    for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (char)i;
+
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        size_t len = lengths[i];
+        size_t hdrlen = snprintf(frame, sizeof(frame), "$%zu\r\n", len);
+        memcpy(frame + hdrlen, payload, len);
+        memcpy(frame + hdrlen + len, "\r\n", 2);
+        size_t framelen = hdrlen + len + 2;
+        for (int use_list = 0; use_list <= 1; use_list++) {
+            for (size_t spill = 0; spill <= 1; spill++) {
+                client *c = createTestClient();
+                c->net_output_bytes_curr_cmd = 7;
+                const size_t fit = framelen - spill;
+                char *start;
+                clientReplyBlock *tail = NULL;
+                if (use_list) {
+                    listAddNodeTail(c->reply, NULL); /* deferred aggregate length */
+                    tail = makePlainReplyBlock(fit + 1, 1, 'T');
+                    listAddNodeTail(c->reply, tail);
+                    c->reply_bytes = tail->size;
+                    start = tail->buf + tail->used;
+                } else {
+                    c->bufpos = c->buf_usable_size - fit;
+                    start = c->buf + c->bufpos;
+                    start[-1] = 'B';
+                }
+
+                addReplyBulkCBuffer(c, payload, len);
+                EXPECT_EQ(7 + framelen, c->net_output_bytes_curr_cmd);
+                EXPECT_EQ(0, memcmp(start, frame, fit));
+                EXPECT_EQ(use_list ? 'T' : 'B', start[-1]);
+                EXPECT_EQ((use_list ? 2u : 0u) + spill, listLength(c->reply));
+                EXPECT_EQ(use_list ? 0u : c->buf_usable_size, c->bufpos);
+                EXPECT_EQ(c->bufpos, c->buf_peak);
+                if (use_list) {
+                    EXPECT_EQ(NULL, listNodeValue(listFirst(c->reply)));
+                    EXPECT_EQ(tail->size, tail->used);
+                }
+                size_t expected_bytes = use_list ? tail->size : 0;
+                if (spill) {
+                    clientReplyBlock *last = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+                    EXPECT_EQ(1u, last->used);
+                    EXPECT_EQ('\n', last->buf[0]);
+                    expected_bytes += last->size;
+                }
+                EXPECT_EQ(expected_bytes, c->reply_bytes);
+                freeReplyOffloadClient(c);
+            }
+        }
+    }
+    DefaultUser = old_user;
+    server.copy_avoid_mode = old_mode;
+    server.io_threads_num = old_threads;
 }
 
 /* trimReplyUnusedTailSpace must not realloc the tail when the write bookmark

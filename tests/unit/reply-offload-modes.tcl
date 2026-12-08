@@ -112,3 +112,54 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
         assert_equal PONG [r ping]
     }
 }
+
+start_server {tags {reply-offload external:skip logreqres:skip} overrides {io-threads 1}} {
+    test {Short stream fields and referenced replies across queued I/O thread resizes} {
+        r config set avoid-copy-reply-mode static
+        r config set min-io-threads-avoid-copy-reply 2
+        r config set min-string-size-avoid-copy-reply 1024
+        r config set min-string-size-avoid-copy-reply-threaded 1024
+        r xadd shortfields 1-0 f v
+        set value [mkbig 1048576]
+        r set referenced $value
+        set refs [r object refcount referenced]
+        set rd [valkey_deferring_client]
+        $rd client setname mixed-reader
+        assert_equal OK [$rd read]
+        foreach threads {1 2 8 32 8 2 1} {
+            # Keep the socket backed up until the resize has completed.
+            $rd write [string repeat "XRANGE shortfields - +\r\nGET referenced\r\n" 12]
+            $rd flush
+            wait_for_condition 100 10 {
+                [r object refcount referenced] > $refs
+            } else {
+                fail "expected a queued string reference before resize to $threads"
+            }
+            r config set io-threads $threads
+            # Also append fresh replies under the new thread count.
+            $rd xrange shortfields - +
+            $rd get referenced
+            for {set i 0} {$i < 13} {incr i} {
+                assert_equal {{1-0 {f v}}} [$rd read]
+                assert_equal $value [$rd read]
+            }
+            wait_for_condition 100 10 {
+                [r object refcount referenced] == $refs
+            } else {
+                fail "string references still queued after drain at $threads threads"
+            }
+        }
+
+        set closed [s client_output_buffer_limit_disconnections]
+        r config set client-output-buffer-limit {normal 262144 0 0}
+        $rd write "XRANGE shortfields - +\r\nGET referenced\r\n"
+        $rd flush
+        wait_for_condition 100 10 {
+            [s client_output_buffer_limit_disconnections] == $closed + 1 &&
+            [r object refcount referenced] == $refs
+        } else {
+            fail "output limit did not close the reader and release its reference"
+        }
+        $rd close
+    }
+}

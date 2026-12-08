@@ -2138,3 +2138,36 @@ start_server {tags {"stream"}} {
         assert_match "*wrong number of arguments for 'xinfo|help' command" $e
     }
 }
+
+start_server {tags {stream needs:debug external:skip} overrides {io-threads 1}} {
+    test {Pipelined XRANGE, error and success have exact RESP2 and RESP3 frames} {
+        set value "a\x00b\r\n"
+        r xadd wirestream 1-0 f $value
+        r xadd wirestream 2-0 g {}
+        set frame "*2\r\n*2\r\n\$3\r\n1-0\r\n*2\r\n\$1\r\nf\r\n\$5\r\n$value\r\n"
+        append frame "*2\r\n\$3\r\n2-0\r\n*2\r\n\$1\r\ng\r\n\$0\r\n\r\n"
+        append frame "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n+PONG\r\n"
+        foreach force_list {0 1} {
+            r debug client-enforce-reply-list $force_list
+            foreach proto {2 3} {
+                set rd [valkey_deferring_client]
+                $rd write "HELLO $proto\r\n"
+                $rd flush
+                $rd read
+                # Withhold reads until the whole pipeline has executed. QUIT
+                # terminates the byte stream so extra or missing bytes are visible.
+                $rd write [string repeat "XRANGE wirestream - +\r\nGET wirestream\r\nPING\r\n" 256]
+                $rd write "SET wire-done $proto-$force_list\r\nQUIT\r\n"
+                $rd flush
+                wait_for_condition 100 10 {
+                    [r get wire-done] eq "$proto-$force_list"
+                } else {
+                    fail "XRANGE pipeline did not drain"
+                }
+                assert_equal "[string repeat $frame 256]+OK\r\n+OK\r\n" [$rd rawread]
+                $rd close
+            }
+        }
+        r debug client-enforce-reply-list 0
+    }
+}
