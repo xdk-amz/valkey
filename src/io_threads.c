@@ -72,6 +72,11 @@ int ioThreadsReadyNum(void) {
     return io_ready_num;
 }
 
+/* Main only: a CONFIG SET to one takes effect before the last worker is joined. */
+bool ioThreadsMainOnly(void) {
+    return server.io_threads_num == 1 && io_worker_hwm == 1 && !io_converging;
+}
+
 /* Thread slots (main included) the live set converges to: io-threads, less the one the staged loop's
  * epoll thread takes when it runs, so io-threads N is always N threads in total. */
 int ioThreadsTarget(void) {

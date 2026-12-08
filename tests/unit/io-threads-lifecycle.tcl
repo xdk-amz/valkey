@@ -672,3 +672,75 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"}} {
         assert_match {*FATAL CONFIG*io-threads 3 or more*} $msg
     }
 }
+
+start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io-threads 1 io-threads-always-active yes}} {
+    test {Lifecycle: existing sockets keep numbered SET and GET replies through a full resize} {
+        set clients [list [lc_client] [lc_client]]
+        set seq 0
+        foreach threads {1 2 8 32 8 2 1} {
+            foreach c $clients {
+                set p {}
+                for {set i $seq} {$i < $seq + 64} {incr i} {
+                    append p [lc_resp SET lc:$c $i] [lc_resp GET lc:$c]
+                }
+                $c write $p
+                $c flush
+            }
+            incr seq 64
+            assert_equal OK [r config set io-threads $threads]
+        }
+        lc_wait_settled
+        foreach c $clients {
+            $c echo end
+            for {set i 0} {$i < $seq} {incr i} {
+                assert_equal OK [$c read]
+                assert_equal $i [$c read]
+            }
+            assert_equal end [$c read]
+            $c close
+        }
+    }
+
+    test {Lifecycle: a pipelined CONFIG with main-read-batch preserves the next partial request} {
+        r config set main-read-batch yes
+        set c [lc_client]
+        foreach threads {2 1} {
+            set get [lc_resp GET lc:partial]
+            $c write "[lc_resp SET lc:partial $threads][lc_resp CONFIG SET io-threads $threads][string range $get 0 end-4]"
+            $c flush
+            assert_equal OK [$c read]
+            assert_equal OK [$c read]
+            $c write [string range $get end-3 end]
+            $c flush
+            assert_equal $threads [$c read]
+        }
+        lc_wait_settled
+        $c ping
+        assert_equal PONG [$c read]
+        $c close
+    }
+}
+
+start_server {tags {"io-threads-lifecycle external:skip tls:skip"} overrides {io-threads 2 io-threads-always-active yes}} {
+    test {Lifecycle: drain a partial bulk and issue another read on its socket after downscale} {
+        set c [lc_ctl_client]
+        $c client id
+        set id [$c read]
+        set value [string repeat 0123456789abcdef 1048576]
+        r set lc:pressure $value
+        $c get lc:pressure
+        wait_for_condition 100 20 {
+            [get_field_in_client_info [r client list id $id] omem] > 0
+        } else { fail "client output did not back up" }
+        assert_equal OK [r config set io-threads 1]
+        lc_wait_settled
+        set fd [$c channel]
+        assert_equal "\$[string length $value]\r" [gets $fd]
+        assert_equal [string range $value 0 4095] [read $fd 4096]
+        $c echo after-bulk
+        assert_equal [string range $value 4096 end] [read $fd [expr {[string length $value] - 4096}]]
+        assert_equal "\r\n" [read $fd 2]
+        assert_equal after-bulk [$c read]
+        $c close
+    }
+}

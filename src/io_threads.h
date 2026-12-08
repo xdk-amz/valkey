@@ -119,6 +119,7 @@ int applyIOThreadsFastpathConfig(const char **err);
 void ioThreadsConverge(void);
 void ioThreadsStopForExit(void);
 int ioThreadsReadyNum(void);
+bool ioThreadsMainOnly(void);
 /* Thread slots, main included, that io-threads asks for: one fewer when the configuration runs the
  * staged epoll thread in place of an IO thread. */
 int ioThreadsTarget(void);

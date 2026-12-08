@@ -291,3 +291,48 @@ start_server {tags {"aof wait external:skip tls:skip logreqres:skip"} overrides 
         close $fd
     }
 }
+
+start_server {tags {"aof repl external:skip tls:skip"} overrides {io-threads 1 appendonly yes appendfsync always repl-diskless-sync no save ""}} {
+    set primary [srv 0 client]
+    $primary select 0
+    waitForBgrewriteaof $primary
+    start_server {overrides {save ""}} {
+        set replica [srv 0 client]
+        $replica replicaof [srv -1 host] [srv -1 port]
+        wait_for_sync $replica
+        wait_replica_online $primary
+
+        test {AOF order: transaction bytes and WAIT offsets agree across IO thread resize} {
+            set tap [attach_to_replication_stream_on_connection -1 true]
+            set c [valkey [srv -1 host] [srv -1 port] 1 $::tls]
+            test_defer [list $c close]
+            $c SET fao:seq start
+            assert_equal OK [$c read]
+            assert_replication_stream $tap {{select 0} {set fao:seq start}}
+            set path [get_last_incr_aof_path $primary]
+            set aof [read_binary_file $path]
+            set getack [fao_resp REPLCONF GETACK *]
+            foreach n {2 8 32 8 2 1} {
+                set offset [status $primary master_repl_offset]
+                $c write "[fao_resp CONFIG SET io-threads $n][fao_resp MULTI][fao_resp SET fao:seq before-$n][fao_resp GETSET fao:seq after-$n][fao_resp EXEC][fao_resp WAIT 1 5000][fao_resp GET fao:seq]"
+                $c flush
+                foreach reply [list OK OK QUEUED QUEUED [list OK before-$n] 1 after-$n] {
+                    assert_equal $reply [$c read]
+                }
+                # GETSET is propagated as SET. GETACK, if needed by WAIT, is replica-only.
+                set frames "[fao_resp MULTI][fao_resp SET fao:seq before-$n][fao_resp SET fao:seq after-$n][fao_resp EXEC]"
+                append aof $frames
+                assert_equal $aof [read_binary_file $path]
+                set end [status $primary master_repl_offset]
+                if {$end > $offset + [string length $frames]} { append frames $getack }
+                assert_equal [expr {$offset + [string length $frames]}] $end
+                assert_equal $frames [read $tap [string length $frames]]
+                wait_for_ofs_sync $primary $replica
+                assert_equal [$primary debug digest] [$replica debug digest]
+            }
+            set digest [$primary debug digest]
+            $primary debug loadaof
+            assert_equal $digest [$primary debug digest]
+        }
+    }
+}

@@ -2705,6 +2705,18 @@ void trimClientQueryBuffer(client *c) {
     }
 }
 
+/* A settled worker set still permits client-local completions. Only bypass
+ * dispatch for an idle TCP socket owned by the ordinary main event loop. */
+static inline bool canUseMainThreadTransport(client *c) {
+    return ioThreadsMainOnly() && !ProcessingEventsWhileBlocked && c->io_read_state == CLIENT_IDLE &&
+           c->io_write_state == CLIENT_IDLE && !c->flag.pending_read && !c->flag.pending_read_deferred &&
+           !c->flag.fastpath && !c->flag.partitioned && !c->flag.ring_epilogue && !c->flag.forkless_managed &&
+           !c->flag.protected && !c->flag.blocked && !c->flag.unblocked && !c->flag.close_asap &&
+           !c->flag.close_after_reply && !c->flag.lua_debug && !c->flag.fake && !c->flag.primary &&
+           !c->flag.replica && !c->repl_data && !c->slot_migration_job && c->conn &&
+           !(c->conn->flags & CONN_FLAG_POSTPONE_UPDATE_STATE) && connGetType(c->conn) == CONN_TYPE_SOCKET;
+}
+
 /* Perform processing of the client before moving on to processing the next client.
  * This is useful for performing operations that affect the global state but can't
  * wait until we're done with all clients. In other words, it can't wait until beforeSleep().
@@ -2754,15 +2766,17 @@ void beforeNextClient(client *c) {
 
     if (!c->flag.ring_epilogue) updateClientMemUsageAndBucket(c);
     if (c->flag.fp_readmit && fastpathReadmitAuthenticated(c)) return;
+    /* A command or its callbacks may have resized the worker set. */
+    bool direct = canUseMainThreadTransport(c);
     /* If IO threads are enabled try to write immediately the reply instead of waiting to beforeSleep,
      * unless aof_fsync is set to always in which case we need to wait for beforeSleep after writing the aof buffer.
      * A reply held for the AOF write waits in the pending-write queue, which a ring epilogue skipped. */
     if (server.aof_fsync != AOF_FSYNC_ALWAYS) {
-        if (trySendWriteToIOThreads(c) != C_OK && aofHoldsReplies() && clientHasPendingReplies(c))
+        if ((direct || trySendWriteToIOThreads(c) != C_OK) && aofHoldsReplies() && clientHasPendingReplies(c))
             putClientInPendingWriteQueue(c);
     }
 
-    armPartitionedClientRead(c);
+    if (!direct) armPartitionedClientRead(c);
 }
 
 /* Free the clients marked as CLOSE_ASAP, return the number of clients
@@ -3953,7 +3967,8 @@ int handleClientsWithPendingWrites(void) {
         /* If a client is protected, don't do anything,
          * that may trigger write error or recreate handler. */
         if (c->flag.protected) continue;
-        reconcileLazyWrite(c);
+        bool direct = canUseMainThreadTransport(c);
+        if (!direct) reconcileLazyWrite(c);
         if (c->flag.close_asap) continue;
 
         if (c->io_read_state == CLIENT_PENDING_IO) continue;
@@ -3963,15 +3978,17 @@ int handleClientsWithPendingWrites(void) {
 
         if (!clientHasPendingReplies(c)) continue;
 
-        /* If we can send the client to the I/O thread, let it handle the write. */
-        if (trySendWriteToIOThreads(c) == C_OK) continue;
+        if (!direct) {
+            /* If we can send the client to the I/O thread, let it handle the write. */
+            if (trySendWriteToIOThreads(c) == C_OK) continue;
 
-        /* We can't write to the client while IO operation is in progress. */
-        if (c->io_write_state != CLIENT_IDLE) continue;
+            /* We can't write to the client while IO operation is in progress. */
+            if (c->io_write_state != CLIENT_IDLE) continue;
 
-        if (strictOffloadActive() && clientStrictDeferEligible(c)) {
-            putClientInPendingWriteQueue(c);
-            continue;
+            if (strictOffloadActive() && clientStrictDeferEligible(c)) {
+                putClientInPendingWriteQueue(c);
+                continue;
+            }
         }
 
         processed++;
@@ -5189,17 +5206,15 @@ static int mainBatchRead(client *c) {
 
 void readQueryFromClient(connection *conn) {
     client *c = connGetPrivateData(conn);
-    /* Check if we can send the client to be handled by the IO-thread */
-    if (postponeClientRead(c)) return;
-
-    if (strictOffloadActive() && clientStrictDeferEligible(c)) {
-        deferClientRead(c);
-        return;
+    if (!canUseMainThreadTransport(c)) {
+        if (postponeClientRead(c)) return;
+        if (strictOffloadActive() && clientStrictDeferEligible(c)) {
+            deferClientRead(c);
+            return;
+        }
+        if (c->io_write_state != CLIENT_IDLE || c->io_read_state != CLIENT_IDLE) return;
     }
-
-    if (c->io_write_state != CLIENT_IDLE || c->io_read_state != CLIENT_IDLE) return;
-
-    if (mainBatchRead(c)) return;
+    if (server.main_read_batch && mainBatchRead(c)) return;
 
     bool repeat = false;
     int iter = 0;
