@@ -8,12 +8,104 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <pthread.h>
 
 extern "C" {
 #include "zmalloc.h"
 }
 
 class ZmallocTest : public ::testing::Test {};
+
+static void *checkSmallUsableSizes(void *) {
+    size_t before = zmalloc_used_memory();
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t req = 0; req <= 257; req++) {
+            size_t usable;
+            void *ptr = zmalloc_usable(req, &usable);
+#ifdef USE_JEMALLOC
+            EXPECT_EQ(usable, je_nallocx(req ? req : sizeof(long), 0)) << req;
+#endif
+            EXPECT_EQ(usable, zmalloc_usable_size(ptr)) << req;
+            EXPECT_EQ(zmalloc_used_memory(), before + zmalloc_size(ptr)) << req;
+            zfree(ptr);
+        }
+    }
+    EXPECT_EQ(zmalloc_used_memory(), before);
+    return NULL;
+}
+
+TEST_F(ZmallocTest, SmallUsableSizesColdAndWarm) {
+    /* The test runner may have already allocated some of these sizes. */
+    pthread_t worker;
+    ASSERT_EQ(pthread_create(&worker, NULL, checkSmallUsableSizes, NULL), 0);
+    ASSERT_EQ(pthread_join(worker, NULL), 0);
+}
+
+TEST_F(ZmallocTest, CallocAndReallocUsableSizes) {
+    const size_t requests[] = {0, 15, 16, 17, 255, 256, 257, 513};
+    size_t before = zmalloc_used_memory();
+    for (size_t from : requests) {
+        for (size_t to : requests) {
+            size_t usable;
+            unsigned char *ptr = (unsigned char *)zcalloc_usable(from, &usable);
+            EXPECT_EQ(usable, zmalloc_usable_size(ptr));
+            EXPECT_EQ(zmalloc_used_memory(), before + zmalloc_size(ptr));
+            for (size_t i = 0; i < from; i++) EXPECT_EQ(ptr[i], 0);
+            memset(ptr, 0xa5, from);
+
+            ptr = (unsigned char *)zrealloc_usable(ptr, to, &usable);
+            if (to == 0) {
+                EXPECT_EQ(ptr, nullptr);
+                EXPECT_EQ(usable, 0u);
+            } else {
+                EXPECT_EQ(usable, zmalloc_usable_size(ptr));
+                EXPECT_EQ(zmalloc_used_memory(), before + zmalloc_size(ptr));
+                for (size_t i = 0; i < from && i < to; i++) EXPECT_EQ(ptr[i], 0xa5);
+                zfree(ptr);
+            }
+            EXPECT_EQ(zmalloc_used_memory(), before);
+        }
+    }
+}
+
+typedef struct {
+    void *blocks[8];
+} workerAllocations;
+
+static void *allocateSmallBlocks(void *arg) {
+    workerAllocations *allocs = (workerAllocations *)arg;
+    const size_t requests[] = {1, 17, 256, 257, 1, 17, 256, 257};
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        size_t usable;
+        allocs->blocks[i] = zmalloc_usable(requests[i], &usable);
+        EXPECT_EQ(usable, zmalloc_usable_size(allocs->blocks[i]));
+    }
+    return NULL;
+}
+
+TEST_F(ZmallocTest, FreeAfterAllocatingWorkersRetire) {
+    size_t before = zmalloc_used_memory();
+    for (int round = 0; round < 2; round++) {
+        pthread_t workers[3];
+        workerAllocations allocs[3];
+        size_t started = 0;
+        for (; started < 3; started++) {
+            if (pthread_create(&workers[started], NULL, allocateSmallBlocks, &allocs[started]) != 0) break;
+        }
+        EXPECT_EQ(started, 3u);
+        for (size_t i = 0; i < started; i++) ASSERT_EQ(pthread_join(workers[i], NULL), 0);
+        size_t live = 0;
+        for (size_t i = 0; i < started; i++) {
+            for (void *ptr : allocs[i].blocks) live += zmalloc_size(ptr);
+        }
+        EXPECT_EQ(zmalloc_used_memory(), before + live);
+        for (size_t i = 0; i < started; i++) {
+            for (void *ptr : allocs[i].blocks) zfree(ptr);
+        }
+        EXPECT_EQ(zmalloc_used_memory(), before);
+    }
+}
 
 TEST_F(ZmallocTest, TestZmallocAllocReallocCallocAndFree) {
     size_t used_memory_before = zmalloc_used_memory();

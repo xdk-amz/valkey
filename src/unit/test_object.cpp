@@ -165,6 +165,33 @@ TEST_F(ObjectTest, embedded_value) {
     decrRefCount(raw_obj);
 }
 
+TEST_F(ObjectTest, short_string_payload_and_allocation_size) {
+    int max_embedded = findMaxEmbeddableValueLen(NULL, -1);
+    char payload[256];
+    for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (char)(i % 31);
+    ASSERT_GT(max_embedded, 0);
+    ASSERT_LT((size_t)max_embedded, sizeof(payload));
+
+    for (int len = 0; len <= max_embedded + 1; len++) {
+        robj *obj = createStringObject(payload, len);
+        sds val = (sds)objectGetVal(obj);
+        EXPECT_EQ(sdslen(val), (size_t)len);
+        EXPECT_EQ(memcmp(val, payload, len), 0);
+        EXPECT_EQ(val[len], '\0');
+        size_t size = zmalloc_size(obj);
+        if (len <= max_embedded) {
+            ASSERT_EQ(objectGetEncoding(obj), OBJ_ENCODING_EMBSTR);
+            size_t offset = val - (char *)obj;
+            EXPECT_EQ(offset + sdsalloc(val) + 1, zmalloc_usable_size(obj));
+        } else {
+            ASSERT_EQ(objectGetEncoding(obj), OBJ_ENCODING_RAW);
+            size += zmalloc_usable_size(sdsAllocPtr(val));
+        }
+        EXPECT_EQ(objectComputeSize(NULL, obj, 0, 0), size);
+        decrRefCount(obj);
+    }
+}
+
 TEST_F(ObjectTest, unembed_value) {
     const char *short_value = "embedded value";
     robj *short_val_obj = createStringObject(short_value, strlen(short_value));
