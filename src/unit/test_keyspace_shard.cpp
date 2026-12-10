@@ -95,7 +95,8 @@ TEST_F(KeyspaceShardTest, ShardDependsOnlyOnKeyBytes) {
  * reachable. */
 TEST_F(KeyspaceShardTest, ShardIsInRangeForEveryWidth) {
     char buf[32];
-    for (int bits = 1; bits <= CLUSTER_SLOT_MASK_BITS; bits++) {
+    const int max_bits = 14; /* keyspace-shard-bits' upper bound, CLUSTER_SLOT_MASK_BITS in cluster.h */
+    for (int bits = 1; bits <= max_bits; bits++) {
         server.keyspace_shard_bits = bits;
         int seen_top = 0;
         for (int i = 0; i < 20000; i++) {
@@ -105,7 +106,9 @@ TEST_F(KeyspaceShardTest, ShardIsInRangeForEveryWidth) {
             ASSERT_LT(shard, 1 << bits);
             if (shard == (1 << bits) - 1) seen_top = 1;
         }
-        if (bits <= 10) ASSERT_TRUE(seen_top) << "the last of 2^" << bits << " tables is never used";
+        if (bits <= 10) {
+            ASSERT_TRUE(seen_top) << "the last of 2^" << bits << " tables is never used";
+        }
     }
 }
 
