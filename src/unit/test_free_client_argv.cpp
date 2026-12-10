@@ -43,6 +43,7 @@ class FreeClientArgvTest : public ::testing::Test {
 };
 
 TEST_F(FreeClientArgvTest, ReleasesEachOwnedReferenceOnce) {
+    size_t start = zmalloc_used_memory();
     robj *held = createStringObject("held", 4);
     incrRefCount(held); /* the test's own live reference */
     robj *shared_arg = makeObjectShared(createStringObject("shared", 6));
@@ -69,6 +70,11 @@ TEST_F(FreeClientArgvTest, ReleasesEachOwnedReferenceOnce) {
     EXPECT_EQ(c->argv_len, 0);
     EXPECT_EQ(c->argv_len_sum, 0u);
     decrRefCount(held);
+    /* The shared argument outlived freeClientArgv as it must; a shared object is never freed by
+     * decrRefCount, so the test returns it to a sole reference to reclaim it. */
+    shared_arg->refcount = 1;
+    decrRefCount(shared_arg);
+    EXPECT_EQ(zmalloc_used_memory(), start);
 }
 
 TEST_F(FreeClientArgvTest, ZeroArgumentsFreeTheVectorOnly) {

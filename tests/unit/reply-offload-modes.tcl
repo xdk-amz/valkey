@@ -222,6 +222,7 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
         set c2 [getInfoProperty $i2 reply_copy_avoided]
         assert_equal $c0 $c1
         assert_morethan $c2 $c1
+        foreach i [list $i0 $i1 $i2] { assert_equal 2048 [getInfoProperty $i copy_avoid_current_floor] }
 
         r multi
         r debug copy-avoid release 2147483647
@@ -232,6 +233,7 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
         assert_equal OK $ok
         assert_equal [mkbig 2048] $v2048
         assert_equal [getInfoProperty $i0 reply_copy_avoided] [getInfoProperty $i1 reply_copy_avoided]
+        foreach i [list $i0 $i1] { assert_equal 2147483647 [getInfoProperty $i copy_avoid_current_floor] }
         r config set avoid-copy-reply-mode static
     }
 
@@ -294,15 +296,19 @@ proc roif_resp {args} {
     return $cmd
 }
 
-# One RESP2 reply: a bulk string, a status/error/integer line, or a nested list.
+# One RESP2 reply: a bulk string, a status/error/integer line, or a nested list. Every line must end in
+# CRLF and every bulk must be exactly its declared length followed by CRLF.
 proc roif_read {fd} {
-    set line [gets $fd]
-    if {[string index $line end] eq "\r"} { set line [string range $line 0 end-1] }
+    if {[gets $fd line] < 0} { fail "connection closed before a reply" }
+    if {[string index $line end] ne "\r"} { fail "reply line not CRLF-terminated: $line" }
+    set line [string range $line 0 end-1]
     switch -- [string index $line 0] {
         {$} {
             set n [string range $line 1 end]
             if {$n < 0} { return {(nil)} }
             set v [read $fd [expr {$n + 2}]]
+            if {[string length $v] != $n + 2} { fail "bulk of $n bytes cut short at [string length $v]" }
+            if {[string range $v end-1 end] ne "\r\n"} { fail "bulk of $n bytes not CRLF-terminated" }
             return [string range $v 0 end-2]
         }
         {*} {
@@ -403,7 +409,12 @@ foreach always {yes no} {
             r sadd roif:s a b
             r zadd roif:z 1 z1 2 z2
             r rpush roif:l l1 l2 l3
-            set fd [socket [srv 0 host] [srv 0 port]]
+            # The transport the harness runs (srv 0 port is the TLS listener under --tls).
+            if {$::tls} {
+                set fd [::tls::socket [srv 0 host] [srv 0 port]]
+            } else {
+                set fd [socket [srv 0 host] [srv 0 port]]
+            }
             fconfigure $fd -translation binary -blocking 1 -buffering full
             puts -nonewline $fd [roif_resp client setname roif-flipper]
             flush $fd
