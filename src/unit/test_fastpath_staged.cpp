@@ -209,71 +209,223 @@ TEST_F(FastpathStagedTest, ClientsSharingABatchGetTheirOwnReplies) {
 static long long fpInfoField(const char *name) {
     sds s = sdsempty();
     fastpathInfo(&s);
-    std::string info(s, sdslen(s));
+    char key[64];
+    snprintf(key, sizeof(key), "\r\n%s:", name);
+    const char *at = strstr(s, key);
+    EXPECT_TRUE(at != NULL);
+    long long v = at ? atoll(at + strlen(key)) : -1;
     sdsfree(s);
-    std::string key = std::string(name) + ":";
-    size_t at = info.find(key);
-    EXPECT_NE(at, std::string::npos);
-    return at == std::string::npos ? -1 : atoll(info.c_str() + at + key.size());
+    return v;
 }
 
-static std::string incrs(const char *key, int n, int from, std::string *expect) {
-    std::string req;
+/* Appends n pipelined INCRs of key to *req, and their replies counting from `from` to *expect. */
+static void appendIncrs(sds *req, sds *expect, const char *key, int n, int from) {
     for (int i = 0; i < n; i++) {
-        req += "*2\r\n$4\r\nINCR\r\n$" + std::to_string(strlen(key)) + "\r\n" + key + "\r\n";
-        *expect += ":" + std::to_string(from + i) + "\r\n";
+        *req = sdscatprintf(*req, "*2\r\n$4\r\nINCR\r\n$%d\r\n%s\r\n", (int)strlen(key), key);
+        *expect = sdscatprintf(*expect, ":%d\r\n", from + i);
     }
+}
+
+/* Appends n pipelined GETs of key to *req. */
+static void appendGets(sds *req, const char *key, int n) {
+    for (int i = 0; i < n; i++) *req = sdscatprintf(*req, "*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", (int)strlen(key), key);
+}
+
+/* A SET of key to len bytes of 'v', and in *bulk its value as a GET replies it. */
+static sds setOfLen(const char *key, int len, sds *bulk) {
+    char *v = (char *)zmalloc(len);
+    memset(v, 'v', len);
+    sds req = sdscatprintf(sdsempty(), "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n", (int)strlen(key), key, len);
+    req = sdscatlen(req, v, len);
+    req = sdscatlen(req, "\r\n", 2);
+    *bulk = sdscatprintf(sdsempty(), "$%d\r\n", len);
+    *bulk = sdscatlen(*bulk, v, len);
+    *bulk = sdscatlen(*bulk, "\r\n", 2);
+    zfree(v);
     return req;
 }
 
-/* A pipelined client's run stays in one batch, so the reply phase writes it with one write: the
- * batch closes at io-batch-commands only between clients, a run that does not fit what is left of
- * the open batch starts a new one, and no batch holds more than IO_BATCH_MAX entries. */
-TEST_F(FastpathStagedTest, ClientRunStaysInOneBatch) {
-    /* A 5-command run and a 64-command run: one batch and one write each, in either read order. */
+static void sendSds(int peer, sds s) {
+    EXPECT_EQ(write(peer, s, sdslen(s)), (ssize_t)sdslen(s));
+    sdsfree(s);
+}
+
+/* Appends whatever the socket holds right now to *out; never blocks. */
+static void recvSds(int peer, sds *out) {
+    char buf[65536];
+    ssize_t n;
+    while ((n = ::recv(peer, buf, sizeof(buf), MSG_DONTWAIT)) > 0) *out = sdscatlen(*out, buf, n);
+}
+
+/* The socket holds exactly expect; frees expect. */
+static void expectReplies(int peer, sds expect) {
+    sds got = sdsempty();
+    recvSds(peer, &got);
+    EXPECT_EQ(sdslen(got), sdslen(expect));
+    EXPECT_EQ(sdscmp(got, expect), 0);
+    sdsfree(got);
+    sdsfree(expect);
+}
+
+/* Batches close every io-batch-commands entries as on main, but the reply phase gathers a client's
+ * run across the batches it spans and writes it with one writev, at most IO_BATCH_MAX replies each,
+ * however the run's commands were parsed. */
+TEST_F(FastpathStagedTest, ClientRunRepliedWithOneWrite) {
+    /* A 5-command run and a 64-command run: 69 entries in 5 batches of at most 16, one write each. */
     int pa, pb;
     client *a = newStagedClient(&pa);
     client *b = newStagedClient(&pb);
-    std::string ea, eb;
-    send(pa, incrs("st:run:a", 5, 1, &ea));
-    send(pb, incrs("st:run:b", 64, 1, &eb));
+    sds ra = sdsempty(), ea = sdsempty(), rb = sdsempty(), eb = sdsempty();
+    appendIncrs(&ra, &ea, "st:run:a", 5, 1);
+    appendIncrs(&rb, &eb, "st:run:b", 64, 1);
+    sendSds(pa, ra);
+    sendSds(pb, rb);
     long long b0 = fpInfoField("fastpath_batches"), w0 = fpInfoField("fastpath_writes");
     iteration();
-    EXPECT_EQ(recv(pa), ea);
-    EXPECT_EQ(recv(pb), eb);
-    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 2);
+    expectReplies(pa, ea);
+    expectReplies(pb, eb);
+    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 5);
     EXPECT_EQ(fpInfoField("fastpath_writes") - w0, 2);
 
-    /* A run longer than a batch holds splits at IO_BATCH_MAX, also when io-batch-commands is set
-     * above it, and its replies stay in order. */
-    int saved_batch = server.io_batch_commands;
-    server.io_batch_commands = 1024;
-    std::string eb2;
-    send(pb, incrs("st:run:b", 70, 65, &eb2));
+    /* 70 commands: 5 batches, and two writes of 64 and 6 replies, in order. */
+    rb = sdsempty();
+    eb = sdsempty();
+    appendIncrs(&rb, &eb, "st:run:b", 70, 65);
+    sendSds(pb, rb);
     b0 = fpInfoField("fastpath_batches");
     w0 = fpInfoField("fastpath_writes");
     iteration();
-    EXPECT_EQ(recv(pb), eb2);
-    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 2);
+    expectReplies(pb, eb);
+    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 5);
     EXPECT_EQ(fpInfoField("fastpath_writes") - w0, 2);
-    server.io_batch_commands = saved_batch;
+
+    /* One PING from a, then one inline PING and 63 multibulk PINGs from b in one read, which the
+     * parser hands over in two calls: one write per client. */
+    sendSds(pa, sdsnew("*1\r\n$4\r\nPING\r\n"));
+    rb = sdsnew("PING\r\n");
+    eb = sdsempty();
+    for (int i = 0; i < 63; i++) rb = sdscat(rb, "*1\r\n$4\r\nPING\r\n");
+    for (int i = 0; i < 64; i++) eb = sdscat(eb, "+PONG\r\n");
+    sendSds(pb, rb);
+    w0 = fpInfoField("fastpath_writes");
+    iteration();
+    expectReplies(pa, sdsnew("+PONG\r\n"));
+    expectReplies(pb, eb);
+    EXPECT_EQ(fpInfoField("fastpath_writes") - w0, 2);
     freeStaged(a, pa);
     freeStaged(b, pb);
 
-    /* One-command clients: batches still close at io-batch-commands (16), 20 clients in 2 batches. */
+    /* One-command clients: 20 clients in 2 batches, one write each. */
     int peers[20];
     client *cs[20];
-    std::string expect[20];
+    sds expect[20];
     for (int i = 0; i < 20; i++) cs[i] = newStagedClient(&peers[i]);
     for (int i = 0; i < 20; i++) {
-        std::string key = "st:one:" + std::to_string(i);
-        send(peers[i], incrs(key.c_str(), 1, 1, &expect[i]));
+        char key[32];
+        snprintf(key, sizeof(key), "st:one:%d", i);
+        sds req = sdsempty();
+        expect[i] = sdsempty();
+        appendIncrs(&req, &expect[i], key, 1, 1);
+        sendSds(peers[i], req);
     }
     b0 = fpInfoField("fastpath_batches");
+    w0 = fpInfoField("fastpath_writes");
     iteration();
-    for (int i = 0; i < 20; i++) EXPECT_EQ(recv(peers[i]), expect[i]);
+    for (int i = 0; i < 20; i++) expectReplies(peers[i], expect[i]);
     EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 2);
+    EXPECT_EQ(fpInfoField("fastpath_writes") - w0, 20);
     for (int i = 0; i < 20; i++) freeStaged(cs[i], peers[i]);
+}
+
+/* The normal-class hard limit judges each reply as main builds it: 64 pipelined 520-byte replies
+ * under an 8 KiB hard limit all reach a writable client, which stays connected; one reply larger than
+ * the limit closes it; with no limit, 64 replies of 16 KiB all arrive through a short socket. */
+TEST_F(FastpathStagedTest, HardLimitJudgesEachReplyNotTheRun) {
+    clientBufferLimitsConfig saved = server.client_obuf_limits[CLIENT_TYPE_NORMAL];
+    long long closed = server.stat_client_outbuf_limit_disconnections;
+    int peer;
+    client *c = newStagedClient(&peer);
+    sds small_bulk, big_bulk;
+    sendSds(peer, setOfLen("st:lim:small", 512, &small_bulk));
+    iteration();
+    expectReplies(peer, sdsnew("+OK\r\n"));
+    sds req = setOfLen("st:lim:big", 16 * 1024, &big_bulk);
+    sds out = sdsempty();
+    sendSds(peer, req);
+    for (int i = 0; i < 16 && sdslen(out) < 5; i++) {
+        iteration();
+        recvSds(peer, &out);
+    }
+    EXPECT_STREQ(out, "+OK\r\n");
+    sdsfree(out);
+
+    /* Writable client, 8 KiB hard limit, 64 replies of 520 bytes: all arrive and the client stays. */
+    server.client_obuf_limits[CLIENT_TYPE_NORMAL].hard_limit_bytes = 8192;
+    req = sdsempty();
+    appendGets(&req, "st:lim:small", 64);
+    sds expect = sdsempty();
+    for (int i = 0; i < 64; i++) expect = sdscatsds(expect, small_bulk);
+    sendSds(peer, req);
+    iteration();
+    expectReplies(peer, expect);
+    EXPECT_EQ(c->flag.fastpath, 1u);
+    EXPECT_EQ(server.stat_client_outbuf_limit_disconnections, closed);
+
+    /* No limit, 64 replies of 16 KiB through a short socket: every byte arrives, in order. */
+    server.client_obuf_limits[CLIENT_TYPE_NORMAL].hard_limit_bytes = 0;
+    int sz = 4096;
+    setsockopt(peer, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+    setsockopt(c->conn->fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+    fcntl(c->conn->fd, F_SETFL, fcntl(c->conn->fd, F_GETFL) | O_NONBLOCK); /* as accepted sockets are */
+    req = sdsempty();
+    appendGets(&req, "st:lim:big", 64);
+    expect = sdsempty();
+    for (int i = 0; i < 64; i++) expect = sdscatsds(expect, big_bulk);
+    sendSds(peer, req);
+    out = sdsempty();
+    for (int i = 0; i < 4096 && sdslen(out) < sdslen(expect); i++) {
+        iteration();
+        recvSds(peer, &out);
+    }
+    EXPECT_EQ(sdslen(out), sdslen(expect));
+    EXPECT_EQ(sdscmp(out, expect), 0);
+    sdsfree(out);
+    sdsfree(expect);
+    EXPECT_EQ(c->flag.fastpath, 1u);
+    EXPECT_EQ(server.stat_client_outbuf_limit_disconnections, closed);
+
+    /* 8 KiB hard limit, one reply larger than any batch arena (256 KiB): the client is closed for the
+     * limit, as on main. */
+    sds huge_bulk;
+    sds hreq = setOfLen("st:lim:huge", 300 * 1024, &huge_bulk);
+    fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) | O_NONBLOCK); /* the request is larger than the socket holds */
+    size_t off = 0;
+    out = sdsempty();
+    for (int i = 0; i < 4096 && sdslen(out) < 5; i++) {
+        if (off < sdslen(hreq)) {
+            ssize_t n = write(peer, hreq + off, sdslen(hreq) - off);
+            if (n > 0) off += (size_t)n;
+        }
+        iteration();
+        recvSds(peer, &out);
+    }
+    sdsfree(hreq);
+    EXPECT_STREQ(out, "+OK\r\n");
+    sdsfree(out);
+    sdsfree(huge_bulk);
+    server.client_obuf_limits[CLIENT_TYPE_NORMAL].hard_limit_bytes = 8192;
+    req = sdsempty();
+    appendGets(&req, "st:lim:huge", 1);
+    sendSds(peer, req);
+    for (int i = 0; i < 16 && c->flag.fastpath; i++) iteration();
+    EXPECT_EQ(c->flag.fastpath, 0u);
+    EXPECT_EQ(c->flag.close_asap, 1u);
+    EXPECT_EQ(server.stat_client_outbuf_limit_disconnections, closed + 1);
+    EXPECT_EQ(freeClientsInAsyncFreeQueue(), 1);
+    close(peer);
+    sdsfree(small_bulk);
+    sdsfree(big_bulk);
+    server.client_obuf_limits[CLIENT_TYPE_NORMAL] = saved;
 }
 
 /* A reply larger than the batch arena spills to its own block and is delivered whole. */
