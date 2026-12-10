@@ -2433,13 +2433,36 @@ static inline robj *createSharedStringFromSds(sds s) {
 }
 
 static struct serverCommand *multi_cmd, *exec_cmd, *select_cmd, *set_cmd;
+static hashtable *replay_only_commands;
+
+struct serverCommand *lookupReplayOnlyCommand(sds name) {
+    void *cmd = NULL;
+    if (replay_only_commands) hashtableFind(replay_only_commands, name, &cmd);
+    return cmd;
+}
+
+/* Disabled registrations have no client spelling. Give the four synthesized commands
+ * deterministic names in a separate table. Modules cannot register names containing
+ * '@'. Configured client aliases can contain it, so skip names already in use. */
+void initPropagationCommandNames(void) {
+    struct serverCommand *commands[] = {multi_cmd, exec_cmd, select_cmd, set_cmd};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        struct serverCommand *cmd = commands[i];
+        void *active;
+        if (!cmd || (hashtableFind(server.commands, cmd->current_name, &active) && active == cmd)) continue;
+        sds name = sdscatfmt(sdsempty(), "@%S", cmd->fullname);
+        while (hashtableFind(server.commands, name, NULL)) name = sdscatlen(name, "@", 1);
+        if (cmd->current_name != cmd->fullname) sdsfree(cmd->current_name);
+        cmd->current_name = name;
+        if (!replay_only_commands) replay_only_commands = hashtableCreate(&commandSetType);
+        serverAssert(hashtableAdd(replay_only_commands, cmd));
+    }
+}
 
 /* Only generated arguments use this name. Preserve the historical uppercase bytes on stock
  * bindings, including standalone tools that create shared objects without a command table. */
 static robj *propagationCommandName(struct serverCommand *cmd, const char *stock) {
-    void *active;
     if (cmd && cmd->current_name != cmd->fullname &&
-        hashtableFind(server.commands, cmd->current_name, &active) && active == cmd &&
         !commandNamesEqual(stock, strlen(stock), cmd->current_name, sdslen(cmd->current_name)))
         return createStringObject(cmd->current_name, sdslen(cmd->current_name));
     return createStringObject(stock, strlen(stock));
@@ -2581,6 +2604,9 @@ void createSharedObjects(void) {
     shared.pexpire = createSharedString("PEXPIRE");
     shared.persist = createSharedString("PERSIST");
     shared.set = makeObjectShared(propagationCommandName(set_cmd, "SET"));
+    sds set_name = objectGetVal(shared.set);
+    shared.set_prefix = sdscatfmt(sdsempty(), "*3\r\n$%U\r\n%S\r\n", (unsigned long long)sdslen(set_name), set_name);
+    shared.set_prefix_len = sdslen(shared.set_prefix);
     shared.eval = createSharedString("EVAL");
     shared.cluster = createSharedString("CLUSTER");
     shared.syncslots = createSharedString("SYNCSLOTS");
@@ -3353,6 +3379,7 @@ void initServer(void) {
     }
 
     /* Startup renames are final. Publish only static built-ins to the read and apply threads. */
+    initPropagationCommandNames();
     fastGetInitCommands();
     replApplyInitCommands();
 
@@ -4081,8 +4108,9 @@ struct serverCommand *lookupBuiltinCommand(const char *name, serverCommandProc *
 struct serverCommand *lookupCommandOrOriginal(robj **argv, int argc) {
     struct serverCommand *cmd = lookupCommandLogic(server.commands, argv, argc, 0);
 
-    if (!cmd) cmd = lookupCommandLogic(server.orig_commands, argv, argc, 0);
-    return cmd;
+    if (cmd) return cmd;
+    cmd = lookupReplayOnlyCommand(objectGetVal(argv[0]));
+    return cmd ? cmd : lookupCommandLogic(server.orig_commands, argv, argc, 0);
 }
 
 /* Determines if commands on this client are replicated from some source */
@@ -5162,6 +5190,16 @@ int processCommand(client *c) {
             /* Check that the command lookup has been done before calling this
              * function, by calling prepareCommand(). */
             serverAssert(c->read_flags & READ_FLAGS_COMMAND_NOT_FOUND);
+            /* The public lookup is authoritative for client traffic. A replication
+             * stream may also contain a generated frame for a disabled built-in. */
+            if (isReplicatedClient(c) && (cmd = lookupReplayOnlyCommand(objectGetVal(c->argv[0])))) {
+                c->parsed_cmd = cmd;
+                c->read_flags &= ~READ_FLAGS_COMMAND_NOT_FOUND;
+                if (!commandCheckArity(cmd, c->argc, NULL))
+                    c->read_flags |= READ_FLAGS_BAD_ARITY;
+                else if (server.cluster_enabled)
+                    c->slot = clusterSlotByCommand(cmd, c->argv, c->argc, &c->read_flags);
+            }
         }
         c->cmd = c->lastcmd = c->realcmd = cmd;
 

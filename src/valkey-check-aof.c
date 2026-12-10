@@ -61,6 +61,8 @@ static char error[1044];
 static off_t epos;
 static long long line = 1;
 static time_t to_timestamp = 0;
+static const char *multi_name = "MULTI", *exec_name = "EXEC";
+static size_t multi_len = 5, exec_len = 4;
 
 int consumeNewline(char *buf) {
     if (buf[0] != '\r' || buf[1] != '\n') {
@@ -96,33 +98,32 @@ int readBytes(FILE *fp, char *target, long length) {
     return 1;
 }
 
-int readString(FILE *fp, char **target) {
+/* Return the counted bulk length, or -1 on error. */
+static long readString(FILE *fp, char **target) {
     long len;
     *target = NULL;
     if (!readLong(fp, '$', &len)) {
-        return 0;
+        return -1;
     }
 
     if (len < 0 || len > LONG_MAX - 2) {
         ERROR("Expected to read string of %ld bytes, which is not in the suitable range", len);
-        return 0;
+        return -1;
     }
 
-    /* Increase length to also consume \r\n */
-    len += 2;
-    *target = (char *)zmalloc(len);
-    if (!readBytes(fp, *target, len)) {
+    /* Read the bulk and its CRLF together. Callers use the original bulk length. */
+    *target = (char *)zmalloc(len + 2);
+    if (!readBytes(fp, *target, len + 2)) {
         zfree(*target);
         *target = NULL;
-        return 0;
+        return -1;
     }
-    if (!consumeNewline(*target + len - 2)) {
+    if (!consumeNewline(*target + len)) {
         zfree(*target);
         *target = NULL;
-        return 0;
+        return -1;
     }
-    (*target)[len - 2] = '\0';
-    return 1;
+    return len;
 }
 
 int readArgc(FILE *fp, long *target) {
@@ -143,15 +144,16 @@ int processRESP(FILE *fp, char *filename, int *out_multi) {
     if (!readArgc(fp, &argc)) return 0;
 
     for (int i = 0; i < argc; i++) {
-        if (!readString(fp, &str)) return 0;
+        long len = readString(fp, &str);
+        if (len < 0) return 0;
         if (i == 0) {
-            if (strcasecmp(str, "multi") == 0) {
+            if (commandNamesEqual(str, len, multi_name, multi_len)) {
                 if ((*out_multi)++) {
                     ERROR("Unexpected MULTI in AOF %s", filename);
                     zfree(str);
                     return 0;
                 }
-            } else if (strcasecmp(str, "exec") == 0) {
+            } else if (commandNamesEqual(str, len, exec_name, exec_len)) {
                 if (--(*out_multi)) {
                     ERROR("Unexpected EXEC in AOF %s", filename);
                     zfree(str);
@@ -235,7 +237,7 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
     int multi = 0;
     char buf[2];
 
-    FILE *fp = fopen(aof_filepath, "r+");
+    FILE *fp = fopen(aof_filepath, fix || to_timestamp ? "r+" : "r");
     if (fp == NULL) {
         printf("Cannot open file %s: %s, aborting...\n", aof_filepath, strerror(errno));
         exit(1);
@@ -528,41 +530,31 @@ int redis_check_aof_main(int argc, char **argv) {
     char temp_filepath[PATH_MAX + 1];
     char *dirpath;
     int fix = 0;
+    int arg = 1;
 
-    if (argc < 2) {
-        goto invalid_args;
-    } else if (argc == 2) {
-        if (!strcmp(argv[1], "-v") || !strcmp(argv[1], "--version")) {
-            sds version = getVersion();
-            printf("valkey-check-aof %s\n", version);
-            sdsfree(version);
-            exit(0);
+    if (argc == 2 && (!strcmp(argv[1], "-v") || !strcmp(argv[1], "--version"))) {
+        sds version = getVersion();
+        printf("valkey-check-aof %s\n", version);
+        sdsfree(version);
+        exit(0);
+    }
+    if (argc > 2 && !strcmp(argv[arg], "--fix")) {
+        fix = 1;
+        arg++;
+    } else if (argc > 3 && !strcmp(argv[arg], "--truncate-to-timestamp")) {
+        char *endptr;
+        errno = 0;
+        to_timestamp = strtol(argv[++arg], &endptr, 10);
+        if (errno != 0 || *endptr != '\0') {
+            printf("Invalid timestamp, aborting...\n");
+            exit(1);
         }
-
-        filepath = argv[1];
-    } else if (argc == 3) {
-        if (!strcmp(argv[1], "--fix")) {
-            filepath = argv[2];
-            fix = 1;
-        } else {
-            goto invalid_args;
-        }
-    } else if (argc == 4) {
-        if (!strcmp(argv[1], "--truncate-to-timestamp")) {
-            char *endptr;
-            errno = 0;
-            to_timestamp = strtol(argv[2], &endptr, 10);
-            if (errno != 0 || *endptr != '\0') {
-                printf("Invalid timestamp, aborting...\n");
-                exit(1);
-            }
-            filepath = argv[3];
-        } else {
-            goto invalid_args;
-        }
-    } else {
+        arg++;
+    } else if (argc > 2 && argv[arg][0] == '-') {
         goto invalid_args;
     }
+    if (argc - arg < 1 || argc - arg > 2) goto invalid_args;
+    filepath = argv[arg++];
 
     /* Check if filepath is longer than PATH_MAX */
     if (strnlen(filepath, PATH_MAX + 1) > PATH_MAX) {
@@ -573,6 +565,16 @@ int redis_check_aof_main(int argc, char **argv) {
     /* In the glibc implementation dirname may modify their argument. */
     memcpy(temp_filepath, filepath, strlen(filepath) + 1);
     dirpath = dirname(temp_filepath);
+
+    if (arg < argc) {
+        loadAofCheckConfig(argv[arg]);
+        sds multi = lookupCommandByCStringLogic(server.orig_commands, "multi")->current_name;
+        sds exec = lookupCommandByCStringLogic(server.orig_commands, "exec")->current_name;
+        multi_name = multi;
+        multi_len = sdslen(multi);
+        exec_name = exec;
+        exec_len = sdslen(exec);
+    }
 
     /* Select the corresponding verification method according to the input file type. */
     input_file_type type = getInputFileType(filepath);
@@ -585,6 +587,6 @@ int redis_check_aof_main(int argc, char **argv) {
     exit(0);
 
 invalid_args:
-    printf("Usage: %s [--fix|--truncate-to-timestamp $timestamp] <file.manifest|file.aof>\n", argv[0]);
+    printf("Usage: %s [--fix|--truncate-to-timestamp $timestamp] <file.manifest|file.aof> [server.conf]\n", argv[0]);
     exit(1);
 }

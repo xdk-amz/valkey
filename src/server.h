@@ -1719,6 +1719,8 @@ struct sentinelConfig {
 
 struct sharedObjectsStruct {
     sds select_prefix; /* RESP array header and command bulk for a synthesized SELECT. */
+    sds set_prefix;    /* RESP array header and command bulk for a rewritten string. */
+    size_t set_prefix_len;
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
         *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
@@ -4086,6 +4088,8 @@ static inline int commandNamesEqual(const char *a, size_t alen, const char *b, s
     return 1;
 }
 struct serverCommand *lookupBuiltinCommand(const char *name, serverCommandProc *proc);
+void initPropagationCommandNames(void);
+struct serverCommand *lookupReplayOnlyCommand(sds name);
 struct serverCommand *lookupCommandOrOriginal(robj **argv, int argc);
 int commandCheckExistence(client *c, sds *err);
 int commandCheckArity(struct serverCommand *cmd, int argc, sds *err);
@@ -4334,6 +4338,7 @@ typedef enum {
 } configType;
 
 void loadServerConfig(char *filename, char config_from_stdin, char *options);
+void loadAofCheckConfig(char *filename);
 void appendServerSaveParams(time_t seconds, int changes);
 void resetServerSaveParams(void);
 struct rewriteConfigState; /* Forward declaration to export API. */

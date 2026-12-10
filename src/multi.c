@@ -343,6 +343,7 @@ int multiQueuedCommandGone(multiCmd *mc) {
     if (mc->cmd == NULL) return 0;
     if (mc->cmd_gen == commandsGeneration()) return 0;
     struct serverCommand *cmd = lookupCommand(mc->argv, mc->argc);
+    if (!cmd) cmd = lookupReplayOnlyCommand(objectGetVal(mc->argv[0]));
     if (cmd == NULL || cmd->reg_id != mc->cmd_reg_id) return 1;
     mc->cmd_gen = commandsGeneration();
     return 0;

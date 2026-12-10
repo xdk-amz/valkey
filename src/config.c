@@ -518,6 +518,7 @@ static int updateClientOutputBufferLimit(sds *args, int arg_len, const char **er
  * within conf file parsing. This is only needed to support the deprecated
  * abnormal aggregate `save T C` functionality. Remove in the future. */
 static int reading_config_file;
+static int reading_command_names_only;
 
 void loadServerConfigFromString(sds config) {
     deprecatedConfig deprecated_configs[] = {
@@ -561,6 +562,15 @@ void loadServerConfigFromString(sds config) {
             continue;
         }
         sdstolower(argv[0]);
+
+        /* The offline AOF checker needs the same rename order and include expansion.
+         * A dir directive can change how subsequent relative includes resolve. */
+        if (reading_command_names_only && strcmp(argv[0], "rename-command") &&
+            strcmp(argv[0], "include") && strcmp(argv[0], "dir")) {
+            sdsfreesplitres(argv, argc);
+            argv = NULL;
+            continue;
+        }
 
         /* Iterate the configs that are standard */
         standardConfig *config = lookupConfig(argv[0]);
@@ -796,6 +806,22 @@ void loadServerConfig(char *filename, char config_from_stdin, char *options) {
     }
     loadServerConfigFromString(config);
     sdsfree(config);
+}
+
+void loadAofCheckConfig(char *filename) {
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        perror("getcwd");
+        exit(1);
+    }
+    reading_command_names_only = 1;
+    loadServerConfig(filename, 0, NULL);
+    reading_command_names_only = 0;
+    if (chdir(cwd) == -1) {
+        perror("chdir");
+        exit(1);
+    }
+    initPropagationCommandNames();
 }
 
 static int performInterfaceSet(standardConfig *config, sds value, const char **errstr) {

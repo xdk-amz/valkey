@@ -1670,13 +1670,21 @@ loadCommandResult loadCommandFromArgv(client *fakeClient, robj **argv, int argc,
     fakeClient->argv = argv;
     fakeClient->argv_len = argc;
 
-    fakeClient->cmd = fakeClient->lastcmd = cmd = lookupCommand(argv, argc);
-    if ((!cmd && !commandCheckExistence(fakeClient, err)) || (cmd && !commandCheckArity(cmd, argc, err))) {
-        /* An unknown command's error text can echo user data; an arity error
-         * cannot. Report them distinctly so the caller can redact. */
-        loadCommandResult res = (cmd == NULL) ? LOAD_CMD_ERR_UNKNOWN : LOAD_CMD_ERR;
+    cmd = lookupCommand(argv, argc);
+    if (!cmd) {
+        cmd = lookupReplayOnlyCommand(objectGetVal(argv[0]));
+        if (!cmd) {
+            /* An unknown command's error text can echo user data. */
+            fakeClient->cmd = fakeClient->lastcmd = NULL;
+            commandCheckExistence(fakeClient, err);
+            freeClientArgv(fakeClient);
+            return LOAD_CMD_ERR_UNKNOWN;
+        }
+    }
+    fakeClient->cmd = fakeClient->lastcmd = cmd;
+    if (!commandCheckArity(cmd, argc, err)) {
         freeClientArgv(fakeClient);
-        return res;
+        return LOAD_CMD_ERR;
     }
 
     /* A caller replaying individual commands skips MULTI/EXEC framing so each
@@ -2555,8 +2563,7 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
     /* Save the key and associated value */
     if (objectGetType(o) == OBJ_STRING) {
         /* Emit a SET command */
-        char cmd[] = "*3\r\n$3\r\nSET\r\n";
-        if (rioWrite(aof, cmd, sizeof(cmd) - 1) == 0) return C_ERR;
+        if (rioWrite(aof, shared.set_prefix, shared.set_prefix_len) == 0) return C_ERR;
         /* Key and value */
         if (rioWriteBulkObject(aof, &key) == 0) return C_ERR;
         if (rioWriteBulkObject(aof, o) == 0) return C_ERR;

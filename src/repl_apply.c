@@ -60,9 +60,11 @@ static size_t rp_min_control_len = SIZE_MAX, rp_max_control_len = 0;
  * A disabled built-in can still have a current_name, so check the active table as well. */
 static rpControlName rpControlBinding(const char *name) {
     struct serverCommand *orig = lookupCommandByCStringLogic(server.orig_commands, name);
+    if (!orig) return (rpControlName){NULL, SIZE_MAX};
     void *active;
-    if (!orig || !hashtableFind(server.commands, orig->current_name, &active) || active != orig)
-        return (rpControlName){NULL, SIZE_MAX};
+    if (!hashtableFind(server.commands, orig->current_name, &active))
+        active = lookupReplayOnlyCommand(orig->current_name);
+    if (active != orig) return (rpControlName){NULL, SIZE_MAX};
     size_t len = sdslen(orig->current_name);
     if (len < rp_min_control_len) rp_min_control_len = len;
     if (len > rp_max_control_len) rp_max_control_len = len;
@@ -241,10 +243,12 @@ static void rpClassify(rpChunk *k, int idx, struct serverCommand *cmd, robj **ar
     }
     RP_GROW(k->bpos, k->nb, k->bcap, 16);
     k->bpos[k->nb++] = idx;
-    if (cmd) {
-        sds arg = cmd->proc == selectCommand && argc == 2 && sdsEncodedObject(argv[1]) ? objectGetVal(argv[1]) : NULL;
-        rpTrack(&k->st, cmd->proc, arg, arg ? sdslen(arg) : 0, argc);
+    if (!cmd) {
+        cmd = lookupReplayOnlyCommand(objectGetVal(argv[0]));
+        if (!cmd) return;
     }
+    sds arg = cmd->proc == selectCommand && argc == 2 && sdsEncodedObject(argv[1]) ? objectGetVal(argv[1]) : NULL;
+    rpTrack(&k->st, cmd->proc, arg, arg ? sdslen(arg) : 0, argc);
 }
 
 /* A RESP integer ending at the next \r\n of [p, end). Returns the position after the \n, or 0 when the
