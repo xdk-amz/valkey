@@ -113,6 +113,8 @@ struct ValkeyModuleSharedAPI {
 typedef struct ValkeyModuleSharedAPI ValkeyModuleSharedAPI;
 
 list *modules; /* List of ValkeyModule pointers, in load order. */
+/* Types can own keys and receive unlink callbacks before OnLoad publishes their module. */
+static size_t moduleTypeCount;
 
 /* Entries in the context->amqueue array, representing objects to free
  * when the callback returns. */
@@ -7818,6 +7820,7 @@ moduleType *VM_CreateDataType(ValkeyModuleCtx *ctx, const char *name, int encver
     }
     memcpy(mt->name, name, sizeof(mt->name));
     listAddNodeTail(ctx->module->types, mt);
+    moduleTypeCount++;
     return mt;
 }
 
@@ -13807,6 +13810,7 @@ void moduleLoadFromQueue(void) {
 }
 
 void moduleFreeModuleStructure(struct ValkeyModule *module) {
+    moduleTypeCount -= listLength(module->types);
     listRelease(module->types);
     listRelease(module->filters);
     listRelease(module->usedby);
@@ -15393,14 +15397,7 @@ int moduleObservesWrites(void) {
     if (commandResultSuccessListeners || commandResultFailureListeners || commandResultRejectedListeners ||
         commandResultACLRejectedListeners)
         return 1;
-    listIter li;
-    listNode *ln;
-    listRewind(modules, &li);
-    while ((ln = listNext(&li))) {
-        ValkeyModule *m = listNodeValue(ln);
-        if (listLength(m->types)) return 1;
-    }
-    return 0;
+    return moduleTypeCount != 0;
 }
 
 /* --------------------------------------------------------------------------

@@ -610,8 +610,9 @@ void msetGenericCommand(client *c, int nx) {
     int setkey_flags = nx ? SETKEY_DOESNT_EXIST : 0;
     /* MSET cannot introduce a TTL itself. If the expiry index is empty and no
      * module can add a TTL during a write, skip routing each key to its expiry
-     * table just to remove a nonexistent entry. */
-    if (!nx && c->argc > 3 && server.io_threads_num == 1 && !server.cluster_enabled &&
+     * table just to remove a nonexistent entry. A lane can still be executing
+     * after CONFIG SET io-threads 1, before its shard counts are reconciled. */
+    if (!nx && c->argc > 3 && server.io_threads_num == 1 && !exec_lane && !server.cluster_enabled &&
         kvstoreSize(c->db->expires) == 0 && !moduleObservesWrites())
         setkey_flags |= SETKEY_KEEPTTL;
     for (j = 1; j < c->argc; j += 2) {

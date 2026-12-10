@@ -164,3 +164,35 @@ tags "modules" {
         }
     }
 }
+
+start_server {tags {"modules external:skip"}} {
+    test {MSET clears an unlink callback's TTL during OnLoad and after publication} {
+        r select 0
+        r set companion{t} original
+        r module load [file normalize tests/modules/msetunlink.so] trigger{t} companion{t}
+        assert_equal {first second} [r mget trigger{t} companion{t}]
+        assert_equal -1 [r pttl companion{t}]
+
+        # Overwriting only the trigger makes the callback's effect observable.
+        r msetunlink.arm trigger{t} companion{t}
+        r set trigger{t} replaced
+        assert_morethan [r pttl companion{t}] 0
+        assert_equal 1 [r persist companion{t}]
+
+        r msetunlink.arm trigger{t} companion{t}
+        assert_equal OK [r mset trigger{t} third companion{t} fourth]
+        assert_equal {third fourth} [r mget trigger{t} companion{t}]
+        assert_equal -1 [r pttl companion{t}]
+    }
+}
+
+start_server {tags {"modules external:skip"}} {
+    test {MSET on persistent keys before and after loading a command-only module} {
+        assert_equal OK [r mset a{t} one b{t} two]
+        r module load [file normalize tests/modules/reply.so]
+        assert_equal OK [r mset a{t} three b{t} four]
+        assert_equal {three four} [r mget a{t} b{t}]
+        assert_equal -1 [r pttl a{t}]
+        assert_equal -1 [r pttl b{t}]
+    }
+}

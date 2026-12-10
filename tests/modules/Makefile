@@ -55,6 +55,7 @@ TEST_MODULES = \
     blockonkeys.so \
     blockonbackground.so \
     scan.so \
+    msetunlink.so \
     datatype.so \
     datatype2.so \
     auth.so \

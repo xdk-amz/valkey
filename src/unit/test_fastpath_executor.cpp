@@ -259,3 +259,43 @@ TEST_F(FastpathExecutorTest, ClientInfoOfFastpathClientComesFromAdmissionPeer) {
     close(sv[0]);
     conn->fd = -1;
 }
+
+TEST_F(FastpathExecutorTest, MsetClearsUnreconciledExpiryOnMainLane) {
+    int saved_bits = server.keyspace_shard_bits;
+    int saved_threads = server.io_threads_num;
+    server.keyspace_shard_bits = 1;
+    serverDb db = *server.db[0];
+    db.keys = kvstoreCreate(&kvstoreKeysHashtableType, 1, 0);
+    db.expires = kvstoreCreate(&kvstoreExpiresHashtableType, 1, 0);
+
+    client *c = createClient(NULL);
+    c->db = &db;
+    const char *args[] = {"MSET", "a{t}", "first", "b{t}", "second"};
+    c->argc = 5;
+    c->argv = (robj **)zmalloc(sizeof(robj *) * c->argc);
+    for (int i = 0; i < c->argc; i++) c->argv[i] = createStringObject(args[i], strlen(args[i]));
+    robj *old = createStringObject("old", 3);
+    dbAdd(&db, c->argv[3], &old);
+
+    /* CONFIG has selected one thread, but the current lane has not returned to the barrier. */
+    server.io_threads_num = 1;
+    kvstoreSetConcurrent(db.keys, 1);
+    kvstoreSetConcurrent(db.expires, 1);
+    exec_lane = 1;
+    setExpire(c, &db, c->argv[3], LLONG_MAX);
+    msetCommand(c);
+    exec_lane = 0;
+    kvstoreSetConcurrent(db.keys, 0);
+    kvstoreSetConcurrent(db.expires, 0);
+    kvstoreReconcile(db.keys);
+    kvstoreReconcile(db.expires);
+
+    EXPECT_EQ(0u, kvstoreSize(db.expires));
+    EXPECT_EQ(-1, getExpire(&db, c->argv[3]));
+    EXPECT_EQ(c->argv[4], lookupKeyRead(&db, c->argv[3]));
+    freeClient(c);
+    kvstoreRelease(db.expires);
+    kvstoreRelease(db.keys);
+    server.keyspace_shard_bits = saved_bits;
+    server.io_threads_num = saved_threads;
+}
