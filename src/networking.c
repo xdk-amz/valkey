@@ -4303,6 +4303,28 @@ void parseMultibulkBuffer(client *c) {
     }
 }
 
+/* Return the digit count of a complete, canonical short bulk header. A zero
+ * result leaves the header for the general parser, including its error checks. */
+static inline size_t parseShortBulkLength(const char *header, size_t available, long long *length) {
+    if (available < 4 || header[0] != '$' || header[1] < '0' || header[1] > '9') return 0;
+    int first = header[1] - '0';
+    if (header[2] == '\r' && header[3] == '\n') {
+        *length = first;
+        return 1;
+    }
+    if (available >= 5 && first != 0 && header[2] >= '0' && header[2] <= '9' &&
+        header[3] == '\r' && header[4] == '\n') {
+        *length = first * 10 + (header[2] - '0');
+        return 2;
+    }
+    return 0;
+}
+
+/* Unit-test access to the decoder's hit/miss result before scalar fallback. */
+size_t testOnlyParseShortBulkLength(const char *header, size_t available, long long *length) {
+    return parseShortBulkLength(header, available, length);
+}
+
 /* Incremental parsing of a command in the client's query buffer.
  *
  * Parser state related to the input buffer are per client and stored in the
@@ -4414,35 +4436,31 @@ static int parseMultibulk(client *c,
     while (c->multibulklen) {
         /* Read bulk length if unknown */
         if (c->bulklen == -1) {
-            newline = memchr(c->querybuf + c->qb_pos, '\r', sdslen(c->querybuf) - c->qb_pos);
-            if (newline == NULL) {
-                if (sdslen(c->querybuf) - c->qb_pos > PROTO_INLINE_MAX_SIZE) {
-                    return READ_FLAGS_ERROR_BIG_BULK_COUNT;
+            const char *header = c->querybuf + c->qb_pos;
+            size_t available = sdslen(c->querybuf) - c->qb_pos;
+            size_t bulklen_slen = parseShortBulkLength(header, available, &ll);
+            if (!bulklen_slen) {
+                newline = memchr(header, '\r', available);
+                if (newline == NULL) {
+                    if (available > PROTO_INLINE_MAX_SIZE) return READ_FLAGS_ERROR_BIG_BULK_COUNT;
+                    break;
                 }
-                break;
+                if ((size_t)(newline - header) + 1 == available) return 0;
+                if (header[0] != '$') return READ_FLAGS_ERROR_MBULK_UNEXPECTED_CHARACTER;
+                if (unlikely(newline[1] != '\n')) return READ_FLAGS_ERROR_INVALID_CRLF;
+
+                bulklen_slen = newline - (header + 1);
+                if (!string2ll(header + 1, bulklen_slen, &ll) || ll < 0) {
+                    return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
+                }
             }
-
-            /* Buffer should also contain \n */
-            if (newline - (c->querybuf + c->qb_pos) > (ssize_t)(sdslen(c->querybuf) - c->qb_pos - 2)) return 0;
-
-            if (c->querybuf[c->qb_pos] != '$') {
-                return READ_FLAGS_ERROR_MBULK_UNEXPECTED_CHARACTER;
-            }
-
-            /* Check that what follows \r is a real \n */
-            if (unlikely(newline[1] != '\n')) {
-                return READ_FLAGS_ERROR_INVALID_CRLF;
-            }
-
-            size_t bulklen_slen = newline - (c->querybuf + c->qb_pos + 1);
-            ok = string2ll(c->querybuf + c->qb_pos + 1, bulklen_slen, &ll);
-            if (!ok || ll < 0 || (!(is_replicated) && ll > server.proto_max_bulk_len)) {
+            if (!is_replicated && ll > server.proto_max_bulk_len) {
                 return READ_FLAGS_ERROR_MBULK_INVALID_BULK_LEN;
             } else if (ll > 16384 && auth_required) {
                 return READ_FLAGS_ERROR_UNAUTHENTICATED_BULK_LEN;
             }
 
-            c->qb_pos = newline - c->querybuf + 2;
+            c->qb_pos += bulklen_slen + 3;
             if (!(is_replicated) && ll >= PROTO_MBULK_BIG_ARG) {
                 /* When the client is not a replicated client (because replicated
                  * client's querybuf can only be trimmed after data applied

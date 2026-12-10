@@ -8,9 +8,10 @@ void clusterSlotStatResetAll(void);
 int clusterSlotStatsEnabled(int slot);
 
 /* cpu-usec metric. */
+int clusterSlotStatsCanAddCpuDuration(client *c);
 void clusterSlotStatsAddCpuDuration(client *c, ustime_t duration);
-void clusterSlotStatsAddCpuDurationNs(client *c, uint64_t duration_ns);
-void clusterSlotStatsAddCpuDurationForSlot(int slot, ustime_t duration);
+void clusterSlotStatsAddLaneCpuNsec(int slot, uint64_t ns);
+uint64_t clusterSlotStatsGetCpuUsec(int slot);
 
 /* network-bytes-in metric. */
 void clusterSlotStatsAddNetworkBytesInForUserClient(client *c);

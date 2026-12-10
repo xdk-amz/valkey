@@ -21,6 +21,20 @@ start_server {tags {"multi"}} {
         list $v1 $v2 $v3
     } {QUEUED QUEUED {{a b c} PONG}}
 
+    test {A wrong-arity repeat in a MULTI pipeline aborts the transaction} {
+        set batch [format_command MULTI]
+        append batch [format_command SET tx-key first] [format_command SET tx-key second]
+        append batch [format_command SET tx-key] [format_command EXEC]
+        r write $batch
+        r flush
+        assert_equal OK [r read]
+        assert_equal QUEUED [r read]
+        assert_equal QUEUED [r read]
+        assert_error {ERR wrong number of arguments for 'set' command} {r read}
+        assert_error {EXECABORT Transaction discarded because of previous errors.} {r read}
+        assert_equal 0 [r exists tx-key]
+    }
+
     test {EXEC conditions} {
         r del condition{t} destination{t}
         r set condition{t} value

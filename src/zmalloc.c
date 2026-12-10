@@ -161,7 +161,17 @@ static inline size_t zmallocCacheAlignedDataSize(size_t size) {
 /* The usable size of a block the allocator just returned for a request of 'req' bytes. jemalloc
  * computes it from the size class alone, without looking the block up. */
 #ifdef USE_JEMALLOC
-#define zmalloc_new_size(ptr, req) je_nallocx((req), 0)
+static inline size_t zmalloc_new_size(void *ptr, size_t req) {
+    UNUSED(ptr);
+    /* Callers normalize zero-byte requests. Zero in the table means this
+     * thread has not yet queried jemalloc for that exact request size. */
+    static thread_local size_t usable_by_request[257];
+    if (req >= sizeof(usable_by_request) / sizeof(usable_by_request[0])) return je_nallocx(req, 0);
+
+    size_t usable = usable_by_request[req];
+    if (usable == 0) usable_by_request[req] = usable = je_nallocx(req, 0);
+    return usable;
+}
 #else
 #define zmalloc_new_size(ptr, req) zmalloc_size(ptr)
 #endif

@@ -9,7 +9,7 @@
 #include <cstdint>
 
 extern "C" {
-#include "server.h"
+#include "cluster_slot_stats.h"
 
 /* Struct mirroring the file-scope definition in cluster_slot_stats.c. */
 typedef struct {
@@ -110,4 +110,39 @@ TEST_F(ClusterSlotStatsTest, DescCmpEqual) {
     slotStatForSort a = {7, 42};
     slotStatForSort b = {7, 42};
     EXPECT_EQ(testOnlySlotStatForSortDescCmp(&a, &b), 0);
+}
+
+TEST_F(ClusterSlotStatsTest, LaneCpuFractionsStayWithTheirSlot) {
+    clusterState *saved_cluster = server.cluster;
+    int saved_enabled = server.cluster_enabled;
+    int saved_stats_enabled = server.cluster_slot_stats_enabled;
+    server.cluster = (clusterState *)zcalloc(sizeof(clusterState));
+    server.cluster_enabled = server.cluster_slot_stats_enabled = 1;
+    client c = {};
+    c.slot = 1;
+
+    clusterSlotStatsAddCpuDuration(&c, 0);
+    EXPECT_EQ(0u, clusterSlotStatsGetCpuUsec(1));
+    clusterSlotStatsAddLaneCpuNsec(1, 400);
+    clusterSlotStatsAddLaneCpuNsec(2, 800);
+    EXPECT_EQ(1u, clusterSlotStatsGetCpuUsec(1));
+    EXPECT_EQ(1u, clusterSlotStatsGetCpuUsec(2));
+
+    clusterSlotStatsAddLaneCpuNsec(1, 600);
+    EXPECT_EQ(1u, clusterSlotStatsGetCpuUsec(1));
+    clusterSlotStatsAddLaneCpuNsec(1, 1);
+    EXPECT_EQ(2u, clusterSlotStatsGetCpuUsec(1));
+    clusterSlotStatsAddCpuDuration(&c, 3);
+    EXPECT_EQ(5u, clusterSlotStatsGetCpuUsec(1));
+
+    clusterSlotStatReset(1);
+    EXPECT_EQ(0u, clusterSlotStatsGetCpuUsec(1));
+    EXPECT_EQ(1u, clusterSlotStatsGetCpuUsec(2));
+    clusterSlotStatResetAll();
+    EXPECT_EQ(0u, clusterSlotStatsGetCpuUsec(2));
+
+    zfree(server.cluster);
+    server.cluster = saved_cluster;
+    server.cluster_enabled = saved_enabled;
+    server.cluster_slot_stats_enabled = saved_stats_enabled;
 }

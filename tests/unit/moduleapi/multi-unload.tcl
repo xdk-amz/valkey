@@ -87,4 +87,22 @@ start_server {tags {"modules external:skip"} overrides {forkless-infrastructure-
         assert_equal ok [s rdb_last_bgsave_status]
         r module load $::slo_module
     }
+
+    test {Commands following MODULE UNLOAD in a pipeline use the current table} {
+        r set unload-string v
+        set batch [format_command ZSET.ADD unload-key 1 first]
+        append batch [format_command GET unload-string] [format_command MODULE UNLOAD zset]
+        append batch [format_command GET unload-string] [format_command GET]
+        append batch [format_command ZSET.ADD unload-key 2 second]
+        append batch [format_command ZCARD unload-key]
+        r write $batch
+        r flush
+        assert_equal OK [r read]
+        assert_equal v [r read]
+        assert_equal OK [r read]
+        assert_equal v [r read]
+        assert_error {ERR wrong number of arguments for 'get' command} {r read}
+        assert_error {ERR unknown command 'ZSET.ADD'*} {r read}
+        assert_equal 1 [r read]
+    }
 }

@@ -3,6 +3,21 @@ start_server {tags {"acl external:skip"}} {
         r ACL WHOAMI
     } {default}
 
+    test {Repeated GETs in a pipeline check key permissions for every request} {
+        r acl setuser pipeline-reader on nopass +get ~allowed
+        r set allowed visible
+        set rd [valkey_client]
+        $rd auth pipeline-reader {}
+        $rd write "[format_command GET allowed][format_command GET denied][format_command GET allowed]"
+        $rd flush
+        assert_equal visible [$rd read]
+        assert_error {NOPERM *} {$rd read}
+        assert_equal visible [$rd read]
+        $rd close
+        r acl deluser pipeline-reader
+        r del allowed
+    }
+
     test {It is possible to create new users} {
         r ACL setuser newuser
     }

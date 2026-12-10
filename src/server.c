@@ -4931,6 +4931,37 @@ static int setIsPureExpireForm(robj **argv) {
     return 0;
 }
 
+typedef struct {
+    sds name;
+    size_t len;
+    struct serverCommand *cmd;
+} commandNameEntry;
+
+typedef struct {
+    commandNameEntry entries[2];
+    unsigned int next;
+    uint64_t gen;
+} commandNameCache;
+
+/* Borrow argv[0], which must stay intact for this pass. prebuildArgvEntry()
+ * may replace later arguments. Cache only built-in leaves whose lookup
+ * depends on argv[0] alone. */
+static struct serverCommand *lookupCommandCached(robj **argv, int argc, commandNameCache *cache) {
+    sds name = objectGetVal(argv[0]);
+    size_t len = sdslen(name);
+    for (size_t i = 0; i < 2; i++) {
+        commandNameEntry *entry = &cache->entries[i];
+        if (entry->cmd && entry->len == len && !memcmp(entry->name, name, len)) return entry->cmd;
+    }
+
+    struct serverCommand *cmd = lookupCommand(argv, argc);
+    if (cmd && !(cmd->flags & CMD_MODULE) && !cmd->parent && !cmd->subcommands_ht) {
+        cache->entries[cache->next] = (commandNameEntry){name, len, cmd};
+        cache->next ^= 1;
+    }
+    return cmd;
+}
+
 /* Helper for prepareCommand() and prepareCommandQueue(). Prepares a command for
  * processing, including looking up the command, checking arity and calculating
  * cluster slot. This should be done before calling processCommand() and can be
@@ -4940,14 +4971,15 @@ static void prepareCommandGeneric(robj **argv,
                                   int *read_flags,
                                   struct serverCommand **cmd,
                                   int *slot,
-                                  uint64_t *cmd_gen) {
+                                  uint64_t *cmd_gen,
+                                  commandNameCache *cache) {
     if (!(*read_flags & READ_FLAGS_PARSING_COMPLETED) || argc == 0) return;
     /* Make sure we don't do this twice. */
     debugServerAssert(*cmd == NULL && !(*read_flags & READ_FLAGS_COMMAND_NOT_FOUND));
     /* Taken before the lookup: a command the table loses right after it is looked up is then recorded
      * at the older generation, and whoever runs it looks it up again. */
-    *cmd_gen = commandsGeneration();
-    *cmd = lookupCommand(argv, argc);
+    *cmd_gen = cache ? cache->gen : commandsGeneration();
+    *cmd = cache ? lookupCommandCached(argv, argc, cache) : lookupCommand(argv, argc);
     if (!*cmd) {
         *read_flags |= READ_FLAGS_COMMAND_NOT_FOUND;
     } else if (!commandCheckArity(*cmd, argc, NULL)) {
@@ -4976,23 +5008,34 @@ static void prepareCommandGeneric(robj **argv,
 
 /* Prepare the client's current command. See prepareCommandGeneric(). */
 void prepareCommand(client *c) {
-    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd, &c->slot, &c->parsed_cmd_gen);
+    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd, &c->slot, &c->parsed_cmd_gen, NULL);
 }
 
 /* Prepare one parsed command, as a queued one. See prepareCommandGeneric(). */
 void prepareParsedCommand(parsedCommand *p) {
-    prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot, &p->cmd_gen);
+    prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot, &p->cmd_gen, NULL);
+}
+
+static inline void prepareCommandQueueWithCache(client *c, commandNameCache *cache) {
+    prepareCommandGeneric(c->argv, c->argc, &c->read_flags, &c->parsed_cmd, &c->slot, &c->parsed_cmd_gen, cache);
+    for (int i = c->cmd_queue.off; i < c->cmd_queue.len; i++) {
+        parsedCommand *p = &c->cmd_queue.cmds[i];
+        prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot, &p->cmd_gen, cache);
+    }
 }
 
 /* Prepare all parsed commands in the client's queue. See prepareCommand(). */
 void prepareCommandQueue(client *c) {
-    /* First AKA current command (c->argv). */
-    prepareCommand(c);
-
-    /* Commands in client's command queue. */
-    for (int i = c->cmd_queue.off; i < c->cmd_queue.len; i++) {
-        parsedCommand *p = &c->cmd_queue.cmds[i];
-        prepareCommandGeneric(p->argv, p->argc, &p->read_flags, &p->cmd, &p->slot, &p->cmd_gen);
+    /* Measurements cover standalone pipelines with one I/O thread. Limit the
+     * cache to that configuration and keep ordinary lookup in cluster mode. */
+    if (c->cmd_queue.off < c->cmd_queue.len && server.io_threads_num == 1 && !server.cluster_enabled &&
+        onServerMainThread()) {
+        /* Main cannot change the command table during preparation. Execution still
+         * checks each stamped command in case an earlier command changed the table. */
+        commandNameCache cache = {.gen = commandsGeneration()};
+        prepareCommandQueueWithCache(c, &cache);
+    } else {
+        prepareCommandQueueWithCache(c, NULL);
     }
 }
 
@@ -5022,6 +5065,17 @@ void unprepareCommand(client *c) {
                        READ_FLAGS_CROSSSLOT |
                        READ_FLAGS_NO_KEYS);
     c->slot = -1;
+}
+
+/* An earlier command in the pipeline, or main after an IO thread did the
+ * lookup, may have unloaded a module. The serverCommand from the older
+ * generation may already have been freed. Look up the name again in the live table. */
+struct serverCommand *resolvePreparedCommand(client *c) {
+    if (parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
+        unprepareCommand(c);
+        prepareCommand(c);
+    }
+    return c->parsed_cmd;
 }
 
 /* If this function gets called we already read a whole
@@ -5068,15 +5122,7 @@ int processCommand(client *c) {
      * In case we are reprocessing a command after it was blocked,
      * we do not have to repeat the same checks */
     if (!client_reprocessing_command) {
-        /* An IO thread may have looked this command up before the command table lost commands (a
-         * MODULE UNLOAD run in between, for a client the fast path handed back or for an earlier
-         * command of this client's own queue). The serverCommand it found is freed by then: look it
-         * up again, the way a command filter rewrite does. */
-        if (parsedCommandStale(c->parsed_cmd, c->parsed_cmd_gen)) {
-            unprepareCommand(c);
-            prepareCommand(c);
-        }
-        struct serverCommand *cmd = c->parsed_cmd;
+        struct serverCommand *cmd = resolvePreparedCommand(c);
         if (!cmd) {
             /* Handle possible security attacks. */
             if (!strcasecmp(objectGetVal(c->argv[0]), "host:") || !strcasecmp(objectGetVal(c->argv[0]), "post")) {

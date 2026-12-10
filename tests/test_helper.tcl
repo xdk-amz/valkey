@@ -1022,12 +1022,21 @@ if {$::numclients > [llength $filtered_tests] && $::total_loops == 1} {
     set ::numclients [llength $filtered_tests]
 }
 
-proc attach_to_replication_stream_on_connection {conn} {
-    r config set repl-ping-replica-period 3600
+# With deferred cleanup the test owns the capture until teardown, including
+# restoration of the ping period if the SYNC handshake or the test fails.
+proc attach_to_replication_stream_on_connection {conn {defer_cleanup false}} {
+    if {$defer_cleanup} {
+        test_config_set [list r $conn] repl-ping-replica-period 3600
+    } else {
+        r config set repl-ping-replica-period 3600
+    }
     if {$::tls} {
         set s [::tls::socket [srv $conn "host"] [srv $conn "port"]]
     } else {
         set s [socket [srv $conn "host"] [srv $conn "port"]]
+    }
+    if {$defer_cleanup} {
+        test_defer [list close $s]
     }
     fconfigure $s -translation binary
     puts -nonewline $s "SYNC\r\n"
@@ -1052,8 +1061,8 @@ proc attach_to_replication_stream_on_connection {conn} {
     return $s
 }
 
-proc attach_to_replication_stream {} {
-    return [attach_to_replication_stream_on_connection 0]
+proc attach_to_replication_stream {{defer_cleanup false}} {
+    return [attach_to_replication_stream_on_connection 0 $defer_cleanup]
 }
 
 proc read_from_replication_stream {s} {

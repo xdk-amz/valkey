@@ -2192,12 +2192,12 @@ static void fpLaneCall(fpLane *L, client *c) {
     long long dirty = ectx->dirty;
     long long errors = ectx->stat_total_error_replies;
     monotime start = getMonotonicUs();
-    bool track_slot_cpu = clusterSlotStatsEnabled(c->slot);
-    uint64_t slot_start_ns = track_slot_cpu ? stagedNowNs() : 0;
     /* As call() does for a top-level command: relative TTLs and expiry checks use this command's time
      * once the phase has run past its first millisecond. */
     if (start >= fp_phase_fresh_mono && ectx->execution_nesting == 0)
         ectx->cmd_time_snapshot = (fp_phase_us + (ustime_t)(start - fp_phase_mono)) / 1000;
+    int track_slot_cpu = clusterSlotStatsCanAddCpuDuration(c);
+    uint64_t slot_start_ns = track_slot_cpu ? stagedNowNs() : 0;
     enterExecutionUnit(0, 0);
     c->flag.executing_command = 1;
     c->flag.buffered_reply = 0;
@@ -2208,11 +2208,9 @@ static void fpLaneCall(fpLane *L, client *c) {
     exitExecutionUnit();
     c->flag.executing_command = 0;
     ustime_t duration = getMonotonicUs() - start;
-    if (track_slot_cpu) {
-        /* Only the owning lane writes this slot during the phase. Keep sub-microsecond
-         * intervals in the slot total until CLUSTER SLOT-STATS formats the result. */
-        clusterSlotStatsAddCpuDurationNs(c, stagedNowNs() - slot_start_ns);
-    }
+    /* Only the owning lane writes this slot during the phase. Keep sub-microsecond intervals in the
+     * slot's lane total until CLUSTER SLOT-STATS rounds it once. */
+    if (track_slot_cpu) clusterSlotStatsAddLaneCpuNsec(c->slot, stagedNowNs() - slot_start_ns);
     dirty = ectx->dirty - dirty;
     if (dirty < 0) dirty = 0;
 
@@ -2245,6 +2243,8 @@ static void fpLaneCall(fpLane *L, client *c) {
     if (counted) cs->calls++;
     cs->usec += duration;
     if (server.latency_tracking_enabled && !part) fpLaneHistogram(L, real_cmd, duration * 1000);
+    /* A slot maps to exactly one lane (shard % fp_nlanes), and main runs only its own lane in the
+     * phase, so no other thread writes this slot's CLUSTER SLOT-STATS counters. */
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 
     if (fp_prop_mode != FP_PROP_NONE && !c->flag.prevent_prop && !(c->cmd->flags & CMD_MODULE)) {
