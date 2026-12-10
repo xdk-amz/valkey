@@ -3,23 +3,25 @@
  *
  * The module subscribes to NOTIFY_STREAM keyspace notifications. After
  * DEFERRED_STREAM.ARM <ms>, the next stream notification blocks the notifying
- * client and a thread unblocks it <ms> milliseconds later. The reply callback
- * replies +unblocked. XREADGROUP for a new consumer notifies before it emits
- * its entries, so the entries go into the deferred reply buffer. */
+ * client and a main-thread timer unblocks it <ms> milliseconds later. The
+ * reply callback replies +unblocked. XREADGROUP for a new consumer notifies
+ * before it emits its entries, so the entries go into the deferred reply
+ * buffer.
+ *
+ * Each block gets its own timer, with the delay fixed when the timer is
+ * created, so a later ARM cannot change it. No thread runs module code, and
+ * the server refuses MODULE UNLOAD while a timer is pending or a client is
+ * blocked, so a completed trial leaves nothing running in the module. */
 
 #include "valkeymodule.h"
-#include <pthread.h>
-#include <stdlib.h>
-#include <unistd.h>
 
 static int armed = 0;
 static long long delay_ms = 0;
 
-static void *UnblockThread(void *arg) {
-    ValkeyModuleBlockedClient *bc = arg;
-    usleep(delay_ms * 1000);
-    ValkeyModule_UnblockClient(bc, NULL);
-    return NULL;
+/* Main thread: the block's delay has passed. */
+static void UnblockTimer(ValkeyModuleCtx *ctx, void *data) {
+    VALKEYMODULE_NOT_USED(ctx);
+    ValkeyModule_UnblockClient((ValkeyModuleBlockedClient *)data, NULL);
 }
 
 static int ReplyCallback(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -40,12 +42,9 @@ static int OnKeyspaceNotification(ValkeyModuleCtx *ctx, int type, const char *ev
     ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClient(ctx, ReplyCallback, NULL, NULL, 0);
     if (!bc) return VALKEYMODULE_OK;
 
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, UnblockThread, bc) != 0) {
-        ValkeyModule_UnblockClient(bc, NULL);
-    } else {
-        pthread_detach(tid);
-    }
+    /* The period is copied into the timer now, so this block keeps the delay
+     * armed for it. */
+    ValkeyModule_CreateTimer(ctx, delay_ms, UnblockTimer, bc);
     return VALKEYMODULE_OK;
 }
 
