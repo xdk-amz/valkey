@@ -672,3 +672,28 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"}} {
         assert_match {*FATAL CONFIG*io-threads 3 or more*} $msg
     }
 }
+
+start_server {tags {"io-threads-lifecycle external:skip tls:skip logreqres:skip"} overrides {io-threads 1 io-threads-epoll-thread no}} {
+    test {Lifecycle: single-worker phases resume on shrink with pipelined commands outstanding} {
+        r client setname lc-control
+        r select 0
+        set c [lc_client]
+        set cmd [lc_resp incr lc:solo]
+        set expected 0
+        foreach n {2 8 32 8 2 1} {
+            # A partial final command keeps input outstanding even on a fast server.
+            $c write "[string repeat $cmd 256][string range $cmd 0 end-3]"
+            $c flush
+            assert_equal OK [r config set io-threads $n]
+            lc_wait_workers_open [expr {$n - 1}]
+            lc_wait_settled
+            $c write "[string range $cmd end-2 end][string repeat $cmd 31]"
+            $c flush
+            for {set i 0} {$i < 288} {incr i} {
+                assert_equal [incr expected] [$c read]
+            }
+        }
+        assert_equal $expected [r get lc:solo]
+        $c close
+    }
+}

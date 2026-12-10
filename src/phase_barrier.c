@@ -70,10 +70,18 @@ void phaseBarrierDestroy(phaseBarrier *b) {
     pthread_mutex_destroy(&b->lock);
 }
 
+/* A lone worker need not take the completion mutex while main works or spins.
+ * Before main sleeps it removes this tag, arming the usual last-worker wakeup. */
+#define PHASE_BARRIER_NO_WAKE (PHASE_BARRIER_MAX_PARTICIPANTS + 1)
+
+static inline int pendingParticipants(phaseBarrier *b) {
+    return atomic_load_explicit(&b->pending, memory_order_acquire) & PHASE_BARRIER_MAX_PARTICIPANTS;
+}
+
 int phaseBarrierSetParticipants(phaseBarrier *b, int nparticipants) {
     if (nparticipants < 0 || nparticipants > PHASE_BARRIER_MAX_PARTICIPANTS) return -1;
     pthread_mutex_lock(&b->lock);
-    if (atomic_load_explicit(&b->pending, memory_order_acquire) != 0) {
+    if (pendingParticipants(b) != 0) {
         pthread_mutex_unlock(&b->lock);
         return -1;
     }
@@ -86,12 +94,12 @@ int phaseBarrierSetParticipants(phaseBarrier *b, int nparticipants) {
 int phaseBarrierOpen(phaseBarrier *b, int phase_id) {
     if (phase_id < 0 || phase_id > PHASE_BARRIER_MAX_ID) return -1;
     if (atomic_load_explicit(&b->shutdown, memory_order_relaxed)) return -1;
-    if (atomic_load_explicit(&b->pending, memory_order_acquire) != 0) return -1;
+    if (pendingParticipants(b) != 0) return -1;
     pthread_mutex_lock(&b->lock);
     int n = b->nparticipants;
     uint64_t seq = (uint64_t)(stateSeq(atomic_load_explicit(&b->state, memory_order_relaxed)) + 1u);
     /* pending must be visible before the phase is, since a participant may finish at once. */
-    atomic_store_explicit(&b->pending, n, memory_order_relaxed);
+    atomic_store_explicit(&b->pending, n == 1 ? PHASE_BARRIER_NO_WAKE | n : n, memory_order_relaxed);
     atomic_store_explicit(&b->state, seq << 32 | (uint64_t)n << 16 | (uint64_t)phase_id, memory_order_release);
     if (b->open_sleepers) pthread_cond_broadcast(&b->open_cv);
     pthread_mutex_unlock(&b->lock);
@@ -102,11 +110,15 @@ void phaseBarrierWaitAllDone(phaseBarrier *b, int spin) {
     if (spin) {
         monotime start = getMonotonicUs();
         for (unsigned i = 1;; i++) {
-            if (atomic_load_explicit(&b->pending, memory_order_acquire) == 0) return;
+            if (pendingParticipants(b) == 0) return;
             if (!phaseBarrierKeepSpinning(i, start)) break;
         }
     }
     pthread_mutex_lock(&b->lock);
+    /* A concurrent decrement either left a tagged zero for us, or sees an ordinary
+     * count of one and takes the mutex to signal us after we enter the wait. */
+    if (atomic_load_explicit(&b->pending, memory_order_relaxed) & PHASE_BARRIER_NO_WAKE)
+        atomic_fetch_and_explicit(&b->pending, ~PHASE_BARRIER_NO_WAKE, memory_order_acquire);
     while (atomic_load_explicit(&b->pending, memory_order_acquire) != 0) {
         b->done_sleeper = 1;
         pthread_cond_wait(&b->done_cv, &b->lock);
@@ -174,6 +186,7 @@ int phaseBarrierAwaitPhase(phaseBarrier *b, int worker_id, uint64_t *last_seen, 
 }
 
 void phaseBarrierDone(phaseBarrier *b) {
+    /* A tagged count of one completes without acquiring main's mutex. */
     if (atomic_fetch_sub_explicit(&b->pending, 1, memory_order_acq_rel) != 1) return;
     pthread_mutex_lock(&b->lock);
     if (b->done_sleeper) pthread_cond_signal(&b->done_cv);

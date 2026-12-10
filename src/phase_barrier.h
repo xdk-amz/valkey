@@ -27,7 +27,7 @@
 
 typedef struct phaseBarrier {
     _Atomic(uint64_t) state; /* seq << 32 | active_n << 16 | phase_id, one word so a reader never sees a torn phase */
-    _Atomic(int) pending;    /* participants of the open phase not yet done */
+    _Atomic(int) pending;    /* low 16 bits: outstanding participants. A higher bit suppresses the solo wakeup. */
     _Atomic(int) shutdown;
     int nparticipants; /* applied at the next open; guarded by lock */
     int open_sleepers; /* guarded by lock */

@@ -222,3 +222,23 @@ TEST(PhaseBarrierTest, ShutdownWakesParkedAndWaitingWorkers) {
     EXPECT_EQ(h.ran[0], 1);
     EXPECT_EQ(h.ran[5], 0);
 }
+
+/* Main can observe completion through Open or SetParticipants without first waiting. */
+TEST(PhaseBarrierTest, ReopenAndResizeAfterLoneWorkerFinishes) {
+    phaseBarrier b;
+    uint64_t seen = 0;
+    ASSERT_EQ(phaseBarrierInit(&b, 1), 0);
+    ASSERT_EQ(phaseBarrierOpen(&b, 7), 0);
+    ASSERT_EQ(phaseBarrierAwaitPhase(&b, 0, &seen, 1), 7);
+    phaseBarrierDone(&b);
+    ASSERT_EQ(phaseBarrierOpen(&b, 8), 0);
+    EXPECT_EQ(phaseBarrierSetParticipants(&b, 0), -1);
+    ASSERT_EQ(phaseBarrierAwaitPhase(&b, 0, &seen, 1), 8);
+    phaseBarrierDone(&b);
+    ASSERT_EQ(phaseBarrierSetParticipants(&b, 0), 0);
+    phaseBarrierWaitAllDone(&b, 0); /* The completed phase still had one participant. */
+    ASSERT_EQ(phaseBarrierOpen(&b, 9), 0);
+    phaseBarrierWaitAllDone(&b, 0);
+    phaseBarrierShutdown(&b);
+    phaseBarrierDestroy(&b);
+}
