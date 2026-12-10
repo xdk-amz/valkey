@@ -269,6 +269,7 @@ TEST_F(FastpathExecutorTest, MsetClearsUnreconciledExpiryOnMainLane) {
     db.expires = kvstoreCreate(&kvstoreExpiresHashtableType, 1, 0);
 
     client *c = createClient(NULL);
+    c->flag.fake = 1;
     c->db = &db;
     const char *args[] = {"MSET", "a{t}", "first", "b{t}", "second"};
     c->argc = 5;
