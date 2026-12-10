@@ -533,6 +533,139 @@ static void freeReplyOffloadClient(client *c) {
     zfree(c);
 }
 
+class ExecutorReplyTest : public NetworkingTest {
+  protected:
+    client *c;
+    int saved_threads;
+
+    void SetUp() override {
+        NetworkingTest::SetUp();
+        saved_threads = server.io_threads_num;
+        server.io_threads_num = 2;
+        c = createTestClient();
+        c->flag.executor = 1;
+        c->buf_usable_size = 4;
+        memcpy(c->buf, "....#", 5); /* Guard the first byte outside the executor's arena. */
+    }
+
+    void TearDown() override {
+        freeReplyOffloadClient(c);
+        server.io_threads_num = saved_threads;
+    }
+};
+
+TEST_F(ExecutorReplyTest, ExactArenaFitUpdatesPeak) {
+    payloadHeader marker = {};
+    c->last_header = &marker;
+    ASSERT_EQ(0u, c->buf_peak);
+    _addReplyToBufferOrList(c, "abcd", 4);
+    EXPECT_EQ(4u, c->bufpos);
+    EXPECT_EQ(4u, c->buf_peak);
+    EXPECT_EQ(0, memcmp(c->buf, "abcd#", 5));
+    EXPECT_EQ(&marker, c->last_header);
+    EXPECT_EQ(0u, listLength(c->reply));
+    EXPECT_EQ(0u, c->reply_bytes);
+}
+
+TEST_F(ExecutorReplyTest, OneByteSpillAndListPrecedence) {
+    _addReplyToBufferOrList(c, "abc", 3);
+    _addReplyToBufferOrList(c, "de", 2);
+    ASSERT_EQ(1u, listLength(c->reply));
+    clientReplyBlock *tail = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    EXPECT_EQ(1u, tail->used);
+    EXPECT_EQ('e', tail->buf[0]);
+    EXPECT_EQ(tail->size, c->reply_bytes);
+    EXPECT_EQ(4u, c->bufpos);
+    EXPECT_EQ(4u, c->buf_peak);
+    EXPECT_EQ(0, memcmp(c->buf, "abcd#", 5));
+
+    /* Give the arena room again while the plain list tail is still present. */
+    c->buf_usable_size = 8;
+    payloadHeader marker = {};
+    c->last_header = &marker;
+    _addReplyToBufferOrList(c, "", 0);
+    EXPECT_EQ(&marker, c->last_header);
+    EXPECT_EQ(1u, tail->used);
+    EXPECT_EQ(5u, c->net_output_bytes_curr_cmd);
+
+    _addReplyToBufferOrList(c, "fg", 2);
+    EXPECT_EQ(nullptr, c->last_header);
+    EXPECT_EQ(3u, tail->used);
+    EXPECT_EQ(0, memcmp(tail->buf, "efg", 3));
+    EXPECT_EQ(4u, c->bufpos);
+    EXPECT_EQ(4u, c->buf_peak);
+    EXPECT_EQ('#', c->buf[4]);
+    EXPECT_EQ(1u, listLength(c->reply));
+    EXPECT_EQ(tail->size, c->reply_bytes);
+}
+
+TEST_F(ExecutorReplyTest, DeferredHeaderAcrossBlockBoundary) {
+    _addReplyToBufferOrList(c, "abcde", 5);
+    ASSERT_EQ(1u, listLength(c->reply));
+    clientReplyBlock *prev = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    prev->used = prev->size - 1;
+    void *placeholder = addReplyDeferredLen(c);
+    ASSERT_NE(nullptr, placeholder);
+    _addReplyToBufferOrList(c, "body", 4);
+    ASSERT_EQ(3u, listLength(c->reply));
+    clientReplyBlock *next = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    EXPECT_EQ(prev->size + next->size, c->reply_bytes);
+
+    setDeferredReply(c, placeholder, "*1\r\n", 4);
+    ASSERT_EQ(2u, listLength(c->reply));
+    EXPECT_EQ(prev->size, prev->used);
+    EXPECT_EQ('*', prev->buf[prev->size - 1]);
+    EXPECT_EQ(7u, next->used);
+    EXPECT_EQ(0, memcmp(next->buf, "1\r\nbody", 7));
+    EXPECT_EQ(prev->size + next->size, c->reply_bytes);
+
+    /* Exercise the same one-byte remainder on the body side of the header. */
+    next->used = next->size - 1;
+    next->buf[next->used] = '#';
+    _addReplyToBufferOrList(c, "h", 1);
+    EXPECT_EQ(next->size, next->used);
+    EXPECT_EQ('h', next->buf[next->size - 1]);
+    EXPECT_EQ(2u, listLength(c->reply));
+    EXPECT_EQ(prev->size + next->size, c->reply_bytes);
+
+    next->used = next->size - 1;
+    _addReplyToBufferOrList(c, "ij", 2);
+    ASSERT_EQ(3u, listLength(c->reply));
+    clientReplyBlock *last = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    EXPECT_EQ(next->size, next->used);
+    EXPECT_EQ('i', next->buf[next->size - 1]);
+    EXPECT_EQ(1u, last->used);
+    EXPECT_EQ('j', last->buf[0]);
+    EXPECT_EQ(prev->size + next->size + last->size, c->reply_bytes);
+    EXPECT_EQ(16u, c->net_output_bytes_curr_cmd);
+}
+
+TEST_F(ExecutorReplyTest, OneFreeByteInBothDeferredNeighbors) {
+    _addReplyToBufferOrList(c, "abcde", 5);
+    ASSERT_EQ(1u, listLength(c->reply));
+    clientReplyBlock *prev = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    prev->used = prev->size - 1;
+    listNode *placeholder = (listNode *)addReplyDeferredLen(c);
+    ASSERT_NE(nullptr, placeholder);
+    _addReplyToBufferOrList(c, "b", 1);
+    ASSERT_EQ(3u, listLength(c->reply));
+    clientReplyBlock *next = (clientReplyBlock *)listNodeValue(listLast(c->reply));
+    next->used = next->size - 1;
+
+    /* The three remaining header bytes need their own block. */
+    setDeferredReply(c, placeholder, "*1\r\n", 4);
+    ASSERT_EQ(3u, listLength(c->reply));
+    clientReplyBlock *header = (clientReplyBlock *)listNodeValue(placeholder);
+    ASSERT_NE(nullptr, header);
+    EXPECT_EQ(prev->size, prev->used);
+    EXPECT_EQ('*', prev->buf[prev->size - 1]);
+    EXPECT_EQ(3u, header->used);
+    EXPECT_EQ(0, memcmp(header->buf, "1\r\n", 3));
+    EXPECT_EQ(next->size - 1, next->used);
+    EXPECT_EQ('b', next->buf[0]);
+    EXPECT_EQ(prev->size + header->size + next->size, c->reply_bytes);
+}
+
 /* Each bulk offload puts 2 pointers to a reply buffer */
 #define PTRS_LEN (sizeof(void *) * 2)
 
