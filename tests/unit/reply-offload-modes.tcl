@@ -396,6 +396,7 @@ foreach always {yes no} {
     start_server [list tags {"reply-offload external:skip logreqres:skip"} overrides [list io-threads 1 io-threads-always-active $always save ""]] {
         test "io-threads 1 -> 2 -> 8 -> 32 -> 8 -> 2 -> 1 with replies and a command outstanding (always-active $always)" {
             r client setname roif-control
+            r select 0 ;# the raw socket's db
             r set roif:small small
             r set roif:raw [string repeat r 300]
             r hset roif:h f hv

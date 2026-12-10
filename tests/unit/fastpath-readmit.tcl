@@ -230,8 +230,9 @@ start_server {tags {"fastpath readmit external:skip tls:skip"} overrides {io-thr
         assert_equal 0 [fprm_fastpath_clients]
 
         assert_equal OK [r config set io-threads 4]
-        # Only the ordinary client joins.
-        fprm_expect_fastpath_after_pings [list $plain $cleared $marked] 1
+        # Only the ordinary client joins. The import sources send nothing until the role is cleared: a
+        # command while staged mode runs would cancel the retry anyway, and hide the one at io-threads 1.
+        fprm_expect_fastpath_after_pings [list $plain] 1
 
         # The cleared import source stays on main: its retry was cancelled when it set the role.
         assert_equal +OK [fprm_cmd $cleared client import-source off]
