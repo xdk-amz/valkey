@@ -2138,3 +2138,193 @@ start_server {tags {"stream"}} {
         assert_match "*wrong number of arguments for 'xinfo|help' command" $e
     }
 }
+
+# Expected RESP bytes of stream entries ({id {field value ...}} each), with the
+# outer array header unless outer is 0.
+proc stream_resp_bulk {s} {
+    return "\$[string length $s]\r\n$s\r\n"
+}
+
+proc stream_resp_entries {entries {outer 1}} {
+    set out ""
+    if {$outer} {append out "*[llength $entries]\r\n"}
+    foreach e $entries {
+        lassign $e id fields
+        append out "*2\r\n" [stream_resp_bulk $id] "*[llength $fields]\r\n"
+        foreach x $fields {append out [stream_resp_bulk $x]}
+    }
+    return $out
+}
+
+# A value of 'len' bytes whose content shifts with 'seed', so misplaced bytes show.
+proc stream_test_value {len {seed 0}} {
+    set pat "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    set pat "[string range $pat [expr {$seed % 62}] end][string range $pat 0 [expr {$seed % 62 - 1}]]"
+    return [string range [string repeat $pat [expr {$len / 62 + 1}]] 0 [expr {$len - 1}]]
+}
+
+# Sends a command on deferring client rd and asserts the reply is exactly 'expected',
+# then that nothing else follows it.
+proc stream_assert_raw_reply {rd expected args} {
+    $rd {*}$args
+    assert_equal $expected [$rd rawread [string length $expected]]
+    $rd ping
+    assert_equal "+PONG\r\n" [$rd rawread 7]
+}
+
+start_server {tags {"stream"}} {
+    test {XRANGE reply bytes are exact RESP} {
+        r del rawstream
+        set entries {}
+        set ms 1
+        # Bulk lengths around the digit, inline and reply buffer boundaries.
+        foreach len {0 1 9 10 31 32 99 100 1023 1024 1025 4000 4095 4096 4097 5000} {
+            set v [stream_test_value $len $ms]
+            r xadd rawstream $ms-0 f $v
+            lappend entries [list $ms-0 [list f $v]]
+            incr ms
+        }
+        # Runs of inline values that fill the reply buffer at shifting offsets.
+        for {set j 0} {$j < 12} {incr j} {
+            set fields [list fa [stream_test_value [expr {1000 + $j}] $j] fb [stream_test_value [expr {17 * $j}] $ms]]
+            r xadd rawstream $ms-$j {*}$fields
+            lappend entries [list $ms-$j $fields]
+            incr ms
+        }
+        # Integer encoded fields and values.
+        foreach {f v} {0 -1 12345 4611686018427387904 -9223372036854775808 9223372036854775807 7 0} {
+            r xadd rawstream $ms-0 $f $v
+            lappend entries [list $ms-0 [list $f $v]]
+            incr ms
+        }
+        # Field arrays of 15, 16, 17 and 40 pairs.
+        foreach pairs {15 16 17 40} {
+            set fields {}
+            for {set i 0} {$i < $pairs} {incr i} {
+                lappend fields "field$i" [stream_test_value [expr {$i * 7}] $i]
+            }
+            r xadd rawstream $ms-1 {*}$fields
+            lappend entries [list $ms-1 $fields]
+            incr ms
+        }
+        r xadd rawstream 18446744073709551615-18446744073709551615 big 1
+        lappend entries [list 18446744073709551615-18446744073709551615 [list big 1]]
+
+        set rd [valkey_deferring_client]
+        foreach proto {2 3} {
+            $rd hello $proto
+            $rd read
+            stream_assert_raw_reply $rd [stream_resp_entries $entries] xrange rawstream - +
+            stream_assert_raw_reply $rd [stream_resp_entries [lreverse $entries]] xrevrange rawstream + -
+            stream_assert_raw_reply $rd [stream_resp_entries [lrange $entries 0 6]] xrange rawstream - + COUNT 7
+            stream_assert_raw_reply $rd [stream_resp_entries [lrange $entries 10 30]] xrange rawstream 11-0 + COUNT 21
+            stream_assert_raw_reply $rd [stream_resp_entries [lreverse [lrange $entries end-4 end]]] xrevrange rawstream + - COUNT 5
+            stream_assert_raw_reply $rd "*0\r\n" xrange rawstream 999999-0 999999-1
+        }
+        $rd close
+    }
+
+    test {XRANGE and XREVRANGE across many reply buffer flushes} {
+        r del manystream
+        set entries {}
+        for {set j 1} {$j <= 500} {incr j} {
+            set fields [list item $j payload [stream_test_value [expr {($j * 37) % 300}] $j]]
+            r xadd manystream $j-0 {*}$fields
+            lappend entries [list $j-0 $fields]
+        }
+        assert_equal $entries [r xrange manystream - +]
+        assert_equal [lreverse $entries] [r xrevrange manystream + -]
+        assert_equal [lrange $entries 99 298] [r xrange manystream 100 + COUNT 200]
+        set rd [valkey_deferring_client]
+        stream_assert_raw_reply $rd [stream_resp_entries $entries] xrange manystream - +
+        $rd close
+    }
+
+    test {XREADGROUP new entries and history replies are exact RESP} {
+        r del rawgroup
+        set entries {}
+        set j 1
+        foreach len {5 1000 1024 1025 3000 0} {
+            set fields [list k$j [stream_test_value $len $j] n $j]
+            r xadd rawgroup $j-0 {*}$fields
+            lappend entries [list $j-0 $fields]
+            incr j
+        }
+        r xgroup create rawgroup g 0
+        set rd [valkey_deferring_client]
+        # New entries: RESP2 array of {name entries}.
+        stream_assert_raw_reply $rd "*1\r\n*2\r\n[stream_resp_bulk rawgroup][stream_resp_entries $entries]" \
+            xreadgroup group g alice streams rawgroup >
+        # History from the consumer PEL, one entry per call, with a deleted entry between.
+        r xdel rawgroup 3-0
+        set hist [stream_resp_entries [lrange $entries 0 1] 0]
+        append hist "*2\r\n[stream_resp_bulk 3-0]*-1\r\n"
+        append hist [stream_resp_entries [lrange $entries 3 end] 0]
+        stream_assert_raw_reply $rd "*1\r\n*2\r\n[stream_resp_bulk rawgroup]*6\r\n$hist" \
+            xreadgroup group g alice streams rawgroup 0
+        # RESP3: map of name to entries, null for the deleted entry.
+        $rd hello 3
+        $rd read
+        set hist3 [stream_resp_entries [lrange $entries 0 1] 0]
+        append hist3 "*2\r\n[stream_resp_bulk 3-0]_\r\n"
+        append hist3 [stream_resp_entries [lrange $entries 3 end] 0]
+        stream_assert_raw_reply $rd "%1\r\n[stream_resp_bulk rawgroup]*6\r\n$hist3" \
+            xreadgroup group g alice streams rawgroup 0
+        # XREAD on the same stream, RESP3.
+        set live [concat [lrange $entries 0 1] [lrange $entries 3 end]]
+        stream_assert_raw_reply $rd "%1\r\n[stream_resp_bulk rawgroup][stream_resp_entries $live]" \
+            xread streams rawgroup 0
+        $rd close
+        # The PEL still holds every delivered entry, deliveries counted.
+        assert_equal 6 [lindex [r xpending rawgroup g] 0]
+        assert_equal 3 [lindex [r xpending rawgroup g - + 10 alice] 0 3]
+    }
+
+    test {XRANGE replies keep their order inside MULTI} {
+        r del txstream
+        set entries {}
+        for {set j 1} {$j <= 40} {incr j} {
+            set fields [list f $j v [stream_test_value [expr {$j * 50}] $j]]
+            r xadd txstream $j-0 {*}$fields
+            lappend entries [list $j-0 $fields]
+        }
+        set rd [valkey_deferring_client]
+        $rd multi
+        assert_equal "+OK\r\n" [$rd rawread 5]
+        foreach cmd {{xrange txstream - +} {ping} {xrevrange txstream + - COUNT 3} {xrange txstream 5 9}} {
+            $rd {*}$cmd
+            assert_equal "+QUEUED\r\n" [$rd rawread 9]
+        }
+        set exp "*4\r\n[stream_resp_entries $entries]+PONG\r\n"
+        append exp [stream_resp_entries [lreverse [lrange $entries end-2 end]]]
+        append exp [stream_resp_entries [lrange $entries 4 8]]
+        stream_assert_raw_reply $rd $exp exec
+        $rd close
+    }
+
+    test {XRANGE under CLIENT REPLY SKIP sends nothing} {
+        r del skipstream
+        r xadd skipstream 1-0 f [stream_test_value 2000]
+        r xadd skipstream 2-0 f v
+        set rd [valkey_deferring_client]
+        $rd client reply skip
+        $rd xrange skipstream - +
+        stream_assert_raw_reply $rd [stream_resp_entries [list {2-0 {f v}}]] xrange skipstream 2 +
+        $rd close
+    }
+
+    test {XRANGE past the client output buffer hard limit closes the client} {
+        r del obufstream
+        for {set j 1} {$j <= 200} {incr j} {
+            r xadd obufstream $j-0 f [stream_test_value 500 $j]
+        }
+        r config set client-output-buffer-limit {normal 20000 0 0}
+        r client setname xrangeobuf
+        catch {r xrange obufstream - +} e
+        assert_match "*I/O error*" $e
+        reconnect
+        assert_no_match "*name=xrangeobuf*" [r client list]
+        r config set client-output-buffer-limit {normal 0 0 0}
+        assert_equal 200 [llength [r xrange obufstream - +]]
+    }
+}

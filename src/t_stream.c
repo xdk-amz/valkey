@@ -1678,6 +1678,70 @@ static void streamPropagateAckIDs(client *c, robj *key, robj *groupname, streamI
     zfree(argv);
 }
 
+/* streamReplyWithRange() formats the entries it emits into this stack buffer
+ * and hands it to the client with one addReplyProto() call when it is full and
+ * before returning, instead of one reply append per array header and bulk
+ * string. Every append pays the reply routing (prepareClientToWrite(), the
+ * buffer or list choice, the copy avoidance checks), which for small entries
+ * costs more than the bytes themselves. The protocol written is exactly what
+ * addReplyArrayLen() and addReplyBulkCBuffer() write. Bulks longer than
+ * STREAM_REPLY_INLINE_MAX bypass the buffer so large values are not copied
+ * twice. */
+#define STREAM_REPLY_BUF_SIZE 4096
+#define STREAM_REPLY_INLINE_MAX 1024
+/* '$' or '*', up to 20 digits, CRLF. The digits are written with a trailing
+ * null by ull2string(), so it needs one byte more than it keeps. */
+#define STREAM_REPLY_HDR_MAX (1 + LONG_STR_SIZE + 2)
+
+typedef struct streamReplyBuf {
+    size_t used;
+    char buf[STREAM_REPLY_BUF_SIZE];
+} streamReplyBuf;
+
+static void streamReplyBufFlush(client *c, streamReplyBuf *rb) {
+    if (rb->used == 0) return;
+    addReplyProto(c, rb->buf, rb->used);
+    rb->used = 0;
+}
+
+/* Returns where 'len' more bytes can be written, flushing first if they do
+ * not fit. 'len' is never more than STREAM_REPLY_BUF_SIZE. */
+static inline char *streamReplyBufReserve(client *c, streamReplyBuf *rb, size_t len) {
+    if (rb->used + len > sizeof(rb->buf)) streamReplyBufFlush(c, rb);
+    return rb->buf + rb->used;
+}
+
+/* Writes "<prefix><len>\r\n" at 'dst' and returns its length. */
+static inline size_t streamReplyWriteLen(char *dst, char prefix, unsigned long long len) {
+    dst[0] = prefix;
+    size_t n = 1 + ull2string(dst + 1, LONG_STR_SIZE, len);
+    dst[n++] = '\r';
+    dst[n++] = '\n';
+    return n;
+}
+
+/* Same bytes as addReplyArrayLen(c, len). */
+static void streamReplyBufAddArrayLen(client *c, streamReplyBuf *rb, unsigned long long len) {
+    char *dst = streamReplyBufReserve(c, rb, STREAM_REPLY_HDR_MAX);
+    rb->used += streamReplyWriteLen(dst, '*', len);
+}
+
+/* Same bytes as addReplyBulkCBuffer(c, p, len). */
+static void streamReplyBufAddBulk(client *c, streamReplyBuf *rb, const void *p, size_t len) {
+    if (len > STREAM_REPLY_INLINE_MAX) {
+        streamReplyBufFlush(c, rb);
+        addReplyBulkCBuffer(c, p, len);
+        return;
+    }
+    char *dst = streamReplyBufReserve(c, rb, STREAM_REPLY_HDR_MAX + len + 2);
+    size_t n = streamReplyWriteLen(dst, '$', len);
+    memcpy(dst + n, p, len);
+    n += len;
+    dst[n++] = '\r';
+    dst[n++] = '\n';
+    rb->used += n;
+}
+
 /* Send the stream items in the specified range to the client 'c'. The range
  * the client will receive is between start and end inclusive, if 'count' is
  * non zero, no more than 'count' elements are sent.
@@ -1759,6 +1823,8 @@ size_t streamReplyWithRange(client *c,
     }
 
     char replyid[STREAM_ID_STR_LEN];
+    streamReplyBuf rb;
+    rb.used = 0;
 
     if (!(flags & STREAM_RWR_RAWENTRIES)) arraylen_ptr = addReplyDeferredLen(c);
     streamIteratorStart(&si, s, start, end, rev);
@@ -1785,19 +1851,19 @@ size_t streamReplyWithRange(client *c,
 
         /* Emit a two elements array for each item. The first is
          * the ID, the second is an array of field-value pairs. */
-        addReplyArrayLen(c, 2);
+        streamReplyBufAddArrayLen(c, &rb, 2);
         int idlen = streamID2string(replyid, &id);
-        addReplyBulkCBuffer(c, replyid, idlen);
+        streamReplyBufAddBulk(c, &rb, replyid, idlen);
 
-        addReplyArrayLen(c, numfields * 2);
+        streamReplyBufAddArrayLen(c, &rb, numfields * 2);
 
         /* Emit the field-value pairs. */
         while (numfields--) {
             unsigned char *key, *value;
             int64_t key_len, value_len;
             streamIteratorGetField(&si, &key, &value, &key_len, &value_len);
-            addReplyBulkCBuffer(c, key, key_len);
-            addReplyBulkCBuffer(c, value, value_len);
+            streamReplyBufAddBulk(c, &rb, key, key_len);
+            streamReplyBufAddBulk(c, &rb, value, value_len);
         }
 
         /* If a group is passed, we need to create an entry in the
@@ -1854,6 +1920,7 @@ size_t streamReplyWithRange(client *c,
         if (count && count == arraylen) break;
     }
 
+    streamReplyBufFlush(c, &rb);
     if (spi && propagate_last_id) streamPropagateGroupID(c, spi->keyname, group, spi->groupname);
 
     streamIteratorStop(&si);
