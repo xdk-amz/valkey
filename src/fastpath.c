@@ -873,11 +873,15 @@ static void fpAppendEntry(cmdBatch *b, client *c, robj **argv, int argc, int arg
     c->fp_inflight++;
 }
 
-/* The first unsupported command and all successors remain queued for main. */
+/* The first unsupported command and all successors remain queued for main. A client's run stays in one
+ * batch, so the reply phase writes it with one writev: inside the run the batch closes only when full,
+ * and a run that does not fit what is left of the open batch starts a new one. io-batch-commands closes
+ * a batch between clients, at the end of the client's read (fpRead). */
 static void fpHarvest(fpThread *t, int tid, client *c) {
     int leave = 0;
-    int max = server.io_batch_commands;
     cmdQueue *q = &c->cmd_queue;
+    int run = (int)(q->len - q->off) + (c->argc > 0); /* at most this many entries: a trailing partial counts */
+    if (t->cur && t->cur->count > 0 && t->cur->count + run > IO_BATCH_MAX) fpSubmit(t);
 
     if (c->argc > 0 && (c->read_flags & READ_FLAGS_PARSING_COMPLETED)) {
         if ((c->read_flags & READ_FLAGS_ERROR_MASK) || !fpCommandAllowed(c->parsed_cmd)) {
@@ -894,7 +898,7 @@ static void fpHarvest(fpThread *t, int tid, client *c) {
             c->read_flags = 0;
             c->slot = -1;                    /* the next command's slot is computed afresh */
             c->net_input_bytes_curr_cmd = 0; /* the parser accumulates; resetClient never runs for this client */
-            if (t->cur->count >= max) fpSubmit(t);
+            if (t->cur->count >= IO_BATCH_MAX) fpSubmit(t);
         }
     } else if (c->read_flags & READ_FLAGS_ERROR_MASK) {
         leave = 1;
@@ -921,7 +925,7 @@ static void fpHarvest(fpThread *t, int tid, client *c) {
         fpAppendEntry(t->cur, c, p->argv, p->argc, p->argv_len, p->argv_len_sum, p->input_bytes, p->cmd, p->slot,
                       p->read_flags);
         q->off++;
-        if (t->cur->count >= max) fpSubmit(t);
+        if (t->cur->count >= IO_BATCH_MAX) fpSubmit(t);
     }
 
     if (leave) {
@@ -1051,6 +1055,8 @@ again:
         if (!more && c->control->lifecycle == FP_ACTIVE && ++tls_reads < FP_TLS_READS_PER_EVENT) goto again;
         more = 1;
     }
+    /* Between clients the batch closes at io-batch-commands entries; fpHarvest keeps one client's run whole. */
+    if (t->cur && t->cur->count >= server.io_batch_commands) fpSubmit(t);
     if ((more || closed) && c->control->lifecycle == FP_ACTIVE) pollerRequeue(stagedPoller(), c->conn->fd, POLLER_READABLE);
 }
 

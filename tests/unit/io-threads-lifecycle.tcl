@@ -672,3 +672,50 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"}} {
         assert_match {*FATAL CONFIG*io-threads 3 or more*} $msg
     }
 }
+
+start_server {tags {"io-threads-lifecycle external:skip tls:skip logreqres:skip"} overrides {io-threads 1 io-threads-always-active yes}} {
+    # Runs longer than a batch: one client's run is handed over in as few batches as fit it, so a
+    # thread-count change must still find every entry and reply in order.
+    proc lc_pipeline_runs {clients step n} {
+        set i 0
+        foreach c $clients {
+            for {set j 0} {$j < $n} {incr j} {
+                switch [expr {$j % 3}] {
+                    0 { $c set lc:run:s$i:$j v$step }
+                    1 { $c mset lc:run:m$i:a $step lc:run:m$i:b $j }
+                    2 { $c incr lc:run:n$i }
+                }
+            }
+            $c flush
+            incr i
+        }
+    }
+
+    test {Lifecycle: pipelined SET/MSET/INCR runs keep exact replies across io-threads 1 -> 2 -> 8 -> 32 -> 8 -> 2 -> 1} {
+        set clients {}
+        for {set i 0} {$i < 4} {incr i} { lappend clients [lc_client] }
+        set n 70
+        set incrs 0
+        set step 0
+        foreach t {2 8 32 8 2 1} {
+            incr step
+            lc_pipeline_runs $clients $step $n
+            assert_equal OK [r config set io-threads $t]
+            set i 0
+            foreach c $clients {
+                for {set j 0} {$j < $n} {incr j} {
+                    if {$j % 3 == 2} {
+                        assert_equal [expr {$incrs + ($j + 1) / 3}] [$c read]
+                    } else {
+                        assert_equal OK [$c read]
+                    }
+                }
+                assert_equal v$step [r get lc:run:s$i:[expr {$n - 1 - ($n - 1) % 3}]]
+                assert_equal [list $step [expr {$n - 2 - ($n - 2) % 3 + 1}]] [r mget lc:run:m$i:a lc:run:m$i:b]
+                incr i
+            }
+            incr incrs [expr {$n / 3}]
+        }
+        foreach c $clients { $c close }
+    }
+}

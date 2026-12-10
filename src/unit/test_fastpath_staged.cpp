@@ -205,6 +205,77 @@ TEST_F(FastpathStagedTest, ClientsSharingABatchGetTheirOwnReplies) {
     freeStaged(b, pb);
 }
 
+/* An INFO fastpath counter, as main reads it. */
+static long long fpInfoField(const char *name) {
+    sds s = sdsempty();
+    fastpathInfo(&s);
+    std::string info(s, sdslen(s));
+    sdsfree(s);
+    std::string key = std::string(name) + ":";
+    size_t at = info.find(key);
+    EXPECT_NE(at, std::string::npos);
+    return at == std::string::npos ? -1 : atoll(info.c_str() + at + key.size());
+}
+
+static std::string incrs(const char *key, int n, int from, std::string *expect) {
+    std::string req;
+    for (int i = 0; i < n; i++) {
+        req += "*2\r\n$4\r\nINCR\r\n$" + std::to_string(strlen(key)) + "\r\n" + key + "\r\n";
+        *expect += ":" + std::to_string(from + i) + "\r\n";
+    }
+    return req;
+}
+
+/* A pipelined client's run stays in one batch, so the reply phase writes it with one write: the
+ * batch closes at io-batch-commands only between clients, a run that does not fit what is left of
+ * the open batch starts a new one, and no batch holds more than IO_BATCH_MAX entries. */
+TEST_F(FastpathStagedTest, ClientRunStaysInOneBatch) {
+    /* A 5-command run and a 64-command run: one batch and one write each, in either read order. */
+    int pa, pb;
+    client *a = newStagedClient(&pa);
+    client *b = newStagedClient(&pb);
+    std::string ea, eb;
+    send(pa, incrs("st:run:a", 5, 1, &ea));
+    send(pb, incrs("st:run:b", 64, 1, &eb));
+    long long b0 = fpInfoField("fastpath_batches"), w0 = fpInfoField("fastpath_writes");
+    iteration();
+    EXPECT_EQ(recv(pa), ea);
+    EXPECT_EQ(recv(pb), eb);
+    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 2);
+    EXPECT_EQ(fpInfoField("fastpath_writes") - w0, 2);
+
+    /* A run longer than a batch holds splits at IO_BATCH_MAX, also when io-batch-commands is set
+     * above it, and its replies stay in order. */
+    int saved_batch = server.io_batch_commands;
+    server.io_batch_commands = 1024;
+    std::string eb2;
+    send(pb, incrs("st:run:b", 70, 65, &eb2));
+    b0 = fpInfoField("fastpath_batches");
+    w0 = fpInfoField("fastpath_writes");
+    iteration();
+    EXPECT_EQ(recv(pb), eb2);
+    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 2);
+    EXPECT_EQ(fpInfoField("fastpath_writes") - w0, 2);
+    server.io_batch_commands = saved_batch;
+    freeStaged(a, pa);
+    freeStaged(b, pb);
+
+    /* One-command clients: batches still close at io-batch-commands (16), 20 clients in 2 batches. */
+    int peers[20];
+    client *cs[20];
+    std::string expect[20];
+    for (int i = 0; i < 20; i++) cs[i] = newStagedClient(&peers[i]);
+    for (int i = 0; i < 20; i++) {
+        std::string key = "st:one:" + std::to_string(i);
+        send(peers[i], incrs(key.c_str(), 1, 1, &expect[i]));
+    }
+    b0 = fpInfoField("fastpath_batches");
+    iteration();
+    for (int i = 0; i < 20; i++) EXPECT_EQ(recv(peers[i]), expect[i]);
+    EXPECT_EQ(fpInfoField("fastpath_batches") - b0, 2);
+    for (int i = 0; i < 20; i++) freeStaged(cs[i], peers[i]);
+}
+
 /* A reply larger than the batch arena spills to its own block and is delivered whole. */
 TEST_F(FastpathStagedTest, SpilledReplyDeliveredWhole) {
     int peer;
