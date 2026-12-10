@@ -130,6 +130,18 @@ tags "modules" {
             assert_match {*db=0*} [r client info]
         } {} {singledb:skip}
 
+        test {MSET clears a TTL added by a module during an earlier pair} {
+            r flushdb
+            r set mset-ttl-target{t} old
+            r set mset-ttl-trigger{t} arm
+            assert_morethan [r pttl mset-ttl-target{t}] 0
+            assert_equal 1 [r persist mset-ttl-target{t}]
+
+            assert_equal OK [r mset mset-ttl-trigger{t} again mset-ttl-target{t} new]
+            assert_equal new [r get mset-ttl-target{t}]
+            assert_equal -1 [r pttl mset-ttl-target{t}]
+        }
+
         test "Unload the module - testkeyspace" {
             assert_equal {OK} [r module unload testkeyspace]
         }

@@ -1350,3 +1350,43 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
     } {}
 
 }
+
+start_server {tags {"string external:skip"} overrides {io-threads-epoll-thread no}} {
+    test {MSET clears only overwritten TTLs as the expiry index changes} {
+        set binary "a\x00b"
+        assert_equal OK [r mset a{t} first b{t} second a{t} $binary]
+        assert_equal [list second $binary] [r mget b{t} a{t}]
+        assert_equal -1 [r pttl a{t}]
+
+        r set other{t} value px 60000
+        r pexpire b{t} 60000
+        assert_equal OK [r mset a{t} x b{t} y]
+        assert_equal -1 [r pttl b{t}]
+        assert_morethan [r pttl other{t}] 0
+        assert_equal OK [r mset other{t} z b{t} q]
+        assert_equal -1 [r pttl other{t}]
+    }
+
+    test {Pipelined MSET clears TTLs across IO thread count changes} {
+        set rd [valkey_deferring_client]
+        set counts {1 2 8 32 8 2 1}
+        set pipeline ""
+        foreach threads $counts {
+            append pipeline [format_command mset a{t} before b{t} before]
+            append pipeline [format_command pexpire b{t} 60000]
+            append pipeline [format_command config set io-threads $threads]
+            append pipeline [format_command mset a{t} first b{t} first]
+            append pipeline [format_command pttl b{t}]
+            append pipeline [format_command mset a{t} $threads b{t} after]
+            append pipeline [format_command mget a{t} b{t}]
+        }
+        $rd write $pipeline
+        $rd flush
+        foreach threads $counts {
+            foreach expected [list OK 1 OK OK -1 OK [list $threads after]] {
+                assert_equal $expected [$rd read]
+            }
+        }
+        $rd close
+    }
+}

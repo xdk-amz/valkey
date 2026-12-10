@@ -135,6 +135,10 @@ static int KeySpace_NotificationModuleKeyMiss(ValkeyModuleCtx *ctx, int type, co
 static int KeySpace_NotificationModuleString(ValkeyModuleCtx *ctx, int type, const char *event, ValkeyModuleString *key) {
     VALKEYMODULE_NOT_USED(type);
     VALKEYMODULE_NOT_USED(event);
+    if (strcmp(ValkeyModule_StringPtrLen(key, NULL), "mset-ttl-trigger{t}") == 0) {
+        ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "PEXPIRE", "cl!", "mset-ttl-target{t}", 60000LL);
+        ValkeyModule_FreeCallReply(reply);
+    }
     ValkeyModuleKey *valkey_key = ValkeyModule_OpenKey(ctx, key, VALKEYMODULE_READ);
 
     size_t len = 0;
