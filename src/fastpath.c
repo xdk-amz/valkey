@@ -418,15 +418,25 @@ void fastpathFreeThread(int tid) {
     while (fp_slots > 0 && !fp_threads[fp_slots - 1].ready) fp_slots--;
 }
 
-/* A connection that can never join: its transport, or a role that lasts for the life of the connection. */
-static int fpNeverEligible(client *c) {
-    if (!c->conn || c->flag.fake) return 1;
-    int conn_type = connGetType(c->conn);
-    if (conn_type != CONN_TYPE_SOCKET && conn_type != CONN_TYPE_TLS) return 1;
+/* A role that keeps a connection off the fast path. A role can end (CLIENT IMPORT-SOURCE OFF clears
+ * one), so a retry is cancelled as soon as the role is seen. */
+static int fpRoleNeverEligible(client *c) {
     if (c->flag.replica || c->flag.primary || c->slot_migration_job || c->flag.import_source) return 1;
     if (c->flag.repl_rdb_channel || c->repl_data) return 1;
     if (c->flag.close_asap || c->flag.close_after_reply || c->flag.close_after_command) return 1;
     return 0;
+}
+
+/* A transport that can never join, fixed for the life of the connection. */
+static int fpTransportNeverEligible(client *c) {
+    if (!c->conn || c->flag.fake) return 1;
+    int conn_type = connGetType(c->conn);
+    return conn_type != CONN_TYPE_SOCKET && conn_type != CONN_TYPE_TLS;
+}
+
+/* A connection that can never join: its transport, or a role that lasts for the life of the connection. */
+static int fpNeverEligible(client *c) {
+    return fpTransportNeverEligible(c) || fpRoleNeverEligible(c);
 }
 
 int fastpathMayJoinLater(client *c) {
@@ -1684,10 +1694,16 @@ static int fpReadmit(client *c) {
  * (MULTI, WATCH, a name, a subscription, ...), keeps the flag and is retried after its next command;
  * only a client that can never join drops it. */
 int fastpathReadmitAuthenticated(client *c) {
-    /* Admission needs staged mode; the flag is kept until it starts. Tested first: at io-threads 1 it is
-     * the answer for every read, and a never-eligible client's flag is cleared on its first call after. */
+    /* A disqualifying role cancels the retry whenever it is seen, staged mode or not. */
+    if (c->flag.fastpath || c->flag.executor || fpRoleNeverEligible(c)) {
+        c->flag.fp_readmit = 0;
+        return 0;
+    }
+    /* Admission needs staged mode; the flag is kept until it starts. The transport test waits for it:
+     * a transport never changes, so a client it rules out is dropped on its first call after, and at
+     * io-threads 1 no read pays for the connection-type call. */
     if (!fp_staged_admit) return 0;
-    if (c->flag.fastpath || c->flag.executor || fpNeverEligible(c)) {
+    if (fpTransportNeverEligible(c)) {
         c->flag.fp_readmit = 0;
         return 0;
     }

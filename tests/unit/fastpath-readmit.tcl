@@ -183,3 +183,78 @@ start_server {tags {"fastpath readmit external:skip tls:skip"} overrides {io-thr
         assert_equal {io-threads 1} [r config get io-threads]
     }
 }
+
+# A disqualifying role seen while staged mode is off cancels the client's retry, as when staged mode is
+# on: a connection that marks itself an import source at io-threads 1 does not join the fast path after a
+# raise when it later clears the role. Clients whose retry is legitimate (MULTI, WATCH, a subscription)
+# still join once their session state ends; an ordinary client is adopted; a marked import source stays.
+start_server {tags {"fastpath readmit external:skip tls:skip"} overrides {io-threads 1 io-threads-always-active yes import-mode yes}} {
+    r client setname fprm-control
+    r select 0
+
+    proc fprm_expect_fastpath_after_pings {fds n} {
+        wait_for_condition 100 50 {
+            [fprm_ping_all $fds] && [fprm_fastpath_clients] == $n
+        } else {
+            fail "expected $n fast-path clients: [r info fastpath]"
+        }
+    }
+
+    proc fprm_ping_all {fds} {
+        foreach fd $fds { if {[fprm_cmd $fd ping] ne {+PONG}} { return 0 } }
+        return 1
+    }
+
+    # Reads the three-element (un)subscribe confirmation of one channel.
+    proc fprm_read_sub {fd} {
+        assert_equal *3 [string trim [gets $fd]]
+        for {set i 0} {$i < 5} {incr i} { gets $fd }
+    }
+
+    test {Fast path readmit: a role cleared after a raise does not bring back a retry cancelled at io-threads 1} {
+        set plain [fprm_socket]
+        set cleared [fprm_socket]
+        set marked [fprm_socket]
+        set multi [fprm_socket]
+        set watch [fprm_socket]
+        set sub [fprm_socket]
+        assert_equal +PONG [fprm_cmd $plain ping]
+        assert_equal +OK [fprm_cmd $cleared client import-source on]
+        assert_equal +PONG [fprm_cmd $cleared ping]
+        assert_equal +OK [fprm_cmd $marked client import-source on]
+        assert_equal +OK [fprm_cmd $multi multi]
+        assert_equal +OK [fprm_cmd $watch watch fprm:w]
+        puts -nonewline $sub [fprm_resp subscribe fprm:ch]
+        flush $sub
+        fprm_read_sub $sub
+        assert_equal 0 [fprm_fastpath_clients]
+
+        assert_equal OK [r config set io-threads 4]
+        # Only the ordinary client joins.
+        fprm_expect_fastpath_after_pings [list $plain $cleared $marked] 1
+
+        # The cleared import source stays on main: its retry was cancelled when it set the role.
+        assert_equal +OK [fprm_cmd $cleared client import-source off]
+        for {set i 0} {$i < 10} {incr i} {
+            assert_equal +PONG [fprm_cmd $cleared ping]
+            assert_equal +PONG [fprm_cmd $marked ping]
+        }
+        after 200
+        fprm_expect_fastpath_after_pings [list $cleared $marked] 1
+
+        # The session-state clients kept their retry and join once the state ends.
+        assert_equal *0 [fprm_cmd $multi exec]
+        assert_equal +OK [fprm_cmd $watch unwatch]
+        puts -nonewline $sub [fprm_resp unsubscribe fprm:ch]
+        flush $sub
+        fprm_read_sub $sub
+        fprm_expect_fastpath_after_pings [list $multi $watch $sub] 4
+        for {set i 0} {$i < 10} {incr i} { assert_equal +PONG [fprm_cmd $cleared ping] }
+        assert_equal 4 [fprm_fastpath_clients]
+
+        assert_equal OK [r config set io-threads 1]
+        fprm_expect_fastpath_after_pings [list $plain $cleared $marked $multi $watch $sub] 0
+        foreach fd [list $plain $cleared $marked $multi $watch $sub] { close $fd }
+        fprm_wait_fastpath_clients 0
+    }
+}
