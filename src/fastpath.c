@@ -573,13 +573,16 @@ static const char *fp_lane_commands[] = {
  * common refcount. Created by main with the lane commands. */
 static robj *fp_part_name_mget = NULL, *fp_part_name_mset = NULL;
 
-/* Main: mark the lane commands, once (command renames apply first, so a renamed one stays off). */
+/* Main: mark the lane commands, once (command renames apply first, so a renamed one stays off). A
+ * rename can also bind another built-in to a lane name, so the active entry must run that name's own
+ * implementation. */
 static void fpMarkLaneCommands(void) {
     static int done = 0;
     if (done) return;
     for (int i = 0; fp_lane_commands[i]; i++) {
         struct serverCommand *cmd = lookupCommandByCString(fp_lane_commands[i]);
-        if (cmd) cmd->write_lane = 1;
+        struct serverCommand *orig = lookupCommandByCStringLogic(server.orig_commands, fp_lane_commands[i]);
+        if (cmd && orig && cmd->proc == orig->proc) cmd->write_lane = 1;
     }
     fp_part_name_mget = makeObjectShared(createStringObject("MGET", 4));
     fp_part_name_mset = makeObjectShared(createStringObject("MSET", 4));
