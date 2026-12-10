@@ -28,9 +28,10 @@ proc dsr_trial {key count ms {before {}} {limit {}} {reset 0}} {
     r deferred_stream.arm $ms
     $rd xreadgroup group g reader count $count streams $key >
     set omem -1
+    # A reader the limits close while it is held may be gone before it is seen.
     wait_for_condition 500 2 {
-        [string match "* cmd=xreadgroup *" [set line [r client list id $id]]] &&
-        [regexp { omem=([0-9]+) } $line -> omem]
+        [set line [r client list id $id]] eq {} ||
+        ([string match "* cmd=xreadgroup *" $line] && [regexp { omem=([0-9]+) } $line -> omem])
     } else {
         fail "reader never seen held in XREADGROUP"
     }
@@ -91,12 +92,12 @@ start_server {tags {"modules stream logreqres:skip"}} {
 
     test {XREADGROUP in the deferred reply buffer grows output memory in whole reply blocks} {
         # Each piece of these replies is smaller than the deferred buffer's
-        # minimum block, so each further block holds the same amount: from two
-        # entries on (one entry leaves room for the deferred lengths in its
-        # block) the held reader's output memory grows by whole blocks.
-        set base [lindex [dsr_trial small 2 100] 0]
+        # minimum block, so each further block holds the same amount: from
+        # three entries on (fewer leave room for the deferred lengths in the
+        # blocks they use) the held reader's output memory grows by whole blocks.
+        set base [lindex [dsr_trial small 3 100] 0]
         set growth {}
-        foreach count {3 4 5 6 7 9 11 15 20 25} {
+        foreach count {4 5 6 7 9 11 15 20 25} {
             lappend growth [expr {[lindex [dsr_trial small $count 100] 0] - $base}]
         }
         set block 0

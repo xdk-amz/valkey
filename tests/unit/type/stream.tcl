@@ -2423,12 +2423,15 @@ start_server {tags {"stream"}} {
         test_config_set r client-output-buffer-limit [lindex [r config get client-output-buffer-limit] 1]
         # Reference: the first reply block a range allocates is past this hard
         # limit, so only that first append and the outer length are counted.
+        # With IO threads the range runs on the executor, whose reply is
+        # checked against the limit once it is built and is counted whole.
+        set threaded [expr {[lindex [r config get io-threads] 1] > 1}]
         foreach {key value} [list closesmall [stream_test_value 500] closebig [stream_test_value 3000]] {
             r del $key
             r xadd $key 1-0 f $value
             r xadd $key 2-0 f $value
             set full [string length [stream_resp_entries [list [list 1-0 [list f $value]] [list 2-0 [list f $value]]]]]
-            foreach {limit size} [list {normal 10000 0 0} 8 {normal 0 0 0} $full] {
+            foreach {limit size} [list {normal 10000 0 0} [expr {$threaded ? $full : 8}] {normal 0 0 0} $full] {
                 set rr [valkey_client]
                 r commandlog reset large-reply
                 r config set client-output-buffer-limit $limit
@@ -2436,7 +2439,7 @@ start_server {tags {"stream"}} {
                 r config set client-output-buffer-limit {normal 0 0 0}
                 catch {$rr close}
                 assert_equal $size [stream_logged_xrange_size r]
-                if {$size == 8} {
+                if {$limit ne {normal 0 0 0}} {
                     assert_match "*I/O error*" $res
                 } else {
                     assert_equal 2 [llength $res]
@@ -2497,7 +2500,9 @@ start_cluster 1 0 {tags {external:skip cluster stream}} {
         set value [stream_test_value 500]
         R 0 xadd $key 1-0 f $value
         set full [string length [stream_resp_entries [list [list 1-0 [list f $value]]]]]
-        foreach {limit expected} [list {normal 10000 0 0} 8 {normal 0 0 0} $full] {
+        # With IO threads the executor's reply is counted whole (see above).
+        set threaded [expr {[lindex [R 0 config get io-threads] 1] > 1}]
+        foreach {limit expected} [list {normal 10000 0 0} [expr {$threaded ? $full : 8}] {normal 0 0 0} $full] {
             R 0 config set client-output-buffer-limit $limit
             set before [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
             set rr [valkey [srv 0 host] [srv 0 port] 0 $::tls]
