@@ -21,6 +21,8 @@
 
 struct client;
 
+void replApplyInitCommands(void);
+
 /* Main, parse loop of the primary client: take the parsed command into a lane. Returns 1 when
  * taken; the caller then finishes the command without executing it. */
 int replApplyDefer(struct client *c);

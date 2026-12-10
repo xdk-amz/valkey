@@ -14,6 +14,8 @@
 #include "cluster_slot_stats.h"
 #include "hdr_histogram.h"
 
+#include <ctype.h>
+
 
 _Thread_local int repl_apply_in_lane = 0;
 _Thread_local int repl_apply_plan_lane = 0;
@@ -47,6 +49,36 @@ static int ra_nlanes = 0; /* lanes of the held batch; fixed until it is applied 
 static int ra_pending = 0;
 static int ra_main_lane = 1; /* lane 0 runs on main; otherwise lane i runs on IO thread i + 1 */
 static struct serverCommand *ra_set_cmd = NULL;
+
+typedef struct {
+    const char *name;
+    size_t len;
+} rpControlName;
+
+static rpControlName rp_multi, rp_exec, rp_discard, rp_select;
+static size_t rp_min_control_len = SIZE_MAX, rp_max_control_len = 0;
+
+/* The raw chunk scanner needs the active spelling of each state-changing implementation.
+ * A disabled built-in can still have a current_name, so check the active table as well. */
+static rpControlName rpControlBinding(const char *name) {
+    struct serverCommand *orig = lookupCommandByCStringLogic(server.orig_commands, name);
+    void *active;
+    if (!orig || !hashtableFind(server.commands, orig->current_name, &active) ||
+        ((struct serverCommand *)active)->proc != orig->proc)
+        return (rpControlName){NULL, SIZE_MAX};
+    size_t len = sdslen(orig->current_name);
+    if (len < rp_min_control_len) rp_min_control_len = len;
+    if (len > rp_max_control_len) rp_max_control_len = len;
+    return (rpControlName){orig->current_name, len};
+}
+
+void replApplyInitCommands(void) {
+    ra_set_cmd = lookupBuiltinCommand("set", setCommand);
+    rp_multi = rpControlBinding("multi");
+    rp_exec = rpControlBinding("exec");
+    rp_discard = rpControlBinding("discard");
+    rp_select = rpControlBinding("select");
+}
 
 /* The keyspace is split into tables: by slot in cluster mode, by keyspace-shard-bits otherwise. Lanes
  * apply writes to disjoint tables. */
@@ -156,20 +188,25 @@ void replApplyPlanReadTime(long long us) {
     rp.read_us = us;
 }
 
-static int rpNameIs(const char *s, size_t len, const char *name) {
-    return len == strlen(name) && !strncasecmp(s, name, len);
+static int rpNameIs(const char *s, size_t len, rpControlName control) {
+    if (len != control.len) return 0;
+    /* Both the wire token and a configured name can contain a NUL. */
+    for (size_t i = 0; i < len; i++) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)control.name[i])) return 0;
+    }
+    return 1;
 }
 
 /* After a barrier named name (first argument arg): MULTI, EXEC and DISCARD open and close a transaction, and
  * SELECT moves to a database. A database not created yet is created when main runs the SELECT, so the rest of
  * the read waits for it. */
 static void rpTrack(rpState *st, const char *name, size_t nlen, const char *arg, size_t alen, int argc) {
-    if (nlen < 4 || nlen > 7) return;
-    if (rpNameIs(name, nlen, "multi")) {
+    if (nlen < rp_min_control_len || nlen > rp_max_control_len) return;
+    if (rpNameIs(name, nlen, rp_multi)) {
         st->in_multi = 1;
-    } else if (rpNameIs(name, nlen, "exec") || rpNameIs(name, nlen, "discard")) {
+    } else if (rpNameIs(name, nlen, rp_exec) || rpNameIs(name, nlen, rp_discard)) {
         st->in_multi = 0;
-    } else if (rpNameIs(name, nlen, "select")) {
+    } else if (rpNameIs(name, nlen, rp_select)) {
         long long id;
         serverDb *db = NULL;
         if (!st->in_multi && argc == 2 && string2ll(arg, alen, &id) && id >= 0 && id < server.dbnum)
@@ -613,7 +650,7 @@ static int replApplyAllowed(client *c) {
 
 /* SET key value, or SET key value PXAT ms: the forms a primary propagates for a plain SET. */
 static int replApplyEligible(client *c, long long *pxat) {
-    if (!ra_set_cmd) ra_set_cmd = lookupCommandByCString("set");
+    if (!ra_set_cmd) return 0;
     struct serverCommand *cmd = c->parsed_cmd ? c->parsed_cmd : lookupCommand(c->argv, c->argc);
     if (cmd != ra_set_cmd) return 0;
     *pxat = -1;

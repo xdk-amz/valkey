@@ -1282,3 +1282,26 @@ start_cluster 1 1 {tags {"staged-loop cluster external:skip tls:skip"} overrides
         assert_equal 128 [R 1 xlen $key]
     }
 }
+
+start_server {tags {staged-loop external:skip tls:skip}
+    overrides {io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 1}
+    config_lines {rename-command {XREVRANGE ""}}} {
+    test {Write lanes recognize an ordinary stream command beside a disabled one} {
+        r client setname lane-control
+        r select 0
+        r config set notify-keyspace-events ""
+        r xadd stream 1-0 f v
+        set fd [pwl_fast_socket r [srv 0 host] [srv 0 port]]
+        set before [pwl_lane_entries r]
+        puts -nonewline $fd [pwl_resp xlen stream]
+        flush $fd
+        assert_equal {:1} [pwl_read_reply $fd]
+        assert_equal [expr {$before + 1}] [pwl_lane_entries r]
+
+        puts -nonewline $fd [pwl_resp xrevrange stream + -]
+        flush $fd
+        assert_match {-ERR unknown command *} [pwl_read_reply $fd]
+        assert_equal [expr {$before + 1}] [pwl_lane_entries r]
+        close $fd
+    }
+}

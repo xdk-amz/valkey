@@ -32,12 +32,13 @@ uint64_t fastGetStatsSum(size_t field_offset) {
 }
 #endif
 
-/* The command of each kind, resolved on first use. */
-static struct serverCommand *fastGetKindCmd(int kind) {
-    static struct serverCommand *cmds[FASTGET_KINDS];
-    static const char *names[FASTGET_KINDS] = {"get", "sismember", "hget", "mget"};
-    if (!cmds[kind]) cmds[kind] = lookupCommandByCString(names[kind]);
-    return cmds[kind];
+static struct serverCommand *fastget_cmds[FASTGET_KINDS];
+
+void fastGetInitCommands(void) {
+    fastget_cmds[FASTGET_KIND_GET] = lookupBuiltinCommand("get", getCommand);
+    fastget_cmds[FASTGET_KIND_SISMEMBER] = lookupBuiltinCommand("sismember", sismemberCommand);
+    fastget_cmds[FASTGET_KIND_HGET] = lookupBuiltinCommand("hget", hgetCommand);
+    fastget_cmds[FASTGET_KIND_MGET] = lookupBuiltinCommand("mget", mgetCommand);
 }
 
 static const int fastget_kind_argc[FASTGET_KINDS] = {2, 3, 3, 2}; /* MGET: the fewest */
@@ -63,8 +64,8 @@ void fastGetRecomputeSpecAclOk(client *c) {
     user *u = c->user && (c->user->flags & USER_FLAG_RETIRED) ? ACLResolveUser(c->user) : c->user;
     if (c->flag.authenticated && (u || !c->user)) {
         for (int k = 0; k < FASTGET_KINDS; k++) {
-            struct serverCommand *cmd = fastGetKindCmd(k);
-            if (!cmd) continue; /* sentinel has none of them */
+            struct serverCommand *cmd = fastget_cmds[k];
+            if (!cmd) continue;
             if (u == NULL) {
                 /* No associated user = unrestricted context (stock semantics). */
                 ok |= 1 << k;
@@ -264,7 +265,7 @@ static void fastGetSlowlogRead(client *c, int tid, int kind, int speculated, lon
     if (threshold < 0 || usec < threshold * speculated) return;
     long long each = usec / speculated;
     if (each < threshold) return;
-    struct serverCommand *cmd = fastGetKindCmd(kind);
+    struct serverCommand *cmd = fastget_cmds[kind];
     if (c->read_flags & READ_FLAGS_FASTGET_SPECULATED)
         fastGetSlowlogCommand(c, tid, cmd, c->argv, c->argc, c->net_input_bytes_curr_cmd, each);
     cmdQueue *queue = &c->cmd_queue;
@@ -604,7 +605,7 @@ static int fastGetSpeculateMget(client *c, int tid, monotime spec_start) {
 int fastGetSpeculateBatch(client *c, int tid) {
     int speculated = 0;
 
-    if (server.io_threads_num <= 1) return 0;
+    if (server.io_threads_num <= 1 || !c->parsed_cmd) return 0;
 
     /* io-threads-speculation-replica-only: only a replica answers GETs on IO threads. */
     if (server.io_threads_speculation_replica_only && server.primary_host == NULL) return 0;
@@ -657,7 +658,7 @@ int fastGetSpeculateBatch(client *c, int tid) {
      * answered here. */
     int kind = -1;
     for (int k = 0; k < FASTGET_KINDS; k++) {
-        if (c->parsed_cmd == fastGetKindCmd(k)) {
+        if (c->parsed_cmd == fastget_cmds[k]) {
             kind = k;
             break;
         }
@@ -872,7 +873,7 @@ void fastGetAggregateStats(void) {
             seen_hits[i] = h;
         }
         for (int k = 0; k < FASTGET_KINDS; k++) {
-            struct serverCommand *cmd = fastGetKindCmd(k);
+            struct serverCommand *cmd = fastget_cmds[k];
             long long calls = fastget_thread_stats[i].calls[k];
             long long calls_delta = 0;
             if (calls > seen_calls[i][k]) {

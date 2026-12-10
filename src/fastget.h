@@ -77,6 +77,8 @@ uint64_t fastGetStatsSum(size_t field_offset);
 #define FASTGET_STAT_SUM(field) fastGetStatsSum(offsetof(fastGetStats, field))
 #endif
 
+void fastGetInitCommands(void);
+
 /* ACL/AUTH gate for speculation (main-thread writers; workers read the
  * per-client spec_acl_ok byte inside fastGetSpeculateBatch). */
 void fastGetRecomputeSpecAclOk(struct client *c);

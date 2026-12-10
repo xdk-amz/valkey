@@ -3335,6 +3335,10 @@ void initServer(void) {
         openlog(server.syslog_ident, LOG_PID | LOG_NDELAY | LOG_NOWAIT, server.syslog_facility);
     }
 
+    /* Startup renames are final. Publish only static built-ins to the read and apply threads. */
+    fastGetInitCommands();
+    replApplyInitCommands();
+
     /* Initialization after setting defaults from the config system. */
     resolveKeyspaceShardBits();
     server.aof_state = server.aof_enabled ? AOF_ON : AOF_OFF;
@@ -4035,6 +4039,12 @@ struct serverCommand *lookupCommandByCStringLogic(hashtable *commands, const cha
 
 struct serverCommand *lookupCommandByCString(const char *s) {
     return lookupCommandByCStringLogic(server.commands, s);
+}
+
+/* A special path can use a built-in only while its normal spelling runs that implementation. */
+struct serverCommand *lookupBuiltinCommand(const char *name, serverCommandProc *proc) {
+    struct serverCommand *cmd = lookupCommandByCString(name);
+    return cmd && cmd->proc == proc ? cmd : NULL;
 }
 
 /* Lookup the command in the current table, if not found also check in

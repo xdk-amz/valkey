@@ -246,3 +246,113 @@ start_server {tags {"repl external:skip"} overrides {io-threads 4 io-threads-fas
         }
     }
 }
+
+foreach binding {ordinary reassigned disabled} {
+    switch $binding {
+        ordinary { set renames {} }
+        reassigned { set renames {rename-command {SET putvalue} rename-command {SADD SET}} }
+        disabled { set renames {rename-command {SET ""}} }
+    }
+    start_server [list tags {repl external:skip} config_lines $renames] {
+        # A segment below the planned-lane threshold can only increment the counter via deferred SET.
+        start_server [list config_lines $renames overrides {
+            io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 2147483647
+        }] {
+            test "Deferred replica SET with binding $binding" {
+                set primary [srv -1 client]
+                set replica [srv 0 client]
+                $replica config set notify-keyspace-events ""
+                $replica replicaof [srv -1 host] [srv -1 port]
+                wait_for_sync $replica
+                set before [parallel_applied $replica]
+                switch $binding {
+                    ordinary {
+                        set expiry [expr {[clock milliseconds] + 600000}]
+                        assert_equal OK [$primary set first a]
+                        assert_equal OK [$primary set second b pxat $expiry]
+                        assert_in_sync $primary $replica
+                        assert_equal {a b} [$replica mget first second]
+                        assert_equal $expiry [$replica pexpiretime second]
+                        assert_equal [expr {$before + 2}] [parallel_applied $replica]
+                    }
+                    reassigned {
+                        assert_equal OK [$primary putvalue first a]
+                        assert_equal 1 [$primary set members a]
+                        assert_equal 1 [$primary set members b]
+                        assert_in_sync $primary $replica
+                        assert_equal a [$replica get first]
+                        assert_equal {a b} [lsort [$replica smembers members]]
+                        assert_equal $before [parallel_applied $replica]
+                    }
+                    disabled {
+                        assert_error {ERR unknown command *} {$primary set first a}
+                        assert_error {ERR unknown command *} {$replica set first a}
+                        assert_equal 1 [$primary sadd members a]
+                        assert_in_sync $primary $replica
+                        assert_equal {a} [$replica smembers members]
+                        assert_equal $before [parallel_applied $replica]
+                    }
+                }
+            }
+        }
+    }
+}
+
+set control_renames {rename-command {DISCARD cancel-transaction} rename-command {LPUSH DISCARD}}
+start_server [list tags {repl external:skip} config_lines $control_renames] {
+    start_server [list config_lines $control_renames overrides {
+        io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 1
+    }] {
+        test {Replica planning tracks transactions by the parsed barrier's implementation} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica config set notify-keyspace-events ""
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+
+            set before [parallel_applied $replica]
+            assert_equal OK [$primary multi]
+            assert_equal QUEUED [$primary discard items head]
+            for {set i 0} {$i < 1024} {incr i} {
+                assert_equal QUEUED [$primary rpush items $i]
+            }
+            set replies [$primary exec]
+            assert_equal 1025 [llength $replies]
+            assert_equal 1025 [lindex $replies end]
+            assert_in_sync $primary $replica
+            assert_equal {head 0 1} [$replica lrange items 0 2]
+            assert_equal $before [parallel_applied $replica]
+
+            # Outside MULTI an ordinary write still runs on the planned lanes.
+            assert_equal 1026 [$primary rpush items tail]
+            assert_in_sync $primary $replica
+            assert_equal tail [$replica lindex items -1]
+            assert_equal [expr {$before + 1}] [parallel_applied $replica]
+        }
+    }
+}
+
+source tests/support/replication-fragments.tcl
+
+start_server {tags {repl external:skip}
+    overrides {io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 1}
+    config_lines {rename-command {MULTI begin-transaction} rename-command {DISCARD ""}}} {
+    test {Replica planning recognizes a renamed transaction opener and a disabled control} {
+        set replica [srv 0 client]
+        $replica select 0
+        $replica config set notify-keyspace-events ""
+        assert_error {ERR unknown command *} {$replica discard}
+        test_defer [list $replica replicaof no one]
+        set upstream [attach_to_replica $replica]
+        set offset [status $replica slave_repl_offset]
+        set before [parallel_applied $replica]
+
+        # Control the stream spellings. A real primary synthesizes the literal MULTI wrapper.
+        set bytes [format_command BeGiN-TrAnSaCtIoN]
+        append bytes [format_command RPUSH list first] [format_command RPUSH list second]
+        append bytes [format_command EXEC] [format_command RPUSH list last]
+        send_replication_fragment $replica $upstream $bytes offset [expr {$offset + [string length $bytes]}] transaction
+        assert_equal {first second last} [$replica lrange list 0 -1]
+        assert_equal [expr {$before + 1}] [parallel_applied $replica]
+    }
+}

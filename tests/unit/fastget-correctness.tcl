@@ -542,3 +542,35 @@ start_server {tags {"fastget-correctness"} overrides {io-threads 4 save {} forkl
         assert_equal 15 [r object freq fln:main]
     }
 }
+
+start_server {tags {fastget-correctness external:skip tls:skip}
+    overrides {io-threads 4 io-threads-speculate-reads yes}
+    config_lines {rename-command {HGET readfield} rename-command {HSTRLEN HGET}
+                  rename-command {SISMEMBER ""}}} {
+    test {Speculative reads use the built-in bound to each spelling} {
+        r select 0
+        r set warm value
+        r hset hash field abc
+        foreach {cmd expected} {
+            {hget hash field} 3
+            {readfield hash field} abc
+            {sismember set member} unknown
+        } {
+            set rd [fastget_client]
+            ensure_engaged r $rd warm
+            set before [fastget_speculated r]
+            $rd get warm
+            assert_equal value [$rd read]
+            assert_equal [expr {$before + 1}] [fastget_speculated r]
+
+            $rd {*}$cmd
+            if {$expected eq "unknown"} {
+                assert_error {ERR unknown command *} {$rd read}
+            } else {
+                assert_equal $expected [$rd read]
+            }
+            assert_equal [expr {$before + 1}] [fastget_speculated r]
+            $rd close
+        }
+    }
+}
