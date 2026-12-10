@@ -674,6 +674,8 @@ start_server {tags {"io-threads-lifecycle external:skip tls:skip"}} {
 }
 
 start_server {tags {"io-threads-lifecycle external:skip tls:skip logreqres:skip"} overrides {io-threads 1 io-threads-always-active yes}} {
+    # The raw clients write db 0; the control client reads it there.
+    r select 0
     # Runs longer than a batch: one client's run is handed over in as few batches as fit it, so a
     # thread-count change must still find every entry and reply in order.
     proc lc_pipeline_runs {clients step n} {
