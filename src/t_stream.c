@@ -1679,14 +1679,21 @@ static void streamPropagateAckIDs(client *c, robj *key, robj *groupname, streamI
 }
 
 /* streamReplyWithRange() formats the entries it emits into this stack buffer
- * and hands it to the client with one addReplyProto() call when it is full and
- * before returning, instead of one reply append per array header and bulk
- * string. Every append pays the reply routing (prepareClientToWrite(), the
- * buffer or list choice, the copy avoidance checks), which for small entries
- * costs more than the bytes themselves. The protocol written is exactly what
- * addReplyArrayLen() and addReplyBulkCBuffer() write. Bulks longer than
- * STREAM_REPLY_INLINE_MAX bypass the buffer so large values are not copied
- * twice. */
+ * and hands it to the client with one addReplyProto() call, instead of one
+ * reply append per array header and bulk string. Every append pays the reply
+ * routing (prepareClientToWrite(), the buffer or list choice, the copy
+ * avoidance checks), which for small entries costs more than the bytes
+ * themselves. The protocol written is exactly what addReplyArrayLen() and
+ * addReplyBulkCBuffer() write.
+ *
+ * The buffer only takes what the client's current reply block (or static
+ * buffer) holds without allocating, so a flush never allocates and never
+ * reaches an output buffer limit check. An item that would not fit there, a
+ * bulk longer than STREAM_REPLY_INLINE_MAX, and every item for a client whose
+ * replies go elsewhere (deferred reply buffer, deferred push, replica) or into
+ * encoded blocks go out through addReplyArrayLen() or addReplyBulkCBuffer() as
+ * before. So allocations, limit checks, closes and reply byte counters see the
+ * same appends in the same order as without the buffer. */
 #define STREAM_REPLY_BUF_SIZE 4096
 #define STREAM_REPLY_INLINE_MAX 1024
 /* '$' or '*', up to 20 digits, CRLF. The digits are written with a trailing
@@ -1694,20 +1701,41 @@ static void streamPropagateAckIDs(client *c, robj *key, robj *groupname, streamI
 #define STREAM_REPLY_HDR_MAX (1 + LONG_STR_SIZE + 2)
 
 typedef struct streamReplyBuf {
-    size_t used;
+    size_t used; /* Bytes in buf, not yet handed to the client. */
+    size_t room; /* Bytes the client takes without allocating, buf included. */
     char buf[STREAM_REPLY_BUF_SIZE];
 } streamReplyBuf;
 
-static void streamReplyBufFlush(client *c, streamReplyBuf *rb) {
-    if (rb->used == 0) return;
-    addReplyProto(c, rb->buf, rb->used);
-    rb->used = 0;
+/* Bytes the client's reply storage takes before its next append allocates,
+ * or 0 when every append must go through the ordinary reply calls. */
+static size_t streamReplyClientRoom(client *c) {
+    if (c->flag.close_asap || c->flag.close_after_reply || c->flag.pushing || isDeferredReplyEnabled(c) ||
+        getClientType(c) == CLIENT_TYPE_REPLICA)
+        return 0;
+    if (listLength(c->reply) == 0) {
+        if (server.debug_client_enforce_reply_list || c->bufpos == 0 || c->flag.buf_encoded) return 0;
+        return c->buf_usable_size - c->bufpos;
+    }
+    clientReplyBlock *tail = listNodeValue(listLast(c->reply));
+    /* A NULL tail is an addReplyDeferredLen() placeholder. */
+    if (!tail || tail->flag.buf_encoded) return 0;
+    return tail->size - tail->used;
 }
 
-/* Returns where 'len' more bytes can be written, flushing first if they do
- * not fit. 'len' is never more than STREAM_REPLY_BUF_SIZE. */
+static void streamReplyBufFlush(client *c, streamReplyBuf *rb) {
+    if (rb->used) {
+        addReplyProto(c, rb->buf, rb->used);
+        rb->used = 0;
+    }
+    rb->room = streamReplyClientRoom(c);
+}
+
+/* Returns where 'len' more bytes can be written, flushing first if the stack
+ * buffer is full, or NULL if the client cannot take them without allocating.
+ * 'len' is never more than STREAM_REPLY_BUF_SIZE. */
 static inline char *streamReplyBufReserve(client *c, streamReplyBuf *rb, size_t len) {
     if (rb->used + len > sizeof(rb->buf)) streamReplyBufFlush(c, rb);
+    if (rb->used + len > rb->room) return NULL;
     return rb->buf + rb->used;
 }
 
@@ -1723,17 +1751,24 @@ static inline size_t streamReplyWriteLen(char *dst, char prefix, unsigned long l
 /* Same bytes as addReplyArrayLen(c, len). */
 static void streamReplyBufAddArrayLen(client *c, streamReplyBuf *rb, unsigned long long len) {
     char *dst = streamReplyBufReserve(c, rb, STREAM_REPLY_HDR_MAX);
+    if (!dst) {
+        streamReplyBufFlush(c, rb);
+        addReplyArrayLen(c, len);
+        rb->room = streamReplyClientRoom(c);
+        return;
+    }
     rb->used += streamReplyWriteLen(dst, '*', len);
 }
 
 /* Same bytes as addReplyBulkCBuffer(c, p, len). */
 static void streamReplyBufAddBulk(client *c, streamReplyBuf *rb, const void *p, size_t len) {
-    if (len > STREAM_REPLY_INLINE_MAX) {
+    char *dst = len > STREAM_REPLY_INLINE_MAX ? NULL : streamReplyBufReserve(c, rb, STREAM_REPLY_HDR_MAX + len + 2);
+    if (!dst) {
         streamReplyBufFlush(c, rb);
         addReplyBulkCBuffer(c, p, len);
+        rb->room = streamReplyClientRoom(c);
         return;
     }
-    char *dst = streamReplyBufReserve(c, rb, STREAM_REPLY_HDR_MAX + len + 2);
     size_t n = streamReplyWriteLen(dst, '$', len);
     memcpy(dst + n, p, len);
     n += len;
@@ -1824,9 +1859,10 @@ size_t streamReplyWithRange(client *c,
 
     char replyid[STREAM_ID_STR_LEN];
     streamReplyBuf rb;
-    rb.used = 0;
 
     if (!(flags & STREAM_RWR_RAWENTRIES)) arraylen_ptr = addReplyDeferredLen(c);
+    rb.used = 0;
+    rb.room = streamReplyClientRoom(c);
     streamIteratorStart(&si, s, start, end, rev);
     while (streamIteratorGetID(&si, &id, &numfields)) {
         /* Update the group last_id if needed. */

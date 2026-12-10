@@ -2166,10 +2166,21 @@ proc stream_test_value {len {seed 0}} {
 # Sends a command on deferring client rd and asserts the reply is exactly 'expected',
 # then that nothing else follows it.
 proc stream_assert_raw_reply {rd expected args} {
+    # An ECHO as long as the expected reply follows the command, so a short
+    # reply fails the first comparison instead of blocking the read, and a
+    # surplus fails the second.
+    set pad [string repeat . [string length $expected]]
     $rd {*}$args
+    $rd echo $pad
     assert_equal $expected [$rd rawread [string length $expected]]
-    $rd ping
-    assert_equal "+PONG\r\n" [$rd rawread 7]
+    set echo "\$[string length $pad]\r\n$pad\r\n"
+    assert_equal $echo [$rd rawread [string length $echo]]
+}
+
+# The protocol the server speaks on deferring client rd.
+proc stream_client_proto {rd} {
+    $rd hello
+    return [dict get [$rd read] proto]
 }
 
 start_server {tags {"stream"}} {
@@ -2241,43 +2252,57 @@ start_server {tags {"stream"}} {
     }
 
     test {XREADGROUP new entries and history replies are exact RESP} {
-        r del rawgroup
-        set entries {}
-        set j 1
-        foreach len {5 1000 1024 1025 3000 0} {
-            set fields [list k$j [stream_test_value $len $j] n $j]
-            r xadd rawgroup $j-0 {*}$fields
-            lappend entries [list $j-0 $fields]
-            incr j
-        }
-        r xgroup create rawgroup g 0
         set rd [valkey_deferring_client]
-        # New entries: RESP2 array of {name entries}.
-        stream_assert_raw_reply $rd "*1\r\n*2\r\n[stream_resp_bulk rawgroup][stream_resp_entries $entries]" \
-            xreadgroup group g alice streams rawgroup >
-        # History from the consumer PEL, one entry per call, with a deleted entry between.
-        r xdel rawgroup 3-0
-        set hist [stream_resp_entries [lrange $entries 0 1] 0]
-        append hist "*2\r\n[stream_resp_bulk 3-0]*-1\r\n"
-        append hist [stream_resp_entries [lrange $entries 3 end] 0]
-        stream_assert_raw_reply $rd "*1\r\n*2\r\n[stream_resp_bulk rawgroup]*6\r\n$hist" \
-            xreadgroup group g alice streams rawgroup 0
-        # RESP3: map of name to entries, null for the deleted entry.
-        $rd hello 3
-        $rd read
-        set hist3 [stream_resp_entries [lrange $entries 0 1] 0]
-        append hist3 "*2\r\n[stream_resp_bulk 3-0]_\r\n"
-        append hist3 [stream_resp_entries [lrange $entries 3 end] 0]
-        stream_assert_raw_reply $rd "%1\r\n[stream_resp_bulk rawgroup]*6\r\n$hist3" \
-            xreadgroup group g alice streams rawgroup 0
-        # XREAD on the same stream, RESP3.
-        set live [concat [lrange $entries 0 1] [lrange $entries 3 end]]
-        stream_assert_raw_reply $rd "%1\r\n[stream_resp_bulk rawgroup][stream_resp_entries $live]" \
-            xread streams rawgroup 0
+        set seen {}
+        foreach req {2 3} {
+            # Under --force-resp3 the client turns HELLO 2 into HELLO 3, so the
+            # framing follows the protocol the server reports.
+            $rd hello $req
+            $rd read
+            set proto [stream_client_proto $rd]
+            lappend seen $proto
+            if {$proto == 2} {
+                set outer "*1\r\n*2\r\n"
+                set null "*-1\r\n"
+            } else {
+                set outer "%1\r\n"
+                set null "_\r\n"
+            }
+            set name [stream_resp_bulk rawgroup]
+            r del rawgroup
+            set entries {}
+            set j 1
+            foreach len {5 1000 1024 1025 3000 0} {
+                set fields [list k$j [stream_test_value $len $j] n $j]
+                r xadd rawgroup $j-0 {*}$fields
+                lappend entries [list $j-0 $fields]
+                incr j
+            }
+            r xgroup create rawgroup g 0
+            # New entries.
+            stream_assert_raw_reply $rd "$outer$name[stream_resp_entries $entries]" \
+                xreadgroup group g alice streams rawgroup >
+            # History from the consumer PEL, one entry per call, with a deleted entry between.
+            r xdel rawgroup 3-0
+            set hist [stream_resp_entries [lrange $entries 0 1] 0]
+            append hist "*2\r\n[stream_resp_bulk 3-0]$null"
+            append hist [stream_resp_entries [lrange $entries 3 end] 0]
+            stream_assert_raw_reply $rd "$outer$name*6\r\n$hist" \
+                xreadgroup group g alice streams rawgroup 0
+            # XREAD on the same stream.
+            set live [concat [lrange $entries 0 1] [lrange $entries 3 end]]
+            stream_assert_raw_reply $rd "$outer$name[stream_resp_entries $live]" \
+                xread streams rawgroup 0
+            # The PEL still holds every delivered entry, deliveries counted.
+            assert_equal 6 [lindex [r xpending rawgroup g] 0]
+            assert_equal 2 [lindex [r xpending rawgroup g - + 10 alice] 0 3]
+        }
         $rd close
-        # The PEL still holds every delivered entry, deliveries counted.
-        assert_equal 6 [lindex [r xpending rawgroup g] 0]
-        assert_equal 3 [lindex [r xpending rawgroup g - + 10 alice] 0 3]
+        if {$::force_resp3} {
+            assert_equal {3 3} $seen
+        } else {
+            assert_equal {2 3} $seen
+        }
     }
 
     test {XRANGE replies keep their order inside MULTI} {
@@ -2313,18 +2338,174 @@ start_server {tags {"stream"}} {
         $rd close
     }
 
+    test {XRANGE under CLIENT REPLY OFF sends nothing until ON} {
+        r del offstream
+        set entries {}
+        # Small and bypassed (over 1 KB) values, several reply buffers long.
+        for {set j 1} {$j <= 60} {incr j} {
+            set fields [list f [stream_test_value [expr {$j % 7 == 0 ? 2000 : 300}] $j]]
+            r xadd offstream $j-0 {*}$fields
+            lappend entries [list $j-0 $fields]
+        }
+        set rd [valkey_deferring_client]
+        $rd client reply off
+        $rd xrange offstream - +
+        $rd xrevrange offstream + -
+        $rd xrange offstream 5 9
+        $rd client reply on
+        assert_equal "+OK\r\n" [$rd rawread 5]
+        stream_assert_raw_reply $rd [stream_resp_entries [lrange $entries 9 19]] xrange offstream 10 20
+        # SKIP still silences only the next command.
+        $rd client reply skip
+        $rd xrange offstream - +
+        stream_assert_raw_reply $rd [stream_resp_entries [lrange $entries 0 1]] xrange offstream - + COUNT 2
+        $rd close
+    }
+
     test {XRANGE past the client output buffer hard limit closes the client} {
         r del obufstream
         for {set j 1} {$j <= 200} {incr j} {
             r xadd obufstream $j-0 f [stream_test_value 500 $j]
         }
+        # The control connection restores the inherited limit however the test
+        # ends, and keeps the low limit only while the reader runs.
+        test_config_set r client-output-buffer-limit [lindex [r config get client-output-buffer-limit] 1]
+        set rr [valkey_client]
+        $rr client setname xrangeobuf
         r config set client-output-buffer-limit {normal 20000 0 0}
-        r client setname xrangeobuf
-        catch {r xrange obufstream - +} e
-        assert_match "*I/O error*" $e
-        reconnect
-        assert_no_match "*name=xrangeobuf*" [r client list]
+        catch {$rr xrange obufstream - +} e
         r config set client-output-buffer-limit {normal 0 0 0}
-        assert_equal 200 [llength [r xrange obufstream - +]]
+        assert_match "*I/O error*" $e
+        catch {$rr close}
+        wait_for_condition 50 20 {
+            ![string match "*name=xrangeobuf*" [r client list]]
+        } else {
+            fail "limited XRANGE reader still connected"
+        }
+        set rr [valkey_client]
+        assert_equal 200 [llength [$rr xrange obufstream - +]]
+        $rr close
+    }
+}
+
+# The reply size COMMANDLOG large-reply recorded for the newest XRANGE.
+proc stream_logged_xrange_size {client} {
+    foreach e [$client commandlog get -1 large-reply] {
+        if {[string tolower [lindex $e 3 0]] eq "xrange"} {return [lindex $e 2]}
+    }
+    return {}
+}
+
+# Ends of the reply calls (one array header, or one whole bulk) made for
+# 'entries', from the end of the outer array header, each as {end kind}, kind
+# "value" for the bulk of a field's value and "other" for the rest.
+proc stream_reply_call_ends {entries} {
+    set ends {}
+    set pos 0
+    foreach e $entries {
+        lassign $e id fields
+        set calls [list [list "*2\r\n" other] [list [stream_resp_bulk $id] other] [list "*[llength $fields]\r\n" other]]
+        foreach {f v} $fields {
+            lappend calls [list [stream_resp_bulk $f] other] [list [stream_resp_bulk $v] value]
+        }
+        foreach call $calls {
+            incr pos [string length [lindex $call 0]]
+            lappend ends [list $pos [lindex $call 1]]
+        }
+    }
+    return $ends
+}
+
+start_server {tags {"stream"}} {
+    test {XRANGE closed by the output buffer limit records the bytes added before the close} {
+        test_config_set r commandlog-reply-larger-than 0
+        test_config_set r commandlog-large-reply-max-len 128
+        test_config_set r client-output-buffer-limit [lindex [r config get client-output-buffer-limit] 1]
+        # Reference: the first reply block a range allocates is past this hard
+        # limit, so only that first append and the outer length are counted.
+        foreach {key value} [list closesmall [stream_test_value 500] closebig [stream_test_value 3000]] {
+            r del $key
+            r xadd $key 1-0 f $value
+            r xadd $key 2-0 f $value
+            set full [string length [stream_resp_entries [list [list 1-0 [list f $value]] [list 2-0 [list f $value]]]]]
+            foreach {limit size} [list {normal 10000 0 0} 8 {normal 0 0 0} $full] {
+                set rr [valkey_client]
+                r commandlog reset large-reply
+                r config set client-output-buffer-limit $limit
+                catch {$rr xrange $key - +} res
+                r config set client-output-buffer-limit {normal 0 0 0}
+                catch {$rr close}
+                assert_equal $size [stream_logged_xrange_size r]
+                if {$size == 8} {
+                    assert_match "*I/O error*" $res
+                } else {
+                    assert_equal 2 [llength $res]
+                }
+            }
+        }
+    }
+
+    test {XRANGE closed mid-reply records the bytes up to the reply call that hit the limit} {
+        test_config_set r commandlog-reply-larger-than 0
+        test_config_set r commandlog-large-reply-max-len 128
+        test_config_set r client-output-buffer-limit [lindex [r config get client-output-buffer-limit] 1]
+        # One reply block fits under this limit and two do not, so the close
+        # comes from the reply call whose bytes allocate the second block, and
+        # the recorded size ends where that call ended: a bulk is counted whole
+        # once it starts. Values are most of each entry and three alignments of
+        # the entries are tried, so at least two of the three closes come from
+        # a value's bulk.
+        set value_ends 0
+        foreach shift {0 347 694} {
+            set key "closemid$shift"
+            r del $key
+            set entries {}
+            for {set j 1} {$j <= 60} {incr j} {
+                if {$j == 1 && $shift} {
+                    set fields [list pad [stream_test_value $shift] f [stream_test_value 990 $j]]
+                } else {
+                    set fields [list f [stream_test_value 990 $j]]
+                }
+                r xadd $key $j-0 {*}$fields
+                lappend entries [list $j-0 $fields]
+            }
+            set rr [valkey_client]
+            r commandlog reset large-reply
+            r config set client-output-buffer-limit {normal 30000 0 0}
+            catch {$rr xrange $key - +} res
+            r config set client-output-buffer-limit {normal 0 0 0}
+            catch {$rr close}
+            assert_match "*I/O error*" $res
+            set size [stream_logged_xrange_size r]
+            set counted [expr {$size - [string length "*60\r\n"]}]
+            set kind {}
+            foreach call [stream_reply_call_ends $entries] {
+                if {[lindex $call 0] == $counted} {set kind [lindex $call 1]}
+            }
+            if {$kind eq {}} {fail "recorded size $size does not end at a reply call"}
+            assert_morethan $counted 16384
+            if {$kind eq "value"} {incr value_ends}
+        }
+        assert_morethan_equal $value_ends 2
+    }
+}
+
+start_cluster 1 0 {tags {external:skip cluster stream}} {
+    test {Slot network-bytes-out of a closed XRANGE counts the bytes added before the close} {
+        set key "{slotstream}s"
+        set slot [R 0 cluster keyslot $key]
+        set value [stream_test_value 500]
+        R 0 xadd $key 1-0 f $value
+        set full [string length [stream_resp_entries [list [list 1-0 [list f $value]]]]]
+        foreach {limit expected} [list {normal 10000 0 0} 8 {normal 0 0 0} $full] {
+            R 0 config set client-output-buffer-limit $limit
+            set before [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
+            set rr [valkey [srv 0 host] [srv 0 port] 0 $::tls]
+            catch {$rr xrange $key - +}
+            catch {$rr close}
+            R 0 config set client-output-buffer-limit {normal 0 0 0}
+            set after [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
+            assert_equal $expected [expr {$after - $before}]
+        }
     }
 }

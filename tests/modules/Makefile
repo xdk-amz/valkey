@@ -95,6 +95,7 @@ TEST_MODULES = \
     helloscripting.so \
     unsupported_features.so \
     deferred_reply.so \
+    deferred_stream_reply.so \
     pausetest.so
 
 .PHONY: all
