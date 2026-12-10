@@ -10,10 +10,10 @@ static ValkeyModuleType *type;
 static int expirations_set;
 
 /* Each value names the companion key that should expire when the value is unlinked. */
-static void expireCompanion(ValkeyModuleKeyOptCtx *opt, void *value) {
+static void expireCompanion(ValkeyModuleKeyOptCtx *opt, const void *value) {
     ValkeyModuleCtx *ctx = ValkeyModule_GetThreadSafeContext(NULL);
     ValkeyModule_SelectDb(ctx, ValkeyModule_GetDbIdFromOptCtx(opt));
-    ValkeyModuleKey *companion = ValkeyModule_OpenKey(ctx, value, VALKEYMODULE_WRITE);
+    ValkeyModuleKey *companion = ValkeyModule_OpenKey(ctx, (ValkeyModuleString *)value, VALKEYMODULE_WRITE);
     if (ValkeyModule_SetExpire(companion, 60000) == VALKEYMODULE_OK) expirations_set++;
     ValkeyModule_CloseKey(companion);
     ValkeyModule_FreeThreadSafeContext(ctx);
