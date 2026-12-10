@@ -583,13 +583,16 @@ static const char *fp_lane_commands[] = {
  * common refcount. Created by main with the lane commands. */
 static robj *fp_part_name_mget = NULL, *fp_part_name_mset = NULL;
 
-/* Main: mark the lane commands, once (command renames apply first, so a renamed one stays off). */
+/* Main: mark the lane commands, once (command renames apply first, so a renamed one stays off). A
+ * rename can also bind another built-in to a lane name, so the active entry must run that name's own
+ * implementation. */
 static void fpMarkLaneCommands(void) {
     static int done = 0;
     if (done) return;
     for (int i = 0; fp_lane_commands[i]; i++) {
         struct serverCommand *cmd = lookupCommandByCString(fp_lane_commands[i]);
-        if (cmd) cmd->write_lane = 1;
+        struct serverCommand *orig = lookupCommandByCStringLogic(server.orig_commands, fp_lane_commands[i]);
+        if (cmd && orig && cmd->proc == orig->proc) cmd->write_lane = 1;
     }
     fp_part_name_mget = makeObjectShared(createStringObject("MGET", 4));
     fp_part_name_mset = makeObjectShared(createStringObject("MSET", 4));
@@ -1381,40 +1384,95 @@ static void fpSplitAssemble(cmdBatch *b, cmdEntry *e) {
     }
 }
 
-/* Deliver the entries [from, to) of a batch. from and to must each fall on a client-run boundary,
- * so a run is never split across two calls. Consecutive entries for one client share a writev.
- * Shared by the STREAM phase (runs as main finishes them, to = b->executed) and the REPLY phase
- * (the remaining runs at once, from = b->delivered, to = b->count). */
-static void fpDeliverRange(fpThread *t, cmdBatch *b, int from, int to) {
+/* One client's replies gathered for a single writev, possibly from consecutive batches: a client's
+ * run of one read can cross batch boundaries, which only bound execution and the reply arena. Each
+ * range of entries the replies came from is finished (counted, requeued, released) after the send,
+ * in order, as a batch-at-a-time delivery would finish it. */
+#define FP_GATHER_RANGES 16
+
+typedef struct fpGatherRange {
+    cmdBatch *b;
+    int from, to, requeued;
+} fpGatherRange;
+
+typedef struct fpGather {
+    client *c;
+    int n, nr;
     struct iovec iov[IO_BATCH_MAX];
+    fpGatherRange r[FP_GATHER_RANGES];
+} fpGather;
+
+static void fpGatherFlush(fpThread *t, fpGather *g) {
+    client *c = g->c;
+    if (!c) return;
+    if (g->n) fpSend(t, c, g->iov, g->n);
+    for (int k = 0; k < g->nr; k++) {
+        fpGatherRange *r = &g->r[k];
+        cmdEntry *e = r->b->e;
+        int i = r->from, j = r->to, requeued = r->requeued;
+        c->commands_processed += (j - i) - requeued;
+        if (j - i > requeued) c->lastcmd = e[j - requeued - 1].cmd; /* CLIENT LIST cmd= */
+        if (requeued) fpRequeue(t, c, &e[j - requeued], requeued); /* main stops executing a client at its first held entry */
+        /* Last touch of the client: a read phase that delivers deferred replies lets another thread
+         * claim the client once this reaches 0 (fastpathStagedEvent). Later ranges still hold it. */
+        __atomic_sub_fetch(&c->fp_inflight, (uint32_t)(j - i), __ATOMIC_RELEASE);
+        fpFreeEntries(&e[i], j - i);
+    }
+    g->c = NULL;
+    g->n = g->nr = 0;
+}
+
+static void fpGatherPush(fpGather *g, cmdBatch *b, int from, int to, int requeued) {
+    if (to > from) g->r[g->nr++] = (fpGatherRange){.b = b, .from = from, .to = to, .requeued = requeued};
+}
+
+/* Gather the entries [from, to) of a batch; a run of another client sends what was gathered first.
+ * Replies stay referenced from the batches until the flush, so the caller keeps them unrecycled. A
+ * run with held entries is sent and finished at once, before anything later of its client. */
+static void fpGatherBatch(fpThread *t, fpGather *g, cmdBatch *b, int from, int to) {
     int i = from;
     while (i < to) {
         client *c = b->e[i].c;
-        int n = 0;
+        if (g->c != c || g->nr == FP_GATHER_RANGES) fpGatherFlush(t, g);
+        g->c = c;
         int j = i;
         int requeued = 0;
         while (j < to && b->e[j].c == c) {
             cmdEntry *e = &b->e[j];
+            if (g->n == IO_BATCH_MAX) { /* a full writev: send it and go on with the same client */
+                fpGatherPush(g, b, i, j, requeued);
+                fpGatherFlush(t, g);
+                g->c = c;
+                i = j;
+                requeued = 0;
+            }
             if (e->split) fpSplitAssemble(b, e);
             if (e->requeued) {
                 requeued++;
             } else if (e->reply_big) {
-                iov[n].iov_base = e->reply_big, iov[n].iov_len = e->reply_big_len, n++;
+                g->iov[g->n].iov_base = e->reply_big, g->iov[g->n].iov_len = e->reply_big_len, g->n++;
             } else if (e->reply_len) {
-                iov[n].iov_base = (e->reply_base ? e->reply_base : b->arena) + e->reply_off, iov[n].iov_len = e->reply_len, n++;
+                g->iov[g->n].iov_base = (e->reply_base ? e->reply_base : b->arena) + e->reply_off;
+                g->iov[g->n].iov_len = e->reply_len, g->n++;
             }
             j++;
         }
-        if (n) fpSend(t, c, iov, n);
-        c->commands_processed += (j - i) - requeued;
-        if (j - i > requeued) c->lastcmd = b->e[j - requeued - 1].cmd; /* CLIENT LIST cmd= */
-        if (requeued) fpRequeue(t, c, &b->e[j - requeued], requeued); /* main stops executing a client at its first held entry */
-        /* Last touch of the client: a read phase that delivers deferred replies lets another thread
-         * claim the client once this reaches 0 (fastpathStagedEvent). */
-        __atomic_sub_fetch(&c->fp_inflight, (uint32_t)(j - i), __ATOMIC_RELEASE);
-        fpFreeEntries(&b->e[i], j - i);
+        fpGatherPush(g, b, i, j, requeued);
+        if (requeued) fpGatherFlush(t, g);
         i = j;
     }
+}
+
+/* Deliver the entries [from, to) of a batch. from and to must each fall on a client-run boundary,
+ * so a run is never split across two calls. Consecutive entries for one client share a writev.
+ * Used by the STREAM phase (runs as main finishes them, to = b->executed); the REPLY phase gathers
+ * a client's run across its batches instead (fastpathStagedReplyPhase). */
+static void fpDeliverRange(fpThread *t, cmdBatch *b, int from, int to) {
+    fpGather g;
+    g.c = NULL;
+    g.n = g.nr = 0;
+    fpGatherBatch(t, &g, b, from, to);
+    fpGatherFlush(t, &g);
 }
 
 static client *fpExecutor(int tid) {
@@ -3357,11 +3415,16 @@ void fastpathStagedReplyPhase(int tid) {
     fpThread *t = &fp_threads[tid];
     int d = fpDepth();
     fp_cur_tid = tid;
+    /* A client's run that crosses into the next batch goes out with one writev (fpGatherBatch). */
+    fpGather g;
+    g.c = NULL;
+    g.n = g.nr = 0;
     for (int i = t->sb_streamed[d]; i < t->sbn[d]; i++) {
         cmdBatch *b = t->sb[d][i];
-        if (b->delivered < b->count) fpDeliverRange(t, b, b->delivered, b->count);
-        fpRecycleBatch(t, b);
+        if (b->delivered < b->count) fpGatherBatch(t, &g, b, b->delivered, b->count);
     }
+    fpGatherFlush(t, &g);
+    for (int i = t->sb_streamed[d]; i < t->sbn[d]; i++) fpRecycleBatch(t, t->sb[d][i]);
     for (int i = 0; i < t->sb_streamed[d]; i++) fpRecycleBatch(t, t->sb[d][i]); /* fully delivered in STREAM */
     t->sbn[d] = 0;
     t->sb_streamed[d] = 0;
