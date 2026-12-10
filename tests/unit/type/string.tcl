@@ -9,66 +9,80 @@ start_server {tags {"string"}} {
         r get x
     } {}
 
+    # One measurement of the reply buffer boundary test, on a client of its own: inside EXEC, a filler bulk then
+    # the binary target bulk, sized so the target's reply ends 'short' bytes past the end of the reply buffer,
+    # then CLIENT INFO. Returns {filler target rbs info}. The client is closed when the test ends.
+    proc string_boundary_attempt {short target} {
+        set rd [valkey [srv 0 host] [srv 0 port] 1 $::tls]
+        test_defer [list $rd close]
+        if {!$::singledb} {
+            $rd select 9
+            assert_equal OK [$rd read]
+        }
+        $rd client id
+        set id [$rd read]
+        # A reply of over half the buffer: the cron shrinks a buffer only while its recent peak is under half
+        # its size, so the buffer keeps its size through the measurement without changing the server's
+        # resizing settings.
+        $rd get "{boundary}warmup"
+        assert_equal 12000 [string length [$rd read]]
+        $rd multi
+        assert_equal OK [$rd read]
+        $rd get "{boundary}filler"
+        assert_equal QUEUED [$rd read]
+        $rd get "{boundary}target"
+        assert_equal QUEUED [$rd read]
+        $rd client info
+        assert_equal QUEUED [$rd read]
+        # Every reply so far has been read, so EXEC's reply starts in an empty buffer. CLIENT LIST waits out a
+        # write of those replies still with an IO thread, and gives the buffer size.
+        assert {[regexp {rbs=(\d+)} [r client list id $id] -> rbs]}
+
+        # EXEC's reply up to CLIENT INFO: the array length "*3\r\n", the filler bulk and the target bulk.
+        set target_frame [expr {6 + [string length $target] + 2}]
+        set filler_frame [expr {$rbs + $short - 4 - $target_frame}]
+        set flen -1
+        for {set digits 1} {$digits <= 6} {incr digits} {
+            set n [expr {$filler_frame - 5 - $digits}]
+            if {[string length $n] == $digits} {set flen $n}
+        }
+        assert {$flen > 0}
+        set filler [string repeat "x" $flen]
+        r set "{boundary}filler" $filler
+
+        $rd exec
+        lassign [$rd read] got_filler got_target info
+        assert {$got_filler eq $filler}
+        assert {$got_target eq $target}
+        list $filler $got_target $rbs $info
+    }
+
     foreach short {0 1} {
         test "GET reply that ends [expr {$short ? {one byte past} : {exactly at}}] the end of the reply buffer" {
-            # The reply buffer offsets below are byte counts, so the buffer must be plain and keep its size:
-            # copy avoidance off, whatever mode the suite runs in, and no reply buffer resizing by the cron.
-            set saved_mode [lindex [r config get avoid-copy-reply-mode] 1]
-            set rd {}
-            try {
-                r debug replybuffer resizing 0
-                r config set avoid-copy-reply-mode off
+            # The reply buffer offsets below are byte counts, so the buffer must be plain: copy avoidance off,
+            # whatever mode the suite runs in, restored when the test ends.
+            test_config_set r avoid-copy-reply-mode off
 
-                # Binary target value: NULs and CRLFs inside the payload. One hash tag keeps both keys in one
-                # slot in cluster mode.
-                set target [string repeat "ab\r\n\x00cd\x01" 16]
-                r set "{boundary}target" $target
+            # Binary target value: NULs and CRLFs inside the payload. One hash tag keeps every key in one slot
+            # in cluster mode.
+            set target [string repeat "ab\r\n\x00cd\x01" 16]
+            r set "{boundary}target" $target
+            r set "{boundary}warmup" [string repeat "w" 12000]
 
-                set rd [valkey [srv 0 host] [srv 0 port] 1 $::tls]
-                if {!$::singledb} {
-                    $rd select 9
-                    assert_equal OK [$rd read]
-                }
-                $rd client id
-                set id [$rd read]
-                $rd multi
-                assert_equal OK [$rd read]
-                $rd get "{boundary}filler"
-                assert_equal QUEUED [$rd read]
-                $rd get "{boundary}target"
-                assert_equal QUEUED [$rd read]
-                $rd client info
-                assert_equal QUEUED [$rd read]
-                # Every reply so far has been read, so EXEC's reply starts in an empty buffer. CLIENT LIST waits
-                # out a write of those replies still with an IO thread, and gives the buffer size.
-                assert {[regexp {rbs=(\d+)} [r client list id $id] -> rbs]}
-
-                # EXEC's reply up to CLIENT INFO: the array length, the filler bulk and the target bulk.
-                set target_frame [expr {6 + 128 + 2}]
-                set filler_frame [expr {$rbs + $short - 4 - $target_frame}]
-                set flen [expr {$filler_frame - 10}]
-                assert_equal 5 [string length $flen]
-                set filler [string repeat "x" $flen]
-                r set "{boundary}filler" $filler
-
-                $rd exec
-                lassign [$rd read] got_filler got_target info
-            } finally {
-                if {$rd ne {}} {$rd close}
-                r config set avoid-copy-reply-mode $saved_mode
-                r debug replybuffer resizing 1
+            # A buffer resized between CLIENT LIST and CLIENT INFO (a peak reset falling inside the
+            # measurement) shows as a changed rbs: measure again on a new client.
+            for {set attempt 1} {$attempt <= 3} {incr attempt} {
+                lassign [string_boundary_attempt $short $target] filler got_target rbs info
+                assert {[regexp {rbs=(\d+)} $info -> info_rbs]}
+                if {$info_rbs == $rbs} break
             }
-
-            assert {$got_filler eq $filler}
-            assert {$got_target eq $target}
             # CLIENT INFO ran right after the target's reply was added.
-            assert {[regexp {rbs=(\d+)} $info -> info_rbs]}
             assert {[regexp { obl=(\d+)} $info -> obl]}
             assert {[regexp { oll=(\d+)} $info -> oll]}
             assert_equal $rbs $info_rbs
             assert_equal $rbs $obl
             assert_equal $short $oll
-        } {} {needs:debug}
+        }
     }
 
     foreach resp {2 3} {
@@ -76,17 +90,20 @@ start_server {tags {"string"}} {
             r set framing:empty ""
             r del framing:missing
             set rd [valkey_deferring_client]
+            test_defer [list $rd close]
             # The harness may negotiate another protocol (--force-resp3), so the null expected is the one of
             # the protocol HELLO reports.
             $rd hello $resp
             set proto [dict get [$rd read] proto]
-            $rd readraw 1
+            # Exact wire bytes, read unparsed: the empty bulk with both CRLFs, then the protocol's null, then a
+            # PONG to show nothing else came before it.
             $rd get framing:empty
             $rd get framing:missing
+            $rd ping
             $rd flush
-            set lines [list [$rd read] [$rd read] [$rd read]]
-            $rd close
-            assert_equal [list {$0} {} [expr {$proto == 2 ? {$-1} : {_}}]] $lines
+            set null [expr {$proto == 2 ? "\$-1\r\n" : "_\r\n"}]
+            set expected "\$0\r\n\r\n$null+PONG\r\n"
+            assert_equal $expected [$rd rawread [string length $expected]]
             # In the ordinary run each case gets the protocol it asks for, so both null encodings are covered.
             if {!$::force_resp3} {assert_equal $resp $proto}
         }
