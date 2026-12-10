@@ -342,15 +342,20 @@ static int shouldDeferPushMessage(client *c) {
  * Copy avoidance can be allowed only for regular Valkey clients
  * that use _writeToClient handler to write replies to client connection */
 static int isCopyAvoidPreferred(client *c, robj *obj) {
+    /* Fake and executor clients first, before any policy field: a module thread replies to a blocked
+     * client's fake reply client without the server lock, and a write lane builds an executor's replies
+     * off main, while main may rewrite the policy fields below. */
+    if (c->flag.fake || c->flag.executor) return 0;
     if (server.copy_avoid_mode == COPY_AVOID_MODE_OFF) return 0;
     if (obj) {
         if (obj->encoding != OBJ_ENCODING_RAW) return 0;
         if (obj->refcount == OBJ_STATIC_REFCOUNT) return 0;
     }
 
-    /* The answer is this mode, thread-count and size test AND the client test below. Both are free of
-     * side effects, so the cheap one runs first: at io-threads 1 most replies (shared ones such as :0 or
-     * +OK, and every string under the size floor) are answered without touching the client. */
+    /* The answer is this mode, thread-count and size test AND the client tests below. All are free of
+     * side effects, and every caller left here holds the server lock (the lock-free ones returned
+     * above), so the cheap test runs first: at io-threads 1 a NULL buffer query and every RAW string
+     * under the size floor are answered without the client tests. */
     int preferred;
     if (server.copy_avoid_mode == COPY_AVOID_MODE_ADAPTIVE) {
         /* NULL asks whether plain reply buffers may carry references. */
@@ -373,7 +378,7 @@ static int isCopyAvoidPreferred(client *c, robj *obj) {
     }
     if (!preferred) return 0;
 
-    if (c->flag.fake || c->flag.executor || isDeferredReplyEnabled(c)) return 0;
+    if (isDeferredReplyEnabled(c)) return 0;
     /* Skip copy avoidance when push bytes would be deferred into pending_push_messages. */
     if (shouldDeferPushMessage(c)) return 0;
 
