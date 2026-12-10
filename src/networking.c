@@ -825,6 +825,26 @@ static void _addStrRefToList(client *c, const void *payload, size_t len, uint8_t
     _addReplyPayloadToList(c, c->reply, payload, len, payload_type);
 }
 
+/* Executors build plain replies. Append a whole fragment where it already fits,
+ * leaving placeholder handling, partial fills, and allocation to the usual path. */
+static bool tryAppendExecutorReply(client *c, const char *s, size_t len) {
+    listNode *ln = listLast(c->reply);
+    if (ln) {
+        clientReplyBlock *tail = listNodeValue(ln);
+        if (!tail || tail->flag.buf_encoded || len > tail->size - tail->used) return false;
+        memcpy(tail->buf + tail->used, s, len);
+        tail->used += len;
+        c->last_header = NULL;
+    } else {
+        if (server.debug_client_enforce_reply_list || c->flag.buf_encoded || len > c->buf_usable_size - c->bufpos)
+            return false;
+        memcpy(c->buf + c->bufpos, s, len);
+        c->bufpos += len;
+        if (c->buf_peak < (size_t)c->bufpos) c->buf_peak = (size_t)c->bufpos;
+    }
+    return true;
+}
+
 void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
     if (c->flag.close_after_reply) return;
 
@@ -860,6 +880,7 @@ void _addReplyToBufferOrList(client *c, const char *s, size_t len) {
         _addReplyProtoToList(c, server.pending_push_messages, s, len);
         return;
     }
+    if (c->flag.executor && server.io_threads_num == 2 && len && tryAppendExecutorReply(c, s, len)) return;
     size_t reply_len = _addReplyToBuffer(c, s, len);
     if (len > reply_len) {
         /* Content spilled to reply list. Clear c->last_header to prevent
