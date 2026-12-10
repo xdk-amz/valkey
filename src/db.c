@@ -243,31 +243,43 @@ void dbAdd(serverDb *db, robj *key, robj **valref) {
 }
 
 /* Returns which dict index should be used with kvstore for a given key, computed from the key itself. */
-/* Standalone shard of a key. Nothing depends on it beyond being stable per key, so it skips
- * hash tags and hashes a word at a time. */
-static int keyspaceShard(sds key) {
+/* Standalone shard of a key. Nothing depends on it beyond being stable per key within this process
+ * (it is never persisted or sent), so it skips hash tags and hashes a word at a time. Main computes it
+ * twice per key of every command (key prefetch and lookup), so it is kept to one multiply per word:
+ * a product's high bits depend on every bit of the multiplicand, and the shard is taken from the top
+ * bits of the last product, so every key bit reaches it. The tail is read with at most three loads
+ * (4, 2 and 1 bytes), never past the key. */
+static inline int keyspaceShard(sds key) {
     if (key == repl_apply_key) return repl_apply_shard;
     const unsigned char *s = (const unsigned char *)key;
     size_t len = sdslen(key);
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ len;
+    uint64_t h = (uint64_t)len * 0x9e3779b97f4a7c15ULL;
     while (len >= 8) {
         uint64_t w;
         memcpy(&w, s, 8);
         h = (h ^ w) * 0xff51afd7ed558ccdULL;
-        h ^= h >> 32;
         s += 8;
         len -= 8;
     }
     uint64_t w = 0;
-    for (size_t i = 0; i < len; i++) w |= (uint64_t)s[i] << (8 * i);
-    /* Full 64-bit finalizer: the low bits taken below must depend on every bit of the tail word. */
-    h ^= w;
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    h *= 0xc4ceb9fe1a85ec53ULL;
-    h ^= h >> 33;
-    return (int)(h & ((1u << server.keyspace_shard_bits) - 1));
+    unsigned shift = 0;
+    if (len & 4) {
+        uint32_t v;
+        memcpy(&v, s, 4);
+        w = v;
+        s += 4;
+        shift = 32;
+    }
+    if (len & 2) {
+        uint16_t v;
+        memcpy(&v, s, 2);
+        w |= (uint64_t)v << shift;
+        s += 2;
+        shift += 16;
+    }
+    if (len & 1) w |= (uint64_t)s[0] << shift;
+    h = (h ^ w) * 0xc4ceb9fe1a85ec53ULL;
+    return (int)(h >> (64 - server.keyspace_shard_bits));
 }
 
 int getKVStoreIndexForKey(sds key) {
@@ -281,10 +293,13 @@ int getKVStoreIndexForKey(sds key) {
 int getKVStoreIndexUsingCachedSlot(sds key) {
     if (server.cluster_enabled) return getCachedKeySlot(key);
     if (!server.keyspace_shard_bits) return 0;
-    /* A write lane's executor carries the shard of every key its command declared. */
-    client *c = ectx->current_client;
-    if (exec_lane && c && c->slot >= 0 && c->flag.executing_command) return c->slot;
-    return getKVStoreIndexForKey(key);
+    /* A write lane's executor carries the shard of every key its command declared. Main (exec_lane 0)
+     * goes straight to the hash, without reading the executing client. */
+    if (exec_lane) {
+        client *c = ectx->current_client;
+        if (c && c->slot >= 0 && c->flag.executing_command) return c->slot;
+    }
+    return keyspaceShard(key);
 }
 
 /* Returns the slot cached on the client for the currently executing command, computing it from the key
