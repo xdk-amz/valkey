@@ -254,6 +254,38 @@ start_server {tags {"string"}} {
         r mget x{t} y{t} z{t}
     } [list 10 {foo bar} "x x x x x x x\n\n\r\n"]
 
+    test {SET and MSET clear only the overwritten key's expiry} {
+        set deadline [expr {[clock milliseconds] + 3600000}]
+        set other "other{t}"
+        r set $other sentinel pxat $deadline
+
+        foreach key [list "s{t}" "[string repeat long 32]{t}"] {
+            r del $key
+            r set $key first
+            assert_equal -1 [r pexpiretime $key]
+
+            # Overwrite a different type while retaining its deadline.
+            r del $key
+            r lpush $key old
+            r pexpireat $key $deadline
+            assert_equal {} [r set $key skipped nx]
+            assert_equal OK [r set $key new keepttl]
+            assert_equal $deadline [r pexpiretime $key]
+
+            assert_equal OK [r mset $key first $key last]
+            assert_equal last [r get $key]
+            assert_equal -1 [r pexpiretime $key]
+            assert_equal $deadline [r pexpiretime $other]
+
+            r set $key again pxat $deadline
+            assert_equal again [r set $key final get]
+            assert_equal -1 [r pexpiretime $key]
+            assert_equal 0 [r persist $key]
+            r del $key
+        }
+        r del $other
+    }
+
     test {MSET/MSETNX wrong number of args} {
         assert_error {*wrong number of arguments for 'mset' command} {r mset x{t} 10 y{t} "foo bar" z{t}}
         assert_error {*wrong number of arguments for 'msetnx' command} {r msetnx x{t} 20 y{t} "foo bar" z{t}}
