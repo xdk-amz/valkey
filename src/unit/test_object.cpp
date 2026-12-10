@@ -472,3 +472,45 @@ TEST_F(ObjectTest, alloc_size_matches_allocator_with_metadata) {
     objectSetMetadataSize(sizeof(objMetadata));
     checkAllocSizeShapes();
 }
+
+/* A former EMBSTR keeps its whole embedded allocation after objectUnembedVal, more than a new header
+ * with the same fields needs, and freeing it returns all of it: the size must be the allocator's. */
+TEST_F(ObjectTest, alloc_size_unembedded_keeps_embedded_allocation) {
+    sds key = sdsnew("k");
+    for (int keyed = 0; keyed < 2; keyed++) {
+        robj *o = createStringObject(NULL, 100);
+        if (keyed) o = objectSetKeyAndExpire(o, key, -1);
+        ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_EMBSTR);
+        size_t embedded = zmalloc_size(o);
+        objectUnembedVal(o);
+        ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_RAW);
+        ASSERT_EQ(zmalloc_size(o), embedded);
+
+        /* The same fields in a newly created header take a smaller allocation. */
+        robj *other = createRawStringObject("x", 1);
+        if (keyed) other = objectSetKeyAndExpire(other, key, -1);
+        ASSERT_LT(zmalloc_size(other), embedded);
+        decrRefCount(other);
+
+        EXPECT_EQ(objectAllocSize(o), zmalloc_size(o)) << "keyed " << keyed;
+        decrRefCount(o);
+    }
+    sdsfree(key);
+}
+
+/* The same retained allocation after the unembedded string is re-encoded as an integer in place. */
+TEST_F(ObjectTest, alloc_size_unembedded_then_int_keeps_embedded_allocation) {
+    robj *o = createStringObject("123456789012", 12);
+    ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_EMBSTR);
+    size_t embedded = zmalloc_size(o);
+    objectUnembedVal(o);
+    o = tryObjectEncoding(o);
+    ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_INT);
+    ASSERT_EQ(zmalloc_size(o), embedded);
+    robj *other = createStringObjectFromLongLongForValue(123456789012LL);
+    ASSERT_EQ(other->encoding, (unsigned)OBJ_ENCODING_INT);
+    ASSERT_LT(zmalloc_size(other), embedded);
+    decrRefCount(other);
+    EXPECT_EQ(objectAllocSize(o), zmalloc_size(o));
+    decrRefCount(o);
+}

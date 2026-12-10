@@ -485,29 +485,20 @@ robj *objectSetExpire(robj *o, long long expire) {
     }
 }
 
-/* The usable size of the object's own allocation, worked out from its fields instead of asking the
- * allocator, which would look up the allocation's metadata. An embedded value's sds alloc field runs
- * to the end of the allocation (see createEmbeddedStringObjectWithKeyAndExpire), so the size is the
- * value's offset plus its sds allocation. Otherwise the size is the creator's request rounded to its
- * size class, which is what zmalloc_usable returned. Equal to zmalloc_size(o) for an object as
- * created; never larger (after objectUnembedVal the object keeps its larger embedded buffer). */
+/* The usable size of the object's own allocation, equal to zmalloc_size(o) for every layout. An
+ * embedded value's sds alloc field runs to the end of the allocation (see
+ * createEmbeddedStringObjectWithKeyAndExpire) and is never changed afterwards (growing an EMBSTR
+ * replaces or unembeds it), so its size is the value's offset plus its sds allocation, with no
+ * allocator lookup. Any other header may still hold the buffer of a former embedded value
+ * (objectUnembedVal keeps it), which its fields do not describe, so it asks the allocator. */
 size_t objectAllocSize(const robj *o) {
 #ifdef USE_JEMALLOC
     if (o->hasembval) {
         const_sds val = objectGetVal(o);
         return (size_t)((const char *)val - sdsHdrSize(SDS_TYPE_8) - (const char *)o) + sdsAllocSize(val);
     }
-    size_t size = sizeof(robj);
-    if (o->hasexpire) size += sizeof(long long);
-    if (o->hasembkey) {
-        const_sds key = objectGetKey(o);
-        /* metadata, the prefixed header-size byte, then the key's sds as sdsReqSize sized it */
-        size += object_metadata_size + 1 + sdsHdrSize(sdsType(key)) + sdslen(key) + 1;
-    }
-    return je_nallocx(size, 0);
-#else
-    return zmalloc_size((void *)o);
 #endif
+    return zmalloc_size((void *)o);
 }
 
 /* Caller is responsible for ensuring that robj does not have an embedded value */
