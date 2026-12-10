@@ -408,3 +408,54 @@ start_server {tags {"staged-loop external:skip tls:skip"} overrides {io-threads 
         exec taskset -acp 0-[expr {$ncpu - 1}] $pid
     }
 }
+
+start_server {tags {"staged-loop external:skip tls:skip needs:debug"} overrides {io-threads 2 enable-debug-command yes}} {
+    r client setname reply-control
+    r select 0
+
+    test {Executor hash and stream replies preserve binary frames across reply blocks} {
+        set value [string repeat "\x00\xff\r\n" 8192]
+        r xadd reply:stream 1-0 f "" g $value
+        set range "*1\r\n*2\r\n\$3\r\n1-0\r\n[sls_resp f "" g $value]"
+
+        foreach proto {2 3} {
+            set rd [valkey_handshaken_client [srv 0 host] [srv 0 port] 0]
+            if {$proto == 3} { $rd hello 3 }
+            assert_equal PONG [$rd ping]
+            if {$proto == 2} { sls_wait_fastpath_clients 1 }
+            foreach force_list {0 1} {
+                r debug client-enforce-reply-list $force_list
+                set field "$proto:$force_list"
+                set commands "[sls_resp hset reply:hash $field a][sls_resp xrange reply:stream - +]"
+                append commands [sls_resp hset reply:hash $field b] [sls_resp hget reply:hash missing]
+                set expected ":1\r\n${range}:0\r\n"
+                append expected [expr {$proto == 2 ? "\$-1\r\n" : "_\r\n"}]
+                $rd write $commands
+                $rd flush
+                assert_equal $expected [$rd rawread [string length $expected]]
+            }
+            r debug client-enforce-reply-list 0
+            $rd close
+        }
+    }
+
+    test {Queued hash and stream replies survive IO thread changes in both directions} {
+        r config set io-threads 1
+        r xadd flip:stream 1-0 f v
+        set fd [sls_socket]
+        set expected "*1\r\n*2\r\n\$3\r\n1-0\r\n[sls_resp f v]"
+        set field 0
+        foreach threads {2 8 32 8 2 1} {
+            # Hold the last CRLF until after the flip, with the earlier replies still unread.
+            set commands "[sls_resp hset flip:hash [incr field] v][sls_resp xrange flip:stream - +]"
+            puts -nonewline $fd "[string repeat $commands 16][string range $commands 0 end-2]"
+            flush $fd
+            r config set io-threads $threads
+            puts -nonewline $fd "\r\n"
+            flush $fd
+            set replies ":1\r\n$expected[string repeat ":0\r\n$expected" 16]"
+            assert_equal $replies [read $fd [string length $replies]]
+        }
+        close $fd
+    }
+}
