@@ -105,6 +105,10 @@ int __wrap_maintExpireReplayNeeded(void);
 uint64_t __wrap_activeExpireTableInLane(int tid, serverDb *db, int didx, mstime_t now, uint64_t budget_us, int *hit_limit);
 uint64_t __wrap_activeExpireFieldsTableInLane(int tid, serverDb *db, int didx, mstime_t now, uint64_t budget_us, int *hit_limit);
 
+/* Reply buffer offset recorder (logreqres.c), called by each reply append: the networking tests count the
+ * appends a reply takes and publish a write completion between them. */
+void __wrap_reqresSaveClientReplyOffset(client *c);
+
 #undef protected
 #undef _Bool
 #undef typename

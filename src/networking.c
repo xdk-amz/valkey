@@ -1622,6 +1622,48 @@ static int tryAvoidBulkStrCopyToReply(client *c, robj *obj) {
     return C_OK;
 }
 
+/* Write "$<len>\r\n<s>\r\n" to the plain static reply buffer in one append, leaving the client as the
+ * three appends of the header, payload and CRLF through _addReplyToBufferOrList() would. Returns 0, having
+ * changed nothing, unless all of those appends would land whole in c->buf. The caller has already run
+ * prepareClientToWrite(). */
+static int _addReplyBulkToBuffer(client *c, const char *s, size_t len) {
+    /* An earlier write still with an IO thread can complete at any moment, and each of the separate appends
+     * would reconcile it in its own prepareClientToWrite(). */
+    if (c->io_write_state != CLIENT_IDLE) return 0;
+    if (c->flag.close_after_reply || c->flag.pushing || c->flag.buf_encoded) return 0;
+    if (isDeferredReplyEnabled(c) || server.debug_client_enforce_reply_list || listLength(c->reply)) return 0;
+    if (getClientType(c) == CLIENT_TYPE_REPLICA) return 0;
+    /* The header's append would choose the encoding of an empty buffer, and may choose an encoded one. */
+    if (c->bufpos == 0 && isCopyAvoidPreferred(c, NULL)) return 0;
+
+    char hdr[LONG_STR_SIZE + 3];
+    const char *hdr_src = hdr;
+    size_t hdr_len;
+    if (len < OBJ_SHARED_BULKHDR_LEN) {
+        hdr_src = objectGetVal(shared.bulkhdr[len]);
+        hdr_len = OBJ_SHARED_HDR_STRLEN(len);
+    } else {
+        hdr[0] = '$';
+        hdr_len = ll2string(hdr + 1, sizeof(hdr) - 1, (long long)len);
+        hdr[hdr_len + 1] = '\r';
+        hdr[hdr_len + 2] = '\n';
+        hdr_len += 3;
+    }
+    size_t total = hdr_len + len + 2;
+    if (total > c->buf_usable_size - c->bufpos) return 0;
+
+    reqresSaveClientReplyOffset(c);
+    c->net_output_bytes_curr_cmd += total;
+    char *dst = c->buf + c->bufpos;
+    memcpy(dst, hdr_src, hdr_len);
+    memcpy(dst + hdr_len, s, len);
+    dst[hdr_len + len] = '\r';
+    dst[hdr_len + len + 1] = '\n';
+    c->bufpos += total;
+    if (c->buf_peak < (size_t)c->bufpos) c->buf_peak = (size_t)c->bufpos;
+    return 1;
+}
+
 /* Add an Object as a bulk reply */
 void addReplyBulk(client *c, robj *obj) {
     if (tryAvoidBulkStrCopyToReply(c, obj) == C_OK) {
@@ -1638,7 +1680,12 @@ void addReplyBulk(client *c, robj *obj) {
         }
         return;
     }
-    addReplyBulkLen(c, obj);
+    /* One prepareClientToWrite() for a reply written in one append. The separate appends prepare again before
+     * the payload and the CRLF, which changes the outcome only when an IO thread's write completes in between
+     * or a reply list block trips the output limit, and _addReplyBulkToBuffer() declines both cases. */
+    if (prepareClientToWrite(c) != C_OK) return;
+    if (sdsEncodedObject(obj) && _addReplyBulkToBuffer(c, objectGetVal(obj), sdslen(objectGetVal(obj)))) return;
+    _addReplyLongLongWithPrefix(c, stringObjectLen(obj), '$');
     addReply(c, obj);
     addReplyProto(c, "\r\n", 2);
 }
