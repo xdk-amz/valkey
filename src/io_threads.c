@@ -306,7 +306,9 @@ static _Atomic size_t offload_pending_free_bytes = 0;
 
 /* Estimates never exceed physical frees, so maxmemory cannot under-evict. */
 static inline size_t offloadObjFreeBytes(robj *o) {
-    size_t sz = zmalloc_size(o);
+    /* Sized from the object's own fields: an allocator lookup on a cold value costs main more than
+     * freeing it inline would. */
+    size_t sz = objectAllocSize(o);
     if (o->type == OBJ_STRING && o->encoding == OBJ_ENCODING_RAW && !o->hasembval)
         sz += sdsAllocSize(objectGetVal(o));
     return sz;

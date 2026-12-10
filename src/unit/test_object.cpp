@@ -57,6 +57,37 @@ class ObjectTest : public ::testing::Test {
         sdsfree(k);
         return len - 1;
     }
+
+    /* objectAllocSize must equal the allocator's usable size for every shape the creators make:
+     * values across the embed limit, INT and aggregate headers, with no key, a short key, a key past
+     * the threshold that reserves an expire field, and a key that needs an SDS_TYPE_16 header, each
+     * with and without an expire. */
+    void checkAllocSizeShapes() {
+        sds keys[4] = {NULL, sdsnew("k"), sdsnewlen(NULL, 130), sdsnewlen(NULL, 300)};
+        long long expires[2] = {-1, 1234567};
+        for (int k = 0; k < 4; k++) {
+            for (int e = 0; e < 2; e++) {
+                if (!keys[k] && expires[e] != -1) continue; /* an expire needs a key */
+                for (size_t len = 0; len <= 200; len++) {
+                    robj *o = createStringObject(NULL, len);
+                    if (keys[k]) o = objectSetKeyAndExpire(o, keys[k], expires[e]);
+                    ASSERT_EQ(objectAllocSize(o), zmalloc_size(o))
+                        << "len " << len << " key " << k << " expire " << e << " enc " << o->encoding;
+                    decrRefCount(o);
+                }
+                robj *i = createStringObjectFromLongLongForValue(123456789);
+                ASSERT_EQ(i->encoding, (unsigned)OBJ_ENCODING_INT);
+                if (keys[k]) i = objectSetKeyAndExpire(i, keys[k], expires[e]);
+                ASSERT_EQ(objectAllocSize(i), zmalloc_size(i)) << "int key " << k << " expire " << e;
+                decrRefCount(i);
+                robj *l = createQuicklistObject(-2, 0);
+                if (keys[k]) l = objectSetKeyAndExpire(l, keys[k], expires[e]);
+                ASSERT_EQ(objectAllocSize(l), zmalloc_size(l)) << "list key " << k << " expire " << e;
+                decrRefCount(l);
+            }
+        }
+        for (int k = 0; k < 4; k++) sdsfree(keys[k]);
+    }
 };
 
 TEST_F(ObjectTest, object_with_key) {
@@ -191,6 +222,25 @@ TEST_F(ObjectTest, unembed_value) {
     decrRefCount(obj);
 }
 
+
+TEST_F(ObjectTest, alloc_size_matches_allocator) {
+    checkAllocSizeShapes();
+}
+
+/* After objectUnembedVal the object keeps its old, larger buffer: the size may read lower, never higher. */
+TEST_F(ObjectTest, alloc_size_after_unembed) {
+    sds key = sdsnew("embedded key");
+    robj *o = objectSetKeyAndExpire(createStringObject("embedded value", 14), key, 155);
+    ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_EMBSTR);
+    size_t before = zmalloc_size(o);
+    ASSERT_EQ(objectAllocSize(o), before);
+    objectUnembedVal(o);
+    ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_RAW);
+    ASSERT_EQ(zmalloc_size(o), before);
+    ASSERT_LE(objectAllocSize(o), zmalloc_size(o));
+    sdsfree(key);
+    decrRefCount(o);
+}
 
 TEST_F(ObjectTest, metadata_disabled) {
     robj *obj_with_key = createKeyValueObject("testkey", "value");
@@ -415,4 +465,10 @@ TEST_F(ObjectTest, lfu_touch_increment_rate) {
 
     lfu_config_log_factor = saved_factor;
     lfu_config_decay_time = saved_decay;
+}
+
+/* The same shapes with object metadata on, which sits between the expire and the embedded key. */
+TEST_F(ObjectTest, alloc_size_matches_allocator_with_metadata) {
+    objectSetMetadataSize(sizeof(objMetadata));
+    checkAllocSizeShapes();
 }
