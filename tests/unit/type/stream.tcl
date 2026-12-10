@@ -2388,6 +2388,35 @@ start_server {tags {"stream"}} {
     }
 }
 
+# The reply paths a range can take on the server 'client' talks to: the real
+# client always, the fast-path executor when it runs IO threads.
+proc stream_reply_paths {client} {
+    if {[lindex [{*}$client config get io-threads] 1] > 1} {return {main executor}}
+    return {main}
+}
+
+proc stream_fastpath_clients {client} {
+    return [getInfoProperty [{*}$client info fastpath] fastpath_clients]
+}
+
+# A new client, made by evaluating 'ctor' in the caller, whose commands take
+# 'path': main (fast path off) or executor (fast path on, and the client is
+# admitted to it). The control connection 'client' must carry a name, which
+# keeps it off the fast path, so the fast-path client count is the reader's.
+proc stream_path_client {client path ctor} {
+    {*}$client config set io-threads-fast-path [expr {$path eq "executor" ? "yes" : "no"}]
+    wait_for_condition 200 10 {[stream_fastpath_clients $client] == 0} else {
+        fail "fast-path clients left over: [{*}$client info fastpath]"
+    }
+    set c [uplevel 1 $ctor]
+    if {$path eq "executor"} {
+        wait_for_condition 200 10 {[stream_fastpath_clients $client] == 1} else {
+            fail "the reader was not admitted to the fast path: [{*}$client info fastpath]"
+        }
+    }
+    return $c
+}
+
 # The reply size COMMANDLOG large-reply recorded for the newest XRANGE.
 proc stream_logged_xrange_size {client} {
     foreach e [$client commandlog get -1 large-reply] {
@@ -2417,22 +2446,27 @@ proc stream_reply_call_ends {entries} {
 }
 
 start_server {tags {"stream"}} {
+    # A named control connection stays off the fast path (stream_path_client).
+    r client setname stream-accounting-control
+
     test {XRANGE closed by the output buffer limit records the bytes added before the close} {
         test_config_set r commandlog-reply-larger-than 0
         test_config_set r commandlog-large-reply-max-len 128
         test_config_set r client-output-buffer-limit [lindex [r config get client-output-buffer-limit] 1]
-        # Reference: the first reply block a range allocates is past this hard
-        # limit, so only that first append and the outer length are counted.
-        # With IO threads the range runs on the executor, whose reply is
-        # checked against the limit once it is built and is counted whole.
-        set threaded [expr {[lindex [r config get io-threads] 1] > 1}]
-        foreach {key value} [list closesmall [stream_test_value 500] closebig [stream_test_value 3000]] {
+        test_config_set r io-threads-fast-path [lindex [r config get io-threads-fast-path] 1]
+        # Reference, on the real client: the first reply block a range
+        # allocates is past this hard limit, so only that first append and the
+        # outer length are counted. On the fast-path executor (IO threads
+        # only) the reply is checked against the limit once it is built and is
+        # counted whole.
+        foreach path [stream_reply_paths r] {
+          foreach {key value} [list closesmall [stream_test_value 500] closebig [stream_test_value 3000]] {
             r del $key
             r xadd $key 1-0 f $value
             r xadd $key 2-0 f $value
             set full [string length [stream_resp_entries [list [list 1-0 [list f $value]] [list 2-0 [list f $value]]]]]
-            foreach {limit size} [list {normal 10000 0 0} [expr {$threaded ? $full : 8}] {normal 0 0 0} $full] {
-                set rr [valkey_client]
+            foreach {limit size} [list {normal 10000 0 0} [expr {$path eq "executor" ? $full : 8}] {normal 0 0 0} $full] {
+                set rr [stream_path_client r $path [list valkey_client]]
                 r commandlog reset large-reply
                 r config set client-output-buffer-limit $limit
                 catch {$rr xrange $key - +} res
@@ -2445,6 +2479,7 @@ start_server {tags {"stream"}} {
                     assert_equal 2 [llength $res]
                 }
             }
+          }
         }
     }
 
@@ -2452,7 +2487,9 @@ start_server {tags {"stream"}} {
         test_config_set r commandlog-reply-larger-than 0
         test_config_set r commandlog-large-reply-max-len 128
         test_config_set r client-output-buffer-limit [lindex [r config get client-output-buffer-limit] 1]
-        # One reply block fits under this limit and two do not, so the close
+        test_config_set r io-threads-fast-path [lindex [r config get io-threads-fast-path] 1]
+        # On the real client (the executor counts a closed reply whole, see
+        # above), one reply block fits under this limit and two do not, so the close
         # comes from the reply call whose bytes allocate the second block, and
         # the recorded size ends where that call ended: a bulk is counted whole
         # once it starts. Values are most of each entry and three alignments of
@@ -2472,7 +2509,7 @@ start_server {tags {"stream"}} {
                 r xadd $key $j-0 {*}$fields
                 lappend entries [list $j-0 $fields]
             }
-            set rr [valkey_client]
+            set rr [stream_path_client r main [list valkey_client]]
             r commandlog reset large-reply
             r config set client-output-buffer-limit {normal 30000 0 0}
             catch {$rr xrange $key - +} res
@@ -2495,22 +2532,33 @@ start_server {tags {"stream"}} {
 
 start_cluster 1 0 {tags {external:skip cluster stream}} {
     test {Slot network-bytes-out of a closed XRANGE counts the bytes added before the close} {
+        # A named control connection stays off the fast path (stream_path_client).
+        R 0 client setname stream-slot-control
         set key "{slotstream}s"
         set slot [R 0 cluster keyslot $key]
         set value [stream_test_value 500]
         R 0 xadd $key 1-0 f $value
         set full [string length [stream_resp_entries [list [list 1-0 [list f $value]]]]]
-        # With IO threads the executor's reply is counted whole (see above).
-        set threaded [expr {[lindex [R 0 config get io-threads] 1] > 1}]
-        foreach {limit expected} [list {normal 10000 0 0} [expr {$threaded ? $full : 8}] {normal 0 0 0} $full] {
-            R 0 config set client-output-buffer-limit $limit
-            set before [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
-            set rr [valkey [srv 0 host] [srv 0 port] 0 $::tls]
-            catch {$rr xrange $key - +}
-            catch {$rr close}
-            R 0 config set client-output-buffer-limit {normal 0 0 0}
-            set after [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
-            assert_equal $expected [expr {$after - $before}]
+        set fastpath [lindex [R 0 config get io-threads-fast-path] 1]
+        # The real client counts the first append and the outer length, the
+        # fast-path executor (IO threads only) the whole reply (see above).
+        foreach path [stream_reply_paths {R 0}] {
+            foreach {limit expected} [list {normal 10000 0 0} [expr {$path eq "executor" ? $full : 8}] {normal 0 0 0} $full] {
+                set rr [stream_path_client {R 0} $path [list valkey [srv 0 host] [srv 0 port] 0 $::tls]]
+                R 0 config set client-output-buffer-limit $limit
+                set before [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
+                catch {$rr xrange $key - +} res
+                R 0 config set client-output-buffer-limit {normal 0 0 0}
+                catch {$rr close}
+                set after [dict get [lindex [R 0 cluster slot-stats slotsrange $slot $slot] 0 1] network-bytes-out]
+                assert_equal $expected [expr {$after - $before}]
+                if {$limit ne {normal 0 0 0}} {
+                    assert_match "*I/O error*" $res
+                } else {
+                    assert_equal 1 [llength $res]
+                }
+            }
         }
+        R 0 config set io-threads-fast-path $fastpath
     }
 }
