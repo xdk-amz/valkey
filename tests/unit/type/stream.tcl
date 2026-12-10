@@ -2302,3 +2302,31 @@ start_server {
         $rd close
     }
 }
+
+start_server {tags {stream external:skip} config_lines {
+    rename-command {XRANGE range-entries} rename-command {XREADGROUP XRANGE}
+    rename-command {XREAD readstream}
+}} {
+    test {XREAD and XREADGROUP aliases retain their parser and blocking mode} {
+        r xgroup create s grp 0 mkstream
+        r xadd s 1-0 f one
+        assert_equal {{s {{1-0 {f one}}}}} [r ReAdStReAm streams s 0]
+        assert_error {*GROUP option is only supported by XREADGROUP*} {r readstream group grp c streams s >}
+        assert_error {*NOACK option is only supported by XREADGROUP*} {r readstream noack streams s 0}
+        assert_error {*Missing GROUP option*} {r xrange block 5 count 1 streams s 0}
+        assert_equal {{s {{1-0 {f one}}}}} [r XrAnGe group grp c noack streams s >]
+        assert_equal 0 [lindex [r xpending s grp] 0]
+
+        set group [valkey_deferring_client]
+        set reader [valkey_deferring_client]
+        $group xrange group grp c block 0 streams s >
+        $reader readstream block 0 streams s $
+        wait_for_blocked_clients_count 2
+        r xadd s 2-0 f two
+        assert_equal {{s {{2-0 {f two}}}}} [$group read]
+        assert_equal {{s {{2-0 {f two}}}}} [$reader read]
+        assert_equal 1 [lindex [r xpending s grp] 0]
+        $group close
+        $reader close
+    }
+}

@@ -230,3 +230,23 @@ start_server {tags {"aofrw external:skip"} overrides {aof-use-rdb-preamble no}} 
         catch {exec kill -9 [get_child_pid 0]}
     }
 }
+
+start_server {tags {aofrw external:skip singledb:skip}
+    overrides {appendonly yes aof-use-rdb-preamble no}
+    config_lines {rename-command {SELECT use-db} rename-command {ECHO SELECT}}} {
+    test {Rewritten RESP AOF selects the configured database alias} {
+        foreach db {3 14} {
+            r use-db $db
+            r rpush items $db
+        }
+        set digest [r debug digest]
+        r bgrewriteaof
+        waitForBgrewriteaof r
+        assert_equal OK [r debug loadaof]
+        assert_equal $digest [r debug digest]
+        foreach db {3 14} {
+            r use-db $db
+            assert_equal $db [r lrange items 0 -1]
+        }
+    }
+}

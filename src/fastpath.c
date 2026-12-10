@@ -582,7 +582,7 @@ static void fpMarkLaneCommands(void) {
     for (int i = 0; fp_lane_commands[i]; i++) {
         struct serverCommand *cmd = lookupCommandByCString(fp_lane_commands[i]);
         struct serverCommand *orig = lookupCommandByCStringLogic(server.orig_commands, fp_lane_commands[i]);
-        if (cmd && orig && cmd->proc == orig->proc) cmd->write_lane = 1;
+        if (cmd && cmd == orig) cmd->write_lane = 1;
     }
     fp_part_name_mget = makeObjectShared(createStringObject("MGET", 4));
     fp_part_name_mset = makeObjectShared(createStringObject("MSET", 4));

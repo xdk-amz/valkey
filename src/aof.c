@@ -1503,11 +1503,7 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc) {
     /* The DB this command was targeting is not the same as the last command
      * we appended. To issue a SELECT command is needed. */
     if (dictid != -1 && dictid != server.aof_selected_db) {
-        char seldb[64];
-
-        snprintf(seldb, sizeof(seldb), "%d", dictid);
-        server.aof_buf =
-            sdscatprintf(server.aof_buf, "*2\r\n$6\r\nSELECT\r\n$%lu\r\n%s\r\n", (unsigned long)strlen(seldb), seldb);
+        server.aof_buf = catSelectCommand(server.aof_buf, dictid);
         server.aof_selected_db = dictid;
     }
 
@@ -2540,8 +2536,7 @@ werr:
 }
 
 int rewriteSelectDbRio(rio *aof, int db_num) {
-    char selectcmd[] = "*2\r\n$6\r\nSELECT\r\n";
-    if (rioWrite(aof, selectcmd, sizeof(selectcmd) - 1) == 0) return C_ERR;
+    if (rioWrite(aof, shared.select_prefix, sdslen(shared.select_prefix)) == 0) return C_ERR;
     if (rioWriteBulkLongLong(aof, db_num) == 0) return C_ERR;
     return C_OK;
 }

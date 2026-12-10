@@ -456,6 +456,10 @@ uint64_t dictSdsCaseHash(const void *key) {
     return dictGenCaseHashFunction(key, sdslen(key));
 }
 
+static int commandKeyCompare(const void *a, const void *b) {
+    return commandNamesEqual(a, sdslen(a), b, sdslen(b));
+}
+
 /* Dict hash function for null terminated string */
 uint64_t dictCStrHash(const void *key) {
     return dictGenHashFunction(key, strlen(key));
@@ -735,13 +739,13 @@ hashtableType kvstoreExpiresHashtableType = {
 /* Command set, hashed by current command name, stores serverCommand structs. */
 hashtableType commandSetType = {.entryGetKey = hashtableCommandGetCurrentName,
                                 .hashFunction = dictSdsCaseHash,
-                                .keyCompare = dictCStrKeyCaseCompare,
+                                .keyCompare = commandKeyCompare,
                                 .instant_rehashing = 1};
 
 /* Command set, hashed by original command name, stores serverCommand structs. */
 hashtableType originalCommandSetType = {.entryGetKey = hashtableCommandGetOriginalName,
                                         .hashFunction = dictSdsCaseHash,
-                                        .keyCompare = dictCStrKeyCaseCompare,
+                                        .keyCompare = commandKeyCompare,
                                         .instant_rehashing = 1};
 
 /* Sub-command set, hashed by char* string, stores serverCommand structs. */
@@ -2428,6 +2432,19 @@ static inline robj *createSharedStringFromSds(sds s) {
     return makeObjectShared(createObject(OBJ_STRING, s));
 }
 
+static struct serverCommand *multi_cmd, *exec_cmd, *select_cmd, *set_cmd;
+
+/* Only generated arguments use this name. Preserve the historical uppercase bytes on stock
+ * bindings, including standalone tools that create shared objects without a command table. */
+static robj *propagationCommandName(struct serverCommand *cmd, const char *stock) {
+    void *active;
+    if (cmd && cmd->current_name != cmd->fullname &&
+        hashtableFind(server.commands, cmd->current_name, &active) && active == cmd &&
+        !commandNamesEqual(stock, strlen(stock), cmd->current_name, sdslen(cmd->current_name)))
+        return createStringObject(cmd->current_name, sdslen(cmd->current_name));
+    return createStringObject(stock, strlen(stock));
+}
+
 /* These shared strings depend on the extended-redis-compatibility config and is
  * called at initialization. When the config is phased out, these
  * initializations can be moved back inside createSharedObjects() below. */
@@ -2518,12 +2535,12 @@ void createSharedObjects(void) {
     shared.emptyset[2] = createSharedString("*0\r\n");
     shared.emptyset[3] = createSharedString("~0\r\n");
 
+    robj *select_cmd_name = propagationCommandName(select_cmd, "SELECT");
+    sds select_name = objectGetVal(select_cmd_name);
+    shared.select_prefix = sdscatfmt(sdsempty(), "*2\r\n$%U\r\n%S\r\n", (unsigned long long)sdslen(select_name), select_name);
+    decrRefCount(select_cmd_name);
     for (j = 0; j < PROTO_SHARED_SELECT_CMDS; j++) {
-        char dictid_str[64];
-        int dictid_len;
-
-        dictid_len = ll2string(dictid_str, sizeof(dictid_str), j);
-        shared.select[j] = createSharedStringFromSds(sdscatprintf(sdsempty(), "*2\r\n$6\r\nSELECT\r\n$%d\r\n%s\r\n", dictid_len, dictid_str));
+        shared.select[j] = createSharedStringFromSds(catSelectCommand(sdsempty(), j));
     }
     shared.messagebulk = createSharedString("$7\r\nmessage\r\n");
     shared.pmessagebulk = createSharedString("$8\r\npmessage\r\n");
@@ -2546,8 +2563,8 @@ void createSharedObjects(void) {
     shared.blmove = createSharedString("BLMOVE");
     shared.zpopmin = createSharedString("ZPOPMIN");
     shared.zpopmax = createSharedString("ZPOPMAX");
-    shared.multi = createSharedString("MULTI");
-    shared.exec = createSharedString("EXEC");
+    shared.multi = makeObjectShared(propagationCommandName(multi_cmd, "MULTI"));
+    shared.exec = makeObjectShared(propagationCommandName(exec_cmd, "EXEC"));
     shared.hset = createSharedString("HSET");
     shared.hsetex = createSharedString("HSETEX");
     shared.hdel = createSharedString("HDEL");
@@ -2563,7 +2580,7 @@ void createSharedObjects(void) {
     shared.pexpireat = createSharedString("PEXPIREAT");
     shared.pexpire = createSharedString("PEXPIRE");
     shared.persist = createSharedString("PERSIST");
-    shared.set = createSharedString("SET");
+    shared.set = makeObjectShared(propagationCommandName(set_cmd, "SET"));
     shared.eval = createSharedString("EVAL");
     shared.cluster = createSharedString("CLUSTER");
     shared.syncslots = createSharedString("SYNCSLOTS");
@@ -3893,6 +3910,13 @@ void populateCommandTable(void) {
         retval2 = hashtableAdd(server.orig_commands, c);
         serverAssert(retval1 && retval2);
     }
+
+    multi_cmd = lookupCommandByCString("multi");
+    exec_cmd = lookupCommandByCString("exec");
+    select_cmd = lookupCommandByCString("select");
+    set_cmd = lookupCommandByCString("set");
+    server.hset_cmd = lookupCommandByCString("hset");
+    server.xreadgroup_cmd = lookupCommandByCString("xreadgroup");
 }
 
 void resetCommandTableStats(hashtable *commands) {
@@ -4207,9 +4231,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
                  * Unlike regular replication, we can't defer all of the
                  * replication until we know for sure.  We must call bgIteration
                  * after each command. */
-                static struct serverCommand *cmd_multi = NULL; // STATIC
-                if (cmd_multi == NULL) cmd_multi = lookupCommandOrOriginal(&shared.multi, 1);
-                bgIteration_handleCommandReplication(dbid, cmd_multi, 1, &shared.multi);
+                bgIteration_handleCommandReplication(dbid, multi_cmd, 1, &shared.multi);
                 sentMultiToBgIterator = true;
             }
             struct serverCommand *cmd = lookupCommandOrOriginal(argv, argc);
@@ -4220,9 +4242,7 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target) 
         // Called from propagatePendingCommands() to finalize a transaction
         if (sentMultiToBgIterator) {
             // If a MULTI was sent to bgIterator via alsoPropagate(), then send the matching EXEC.
-            static struct serverCommand *cmd_exec = NULL; // STATIC
-            if (cmd_exec == NULL) cmd_exec = lookupCommandOrOriginal(&shared.exec, 1);
-            bgIteration_handleCommandReplication(lastDbidSentToBgIterator, cmd_exec, 1, &shared.exec);
+            bgIteration_handleCommandReplication(lastDbidSentToBgIterator, exec_cmd, 1, &shared.exec);
             sentMultiToBgIterator = false;
         }
     }

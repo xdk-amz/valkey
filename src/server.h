@@ -1718,6 +1718,7 @@ struct sentinelConfig {
 };
 
 struct sharedObjectsStruct {
+    sds select_prefix; /* RESP array header and command bulk for a synthesized SELECT. */
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
         *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
@@ -2050,6 +2051,7 @@ struct valkeyServer {
     hashtable *commands;                              /* Command table */
     uint64_t commands_gen;                            /* Command table generation: see commandsGeneration() */
     hashtable *orig_commands;                         /* Command table before command renaming. */
+    struct serverCommand *hset_cmd, *xreadgroup_cmd;  /* Static registrations with shared implementations. */
     sds command_response_cache[RESP_CACHE_INDEX_MAX]; /* Cached COMMAND response: [0]=RESP2, [1]=RESP3 */
     aeEventLoop *el;                                  /* Main event loop */
     _Atomic(AeIoState) io_poll_state;                 /* Indicates the state of the IO polling. */
@@ -3825,6 +3827,7 @@ sds replicationSendAuth(connection *conn, const char *user, size_t user_len, con
 sds receiveSynchronousResponse(connection *conn);
 ConnectionType *connTypeOfReplication(void);
 robj *generateSelectCommand(int dictid);
+sds catSelectCommand(sds buf, int dictid);
 
 /* Generic persistence functions */
 void startLoadingFile(size_t size, char *filename, int rdbflags);
@@ -4073,6 +4076,15 @@ struct serverCommand *lookupCommandBySdsLogic(hashtable *commands, sds s);
 struct serverCommand *lookupCommandBySds(sds s);
 struct serverCommand *lookupCommandByCStringLogic(hashtable *commands, const char *s);
 struct serverCommand *lookupCommandByCString(const char *s);
+/* Command names have the same counted ASCII case folding as the command table hash. */
+static inline int commandNamesEqual(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < alen; i++) {
+        unsigned char x = a[i], y = b[i];
+        if (x != y && ((x ^ y) != 0x20 || (unsigned)((x | 0x20) - 'a') > 'z' - 'a')) return 0;
+    }
+    return 1;
+}
 struct serverCommand *lookupBuiltinCommand(const char *name, serverCommandProc *proc);
 struct serverCommand *lookupCommandOrOriginal(robj **argv, int argc);
 int commandCheckExistence(client *c, sds *err);

@@ -310,6 +310,10 @@ start_server [list tags {repl external:skip} config_lines $control_renames] {
             $replica replicaof [srv -1 host] [srv -1 port]
             wait_for_sync $replica
 
+            # Emit the primary's initial SELECT before MULTI. A SELECT inside the
+            # transaction would stop planning for that read and mask the lane count.
+            assert_equal OK [$primary set prime ready]
+            assert_in_sync $primary $replica
             set before [parallel_applied $replica]
             assert_equal OK [$primary multi]
             assert_equal QUEUED [$primary discard items head]
@@ -354,5 +358,110 @@ start_server {tags {repl external:skip}
         send_replication_fragment $replica $upstream $bytes offset [expr {$offset + [string length $bytes]}] transaction
         assert_equal {first second last} [$replica lrange list 0 -1]
         assert_equal [expr {$before + 1}] [parallel_applied $replica]
+    }
+}
+
+set set_renames {rename-command {SET replace-value} rename-command {APPEND SET}}
+start_server [list tags {repl external:skip} overrides {appendonly yes appendfsync always} config_lines $set_renames] {
+    start_server [list config_lines $set_renames overrides {
+        io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 2147483647
+    }] {
+        test {Generated SET and client APPEND keep their identities on the same key} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica config set notify-keyspace-events ""
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+            assert_equal OK [$primary replace-value k old]
+            wait_for_ofs_sync $primary $replica
+            set before [parallel_applied $replica]
+            assert_equal old [$primary getset k new]
+            wait_for_ofs_sync $primary $replica
+            assert_equal new [$replica get k]
+            assert_equal 4 [$primary SeT k !]
+            assert_equal OK [$primary setex n 600 10]
+            set expiry [$primary pexpiretime n]
+            assert_equal 10.5 [$primary incrbyfloat n 0.5]
+            assert_in_sync $primary $replica
+            assert_equal {new! 10.5} [$replica mget k n]
+            assert_equal $expiry [$replica pexpiretime n]
+            assert_equal {11.5 1} [$primary increx n byfloat 1 persist]
+            assert_in_sync $primary $replica
+            assert_equal -1 [$replica pexpiretime n]
+            assert_equal $before [parallel_applied $replica]
+            assert_equal OK [$primary debug loadaof]
+            assert_equal {new! 11.5} [$primary mget k n]
+            assert_equal [$replica debug digest] [$primary debug digest]
+        }
+    }
+}
+
+set frame_renames {rename-command {SELECT use-db} rename-command {ECHO SELECT}
+                   rename-command {MULTI begin-tx} rename-command {TIME MULTI}
+                   rename-command {EXEC end-tx} rename-command {LASTSAVE EXEC}}
+start_server [list tags {repl external:skip singledb:skip} overrides {appendonly yes appendfsync always} config_lines $frame_renames] {
+    start_server [list config_lines $frame_renames overrides {
+        io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 1
+    }] {
+        test {Generated transaction frames select both databases on replication and AOF replay} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica config set notify-keyspace-events ""
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+            assert_equal payload [$primary select payload]
+            assert_equal 2 [llength [$primary multi]]
+            assert_morethan [$primary exec] 0
+
+            $primary use-db 3
+            assert_equal OK [$primary begin-tx]
+            assert_equal QUEUED [$primary rpush items first]
+            assert_equal QUEUED [$primary use-db 14]
+            set value [string repeat v 256]
+            for {set i 0} {$i < 1024} {incr i} { $primary rpush items $value }
+            set replies [$primary end-tx]
+            assert_equal {1 OK} [lrange $replies 0 1]
+            assert_equal 1024 [lindex $replies end]
+            wait_for_ofs_sync $primary $replica
+            set digest [$primary debug digest]
+            foreach {db n} {0 0 3 1 14 1024} {
+                $replica use-db $db
+                assert_equal $n [$replica llen items]
+            }
+            assert_equal $digest [$replica debug digest]
+            assert_equal OK [$primary debug loadaof]
+            assert_equal $digest [$primary debug digest]
+
+            # Feed the primary's actual persisted frames to a fresh replication link.
+            # Cut inside SELECT and just before EXEC completes. No queued list is visible.
+            set fd [open [get_last_incr_aof_path $primary] rb]
+            set bytes [read $fd]
+            close $fd
+            set opener [format_command begin-tx]
+            set selector [format_command use-db 3]
+            assert_equal 0 [string first "$opener$selector" $bytes]
+            assert_morethan [string first [format_command use-db 14] $bytes] 0
+            set closer [format_command end-tx]
+            assert_equal $closer [string range $bytes end-[expr {[string length $closer] - 1}] end]
+            $replica replicaof no one
+            $replica flushall
+            $replica use-db 0
+            test_defer [list $replica replicaof no one]
+            set upstream [attach_to_replica $replica]
+            set offset [status $replica slave_repl_offset]
+            set initial $offset
+            set before [parallel_applied $replica]
+            set cut [expr {[string length "$opener$selector"] - 2}]
+            send_replication_fragment $replica $upstream [string range $bytes 0 $cut] offset $initial select
+            send_replication_fragment $replica $upstream [string range $bytes $cut+1 end-1] offset $initial exec
+            foreach db {3 14} {
+                $replica use-db $db
+                assert_equal 0 [$replica exists items]
+            }
+            assert_equal $before [parallel_applied $replica]
+            send_replication_fragment $replica $upstream [string index $bytes end] offset [expr {$offset + 1}] commit
+            assert_equal $digest [$replica debug digest]
+            assert_equal $before [parallel_applied $replica]
+        }
     }
 }

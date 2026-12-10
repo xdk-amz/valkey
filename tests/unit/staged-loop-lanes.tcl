@@ -1305,3 +1305,32 @@ start_server {tags {staged-loop external:skip tls:skip}
         close $fd
     }
 }
+
+start_server {tags {staged-loop external:skip tls:skip}
+    overrides {io-threads 4 keyspace-shard-bits 8 io-threads-parallel-writes-min 1}
+    config_lines {rename-command {HSET put-fields} rename-command {HMSET HSET}
+                  rename-command {GETRANGE slice-value} rename-command {SUBSTR GETRANGE}
+                  rename-command {SMEMBERS members-of} rename-command {SINTER SMEMBERS}}} {
+    test {Write lanes distinguish registrations that share an implementation} {
+        r client setname lane-control
+        r select 0
+        r config set notify-keyspace-events ""
+        r set str abc
+        r sadd s elem
+        set fd [pwl_fast_socket r [srv host] [srv port]]
+        set before [pwl_lane_entries r]
+        foreach {args reply} {
+            {HsEt h f 1} +OK {HsEt h f 2} +OK
+            {put-fields h g 1} :1 {put-fields h g 2} :0
+            {gEtrAngE str 1 2} bc {slice-value str 0 1} ab
+            {smembers s s} elem {members-of s} elem
+        } {
+            puts -nonewline $fd [pwl_resp {*}$args]
+            flush $fd
+            assert_equal $reply [pwl_read_reply $fd]
+            assert_equal $before [pwl_lane_entries r]
+        }
+        assert_error {*wrong number of arguments*} {r members-of s s}
+        close $fd
+    }
+}

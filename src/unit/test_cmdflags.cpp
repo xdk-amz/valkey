@@ -54,6 +54,21 @@ class CmdFlagsTest : public ::testing::Test {
 };
 
 
+TEST_F(CmdFlagsTest, CommandTableComparesTheWholeName) {
+    sds name = sdsnewlen("A\0b", 3);
+    sds same = sdsnewlen("a\0B", 3);
+    sds other = sdsnewlen("a\0c", 3);
+    sds shorter = sdsnew("a");
+    EXPECT_TRUE(commandSetType.keyCompare(name, same));
+    EXPECT_FALSE(commandSetType.keyCompare(name, other));
+    EXPECT_FALSE(commandSetType.keyCompare(name, shorter));
+    EXPECT_FALSE(originalCommandSetType.keyCompare(name, other));
+    sdsfree(shorter);
+    sdsfree(other);
+    sdsfree(same);
+    sdsfree(name);
+}
+
 TEST_F(CmdFlagsTest, TestWriteFirstkeyOnly) {
     /* Each command with this flag is explicitly listed here to ensure:
      *   - new commands are not mistakenly detected as write firstkey only

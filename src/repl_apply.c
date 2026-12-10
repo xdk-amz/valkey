@@ -14,8 +14,6 @@
 #include "cluster_slot_stats.h"
 #include "hdr_histogram.h"
 
-#include <ctype.h>
-
 
 _Thread_local int repl_apply_in_lane = 0;
 _Thread_local int repl_apply_plan_lane = 0;
@@ -63,8 +61,7 @@ static size_t rp_min_control_len = SIZE_MAX, rp_max_control_len = 0;
 static rpControlName rpControlBinding(const char *name) {
     struct serverCommand *orig = lookupCommandByCStringLogic(server.orig_commands, name);
     void *active;
-    if (!orig || !hashtableFind(server.commands, orig->current_name, &active) ||
-        ((struct serverCommand *)active)->proc != orig->proc)
+    if (!orig || !hashtableFind(server.commands, orig->current_name, &active) || active != orig)
         return (rpControlName){NULL, SIZE_MAX};
     size_t len = sdslen(orig->current_name);
     if (len < rp_min_control_len) rp_min_control_len = len;
@@ -189,24 +186,27 @@ void replApplyPlanReadTime(long long us) {
 }
 
 static int rpNameIs(const char *s, size_t len, rpControlName control) {
-    if (len != control.len) return 0;
-    /* Both the wire token and a configured name can contain a NUL. */
-    for (size_t i = 0; i < len; i++) {
-        if (tolower((unsigned char)s[i]) != tolower((unsigned char)control.name[i])) return 0;
-    }
-    return 1;
+    return commandNamesEqual(s, len, control.name, control.len);
 }
 
-/* After a barrier named name (first argument arg): MULTI, EXEC and DISCARD open and close a transaction, and
+static serverCommandProc *rpScanControl(const char *name, size_t len) {
+    if (len < rp_min_control_len || len > rp_max_control_len) return NULL;
+    if (rpNameIs(name, len, rp_multi)) return multiCommand;
+    if (rpNameIs(name, len, rp_exec)) return execCommand;
+    if (rpNameIs(name, len, rp_discard)) return discardCommand;
+    if (rpNameIs(name, len, rp_select)) return selectCommand;
+    return NULL;
+}
+
+/* After a barrier (first argument arg): MULTI, EXEC and DISCARD open and close a transaction, and
  * SELECT moves to a database. A database not created yet is created when main runs the SELECT, so the rest of
  * the read waits for it. */
-static void rpTrack(rpState *st, const char *name, size_t nlen, const char *arg, size_t alen, int argc) {
-    if (nlen < rp_min_control_len || nlen > rp_max_control_len) return;
-    if (rpNameIs(name, nlen, rp_multi)) {
+static void rpTrack(rpState *st, serverCommandProc *proc, const char *arg, size_t alen, int argc) {
+    if (proc == multiCommand) {
         st->in_multi = 1;
-    } else if (rpNameIs(name, nlen, rp_exec) || rpNameIs(name, nlen, rp_discard)) {
+    } else if (proc == execCommand || proc == discardCommand) {
         st->in_multi = 0;
-    } else if (rpNameIs(name, nlen, rp_select)) {
+    } else if (proc == selectCommand) {
         long long id;
         serverDb *db = NULL;
         if (!st->in_multi && argc == 2 && string2ll(arg, alen, &id) && id >= 0 && id < server.dbnum)
@@ -241,10 +241,9 @@ static void rpClassify(rpChunk *k, int idx, struct serverCommand *cmd, robj **ar
     }
     RP_GROW(k->bpos, k->nb, k->bcap, 16);
     k->bpos[k->nb++] = idx;
-    if (argc > 0 && sdsEncodedObject(argv[0])) {
-        int a = argc > 1 && sdsEncodedObject(argv[1]);
-        rpTrack(&k->st, objectGetVal(argv[0]), sdslen(objectGetVal(argv[0])), a ? objectGetVal(argv[1]) : NULL,
-                a ? sdslen(objectGetVal(argv[1])) : 0, argc);
+    if (cmd) {
+        sds arg = cmd->proc == selectCommand && argc == 2 && sdsEncodedObject(argv[1]) ? objectGetVal(argv[1]) : NULL;
+        rpTrack(&k->st, cmd->proc, arg, arg ? sdslen(arg) : 0, argc);
     }
 }
 
@@ -297,7 +296,8 @@ static int rpScan(client *c, rpState st) {
         }
         k->n++;
         total++;
-        rpTrack(&st, name, nlen, arg, alen, (int)n);
+        serverCommandProc *control = rpScanControl(name, nlen);
+        if (control) rpTrack(&st, control, arg, alen, (int)n);
         p = q;
     }
     rp.nchunks = t + 1;

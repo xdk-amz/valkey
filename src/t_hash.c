@@ -1720,8 +1720,7 @@ void hsetCommand(client *c) {
     ectx->dirty += (c->argc - 2) / 2;
 
     /* HMSET (deprecated) and HSET return value is different. */
-    char *cmdname = objectGetVal(c->argv[0]);
-    if (cmdname[1] == 's' || cmdname[1] == 'S') {
+    if (c->cmd == server.hset_cmd) {
         /* HSET */
         addReplyLongLong(c, created);
     } else {

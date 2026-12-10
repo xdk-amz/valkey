@@ -2329,7 +2329,7 @@ void xreadCommand(client *c) {
     streamID static_ids[STREAMID_STATIC_VECTOR_LEN];
     streamID *ids = static_ids;
     streamCG **groups = NULL;
-    int xreadgroup = sdslen(objectGetVal(c->argv[0])) == 10; /* XREAD or XREADGROUP? */
+    int xreadgroup = c->cmd == server.xreadgroup_cmd;
     robj *groupname = NULL;
     robj *consumername = NULL;
 

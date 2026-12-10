@@ -3675,16 +3675,18 @@ sds replicationSendAuth(connection *conn, const char *user, size_t user_len, con
     return sendCommandArgv(conn, argc, args, lens);
 }
 
+sds catSelectCommand(sds buf, int dictid) {
+    char llstr[LONG_STR_SIZE];
+    int len = ll2string(llstr, sizeof(llstr), dictid);
+    return sdscatfmt(buf, "%S$%i\r\n%s\r\n", shared.select_prefix, len, llstr);
+}
+
 robj *generateSelectCommand(int dictid) {
     /* For a few DBs we have pre-computed SELECT command. */
     if (dictid >= 0 && dictid < PROTO_SHARED_SELECT_CMDS) {
         return shared.select[dictid];
     }
-    char llstr[LONG_STR_SIZE];
-    int dictid_len;
-    dictid_len = ll2string(llstr, sizeof(llstr), dictid);
-    return createObject(
-        OBJ_STRING, sdscatfmt(sdsempty(), "*2\r\n$6\r\nSELECT\r\n$%i\r\n%s\r\n", dictid_len, llstr));
+    return createObject(OBJ_STRING, catSelectCommand(sdsempty(), dictid));
 }
 
 static int dualChannelReplHandleHandshake(connection *conn, sds *err) {
