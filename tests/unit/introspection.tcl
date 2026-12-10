@@ -881,6 +881,28 @@ start_server {tags {"introspection"}} {
         assert_equal [expr $cmd6+3] $cmd7
     }
 
+    test {CLIENT INFO attributes commands nested inside EVAL and EXEC to the caller} {
+        r del nested{t}
+        set before [get_field_in_client_info [r client info] "tot-cmds"]
+        r multi
+        assert_equal QUEUED [r eval {
+            local added = server.call('SADD', KEYS[1], 'member')
+            local err = server.pcall('GET', KEYS[1])
+            return {added, err.err, server.call('SCARD', KEYS[1])}
+        } 1 nested{t}]
+        set reply [r exec]
+        assert_equal 1 [llength $reply]
+        lassign [lindex $reply 0] added err size
+        assert_equal 1 $added
+        assert_match {WRONGTYPE*} $err
+        assert_equal 1 $size
+        assert_equal 1 [r scard nested{t}]
+
+        # The first CLIENT INFO, MULTI, EXEC, EVAL, its three calls and SCARD.
+        set after [get_field_in_client_info [r client info] "tot-cmds"]
+        assert_equal 8 [expr {$after - $before}]
+    }
+
     test {CLIENT KILL with illegal arguments} {
         assert_error "ERR wrong number of arguments for 'client|kill' command" {r client kill}
         assert_error "ERR syntax error*" {r client kill id 10 wrong_arg}

@@ -4476,14 +4476,17 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
 void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
 
-    ectx->in_call++;
+    /* Nested execution restores the caller's context before returning. Keep the
+     * binding for this frame, reading its fields as the command updates them. */
+    execContext *const ctx = ectx;
+    ctx->in_call++;
 
     long long dirty;
     struct ClientFlags client_old_flags = c->flag;
 
     struct serverCommand *real_cmd = c->realcmd;
-    client *prev_client = ectx->executing_client;
-    ectx->executing_client = c;
+    client *prev_client = ctx->executing_client;
+    ctx->executing_client = c;
 
     /* When call() is issued during loading the AOF we don't want commands called
      * from module, exec or LUA to go into the commandlog or to populate statistics. */
@@ -4517,7 +4520,7 @@ void call(client *c, int flags) {
      * In that case, the module is in charge of propagation. */
 
     /* Call the command. */
-    dirty = ectx->dirty;
+    dirty = ctx->dirty;
     long long old_primary_repl_offset = server.primary_repl_offset;
     incrCommandStatsOnError(NULL, 0);
 
@@ -4593,7 +4596,7 @@ void call(client *c, int flags) {
 
     valkey_commands_trace(valkey_commands, command_call, getClientConnType(c), getClientPeerId(c), getClientSockname(c), real_cmd->declared_name, duration);
     c->duration += duration;
-    dirty = ectx->dirty - dirty;
+    dirty = ctx->dirty - dirty;
     if (dirty < 0) dirty = 0;
 
     /* Update failed command calls if required. */
@@ -4633,7 +4636,7 @@ void call(client *c, int flags) {
         } else {
             latencyTraceIfNeeded(server, command, duration);
         }
-        if (ectx->execution_nesting == 0) {
+        if (ctx->execution_nesting == 0) {
             durationAddSample(EL_DURATION_TYPE_CMD, duration);
             /* Attribute command execution latency for high-priority client connections. */
             if (connIsPriority(c->conn)) {
@@ -4716,19 +4719,19 @@ void call(client *c, int flags) {
         /* We use the tracking flag of the original external client that
          * triggered the command, but we take the keys from the actual command
          * being executed. */
-        if (ectx->current_client && (ectx->current_client->flag.tracking) &&
-            !(ectx->current_client->flag.tracking_bcast)) {
-            trackingRememberKeys(ectx->current_client, c);
+        if (ctx->current_client && (ctx->current_client->flag.tracking) &&
+            !(ctx->current_client->flag.tracking_bcast)) {
+            trackingRememberKeys(ctx->current_client, c);
         }
     }
 
     if (!c->flag.blocked) {
-        /* Modules may call commands in cron, in which case ectx->current_client
+        /* Modules may call commands in cron, in which case ctx->current_client
          * is not set. */
-        if (ectx->current_client) {
-            ectx->current_client->commands_processed++;
+        if (ctx->current_client) {
+            ctx->current_client->commands_processed++;
         }
-        ectx->stat_numcommands++;
+        ctx->stat_numcommands++;
     }
 
     /* Do some maintenance job and cleanup */
@@ -4744,8 +4747,8 @@ void call(client *c, int flags) {
         server.client_pause_in_transaction = 0;
     }
 
-    ectx->executing_client = prev_client;
-    ectx->in_call--;
+    ctx->executing_client = prev_client;
+    ctx->in_call--;
 }
 
 /* Used when a command that is ready for execution needs to be rejected, due to
