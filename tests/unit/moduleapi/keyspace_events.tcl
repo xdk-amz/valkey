@@ -196,3 +196,24 @@ start_server {tags {"modules external:skip"}} {
         assert_equal -1 [r pttl b{t}]
     }
 }
+
+start_server {tags {"modules external:skip"}} {
+    test {MSET clears an unlink callback's TTL after OnLoad fails} {
+        r select 0
+        set module [file normalize tests/modules/msetunlink.so]
+        r module load $module
+        r set companion{t} original
+        assert_error {*module initialization failed*} {
+            r module load $module trigger{t} companion{t} control{t}
+        }
+        assert_equal msetunlnk [r type trigger{t}]
+
+        r set control{t} replaced
+        assert_morethan [r pttl companion{t}] 0
+        assert_equal 1 [r persist companion{t}]
+
+        assert_equal OK [r mset trigger{t} first companion{t} second]
+        assert_equal {first second} [r mget trigger{t} companion{t}]
+        assert_equal -1 [r pttl companion{t}]
+    }
+}
