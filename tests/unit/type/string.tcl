@@ -9,55 +9,55 @@ start_server {tags {"string"}} {
         r get x
     } {}
 
-    # Encode a command as a RESP array of bulk strings.
-    proc string_resp_command {args} {
-        set s "*[llength $args]\r\n"
-        foreach a $args {append s "\$[string length $a]\r\n$a\r\n"}
-        return $s
-    }
-
     foreach short {0 1} {
         test "GET reply that ends [expr {$short ? {one byte past} : {exactly at}}] the end of the reply buffer" {
-            # Plain reply buffers, so the reply buffer offsets below are byte counts.
-            set saved {}
-            foreach name {min-io-threads-avoid-copy-reply min-string-size-avoid-copy-reply min-string-size-avoid-copy-reply-threaded} {
-                lappend saved $name [lindex [r config get $name] 1]
-                r config set $name 0
+            # The reply buffer offsets below are byte counts, so the buffer must be plain and keep its size:
+            # copy avoidance off, whatever mode the suite runs in, and no reply buffer resizing by the cron.
+            set saved_mode [lindex [r config get avoid-copy-reply-mode] 1]
+            set rd {}
+            try {
+                r debug replybuffer resizing 0
+                r config set avoid-copy-reply-mode off
+
+                # Binary target value: NULs and CRLFs inside the payload. One hash tag keeps both keys in one
+                # slot in cluster mode.
+                set target [string repeat "ab\r\n\x00cd\x01" 16]
+                r set "{boundary}target" $target
+
+                set rd [valkey [srv 0 host] [srv 0 port] 1 $::tls]
+                if {!$::singledb} {
+                    $rd select 9
+                    assert_equal OK [$rd read]
+                }
+                $rd client id
+                set id [$rd read]
+                $rd multi
+                assert_equal OK [$rd read]
+                $rd get "{boundary}filler"
+                assert_equal QUEUED [$rd read]
+                $rd get "{boundary}target"
+                assert_equal QUEUED [$rd read]
+                $rd client info
+                assert_equal QUEUED [$rd read]
+                # Every reply so far has been read, so EXEC's reply starts in an empty buffer. CLIENT LIST waits
+                # out a write of those replies still with an IO thread, and gives the buffer size.
+                assert {[regexp {rbs=(\d+)} [r client list id $id] -> rbs]}
+
+                # EXEC's reply up to CLIENT INFO: the array length, the filler bulk and the target bulk.
+                set target_frame [expr {6 + 128 + 2}]
+                set filler_frame [expr {$rbs + $short - 4 - $target_frame}]
+                set flen [expr {$filler_frame - 10}]
+                assert_equal 5 [string length $flen]
+                set filler [string repeat "x" $flen]
+                r set "{boundary}filler" $filler
+
+                $rd exec
+                lassign [$rd read] got_filler got_target info
+            } finally {
+                if {$rd ne {}} {$rd close}
+                r config set avoid-copy-reply-mode $saved_mode
+                r debug replybuffer resizing 1
             }
-            # A fresh client's reply buffer size.
-            set probe [valkey [srv 0 host] [srv 0 port] 1 $::tls]
-            $probe client info
-            assert {[regexp {rbs=(\d+)} [$probe read] -> rbs]}
-            $probe close
-
-            # Binary target value: NULs and CRLFs inside the payload.
-            set target [string repeat "ab\r\n\x00cd\x01" 16]
-            r set boundary:target $target
-            # Replies in the buffer when the target's reply ends: +OK for SELECT (when not singledb) and MULTI,
-            # +QUEUED for the three queued commands, EXEC's array length, the filler bulk and the target bulk.
-            set before [expr {($::singledb ? 5 : 10) + 3 * 9 + 4}]
-            set target_frame [expr {6 + 128 + 2}]
-            set filler_frame [expr {$rbs + $short - $before - $target_frame}]
-            set flen [expr {$filler_frame - 10}]
-            assert_equal 5 [string length $flen]
-            set filler [string repeat "x" $flen]
-            r set boundary:filler $filler
-
-            # One write from a client that has sent nothing before, so the server queues every reply below
-            # before it writes any of them.
-            set rd [valkey [srv 0 host] [srv 0 port] 1 $::tls]
-            set pipeline ""
-            if {!$::singledb} {append pipeline [string_resp_command select 9]}
-            append pipeline [string_resp_command multi] [string_resp_command get boundary:filler] \
-                [string_resp_command get boundary:target] [string_resp_command client info] [string_resp_command exec]
-            $rd write $pipeline
-            $rd flush
-            if {!$::singledb} {assert_equal OK [$rd read]}
-            assert_equal OK [$rd read]
-            for {set j 0} {$j < 3} {incr j} {assert_equal QUEUED [$rd read]}
-            lassign [$rd read] got_filler got_target info
-            $rd close
-            foreach {name value} $saved {r config set $name $value}
 
             assert {$got_filler eq $filler}
             assert {$got_target eq $target}
@@ -68,7 +68,7 @@ start_server {tags {"string"}} {
             assert_equal $rbs $info_rbs
             assert_equal $rbs $obl
             assert_equal $short $oll
-        }
+        } {} {needs:debug}
     }
 
     foreach resp {2 3} {
@@ -76,16 +76,20 @@ start_server {tags {"string"}} {
             r set framing:empty ""
             r del framing:missing
             set rd [valkey_deferring_client]
+            # The harness may negotiate another protocol (--force-resp3), so the null expected is the one of
+            # the protocol HELLO reports.
             $rd hello $resp
-            $rd read
+            set proto [dict get [$rd read] proto]
             $rd readraw 1
             $rd get framing:empty
             $rd get framing:missing
             $rd flush
             set lines [list [$rd read] [$rd read] [$rd read]]
             $rd close
-            set lines
-        } [list {$0} {} [expr {$resp == 2 ? {$-1} : {_}}]]
+            assert_equal [list {$0} {} [expr {$proto == 2 ? {$-1} : {_}}]] $lines
+            # In the ordinary run each case gets the protocol it asks for, so both null encodings are covered.
+            if {!$::force_resp3} {assert_equal $resp $proto}
+        }
     }
 
     test {Very big payload in GET/SET} {
