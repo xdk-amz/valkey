@@ -123,10 +123,11 @@ int evictionPoolPopulate(serverDb *db, kvstore *samplekvs, struct evictionPoolEn
     /* We may get not found if there are no keys */
     if (slot == KVSTORE_INDEX_NOT_FOUND) return 0;
     count = kvstoreHashtableSampleEntries(samplekvs, slot, &samples[0], server.maxmemory_samples);
+    /* Overlap the independent object-header loads before scoring the samples in order. */
+    for (j = 0; j < count; j++) valkey_prefetch(samples[j]);
     for (j = 0; j < count; j++) {
         unsigned long long idle;
         robj *o = samples[j];
-        sds key = objectGetKey(o);
 
         /* Calculate the idle time according to the policy. This is called
          * idle just because the code initially handled LRU, but is in fact
@@ -178,6 +179,7 @@ int evictionPoolPopulate(serverDb *db, kvstore *samplekvs, struct evictionPoolEn
          * because allocating and deallocating this object is costly
          * (according to the profiler, not my fantasy. Remember:
          * premature optimization bla bla bla. */
+        sds key = objectGetKey(o);
         size_t klen = sdslen(key);
         if (klen > EVPOOL_CACHED_SDS_SIZE) {
             pool[k].key = sdsdup(key);

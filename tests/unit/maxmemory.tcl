@@ -701,3 +701,27 @@ start_server {tags {"maxmemory external:skip"}} {
     }
 }
 }
+
+start_server {tags {"maxmemory external:skip"} overrides {keyspace-shard-bits 0}} {
+    foreach keylen {255 256} {
+        test "LRU pool keeps the oldest candidate with a $keylen-byte key" {
+            r flushall
+            r config set maxmemory-policy allkeys-lru maxmemory-samples 64
+            r setrange source 1048575 x
+            set oldest [string repeat k $keylen]
+            r restore $oldest 0 [r dump source] idletime 3600
+
+            # A single table and a sample larger than the dataset score every
+            # key. More recent keys than pool slots exercise rejection and ties.
+            for {set i 0} {$i < 20} {incr i} {
+                r set fresh:$i v
+            }
+            set evicted [s evicted_keys]
+            r config set maxmemory [expr {[s used_memory] - 512 * 1024}]
+            assert_equal 0 [r exists $oldest]
+            r config set maxmemory 0
+            assert_equal [expr {$evicted + 1}] [s evicted_keys]
+            assert_equal 21 [r dbsize]
+        }
+    }
+}
