@@ -9,6 +9,35 @@ start_server {tags {"string"}} {
         r get x
     } {}
 
+    foreach resp {2 3} {
+        test "GET replies stay intact across the reply buffer boundary - RESP$resp" {
+            # Lengths around the shared bulk header sizes and the 128-byte value of the read cells, pipelined so
+            # the replies fill the 16 KB reply buffer and spill into the reply list several times.
+            set lens {0 1 9 10 31 32 99 100 127 128 129 1000 5000 16000}
+            foreach len $lens {
+                r set bufkey:$len [string repeat [format %c [expr {97 + $len % 26}]] $len]
+            }
+            set rd [valkey_deferring_client]
+            $rd hello $resp
+            $rd read
+            set sent {}
+            for {set j 0} {$j < 300} {incr j} {
+                set len [lindex $lens [expr {$j % [llength $lens]}]]
+                $rd get bufkey:$len
+                lappend sent $len
+            }
+            $rd get bufkey:missing
+            $rd flush
+            set bad 0
+            foreach len $sent {
+                if {[$rd read] ne [string repeat [format %c [expr {97 + $len % 26}]] $len]} {incr bad}
+            }
+            set missing [$rd read]
+            $rd close
+            list $bad $missing
+        } {0 {}}
+    }
+
     test {Very big payload in GET/SET} {
         set buf [string repeat "abcd" 1000000]
         r set foo $buf
