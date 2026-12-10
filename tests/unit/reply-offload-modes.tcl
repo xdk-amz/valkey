@@ -112,3 +112,159 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
         assert_equal PONG [r ping]
     }
 }
+
+# io-threads 1: the copy-avoidance answer comes from the mode, thread count and size, and the client; every
+# reply stays byte-exact and the counter moves exactly when a reference is queued.
+
+# The counter read from the stats section alone: a full INFO reply can itself pass the size threshold.
+proc roi1_avoided {} {
+    return [getInfoProperty [r info stats] reply_copy_avoided]
+}
+
+start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} overrides {io-threads 1 enable-debug-command yes save ""}} {
+    assert_equal {io-threads 1} [r config get io-threads]
+    r client setname reply-offload-iot1
+
+    test {io-threads 1, static mode: the size threshold is the exact boundary} {
+        r config set avoid-copy-reply-mode static
+        assert_equal {min-string-size-avoid-copy-reply 16384} [r config get min-string-size-avoid-copy-reply]
+        foreach {nbytes moves} {16383 0 16384 1 16385 1} {
+            set v [mkbig $nbytes]
+            r set k$nbytes $v
+            set before [roi1_avoided]
+            assert_equal $v [r get k$nbytes]
+            if {$moves} {
+                assert_morethan [roi1_avoided] $before
+            } else {
+                assert_equal $before [roi1_avoided]
+            }
+        }
+        r config set min-string-size-avoid-copy-reply 1000
+        foreach {nbytes moves} {999 0 1000 1} {
+            set v [mkbig $nbytes]
+            r set s$nbytes $v
+            set before [roi1_avoided]
+            assert_equal $v [r get s$nbytes]
+            if {$moves} {
+                assert_morethan [roi1_avoided] $before
+            } else {
+                assert_equal $before [roi1_avoided]
+            }
+        }
+        r config set min-string-size-avoid-copy-reply 16384
+    }
+
+    test {io-threads 1, static mode: shared status and integer replies are never referenced} {
+        r config set avoid-copy-reply-mode static
+        r del st
+        r sadd st m1
+        set before [roi1_avoided]
+        assert_equal OK [r set plain v]
+        assert_equal 1 [r sismember st m1]
+        assert_equal 0 [r sismember st missing]
+        assert_equal 1 [r exists plain]
+        assert_equal $before [roi1_avoided]
+        # Shared replies are embedded strings, so even a floor of one byte copies them; a raw value of a
+        # few bytes is referenced at that floor.
+        r config set min-string-size-avoid-copy-reply 1
+        set before [roi1_avoided]
+        assert_equal OK [r set plain v]
+        assert_equal 0 [r sismember st missing]
+        assert_equal 1 [r exists plain]
+        assert_equal $before [roi1_avoided]
+        r set raw [mkbig 2]
+        r append raw [string index [mkbig 3] 2] ;# APPEND leaves a raw-encoded value
+        set before [roi1_avoided]
+        assert_equal [mkbig 3] [r get raw]
+        assert_morethan [roi1_avoided] $before
+        r config set min-string-size-avoid-copy-reply 16384
+        set before [roi1_avoided]
+        assert_equal OK [r set plain v]
+        assert_equal $before [roi1_avoided]
+    }
+
+    test {io-threads 1: min-io-threads-avoid-copy-reply 1 takes every size, byte-exact} {
+        r config set avoid-copy-reply-mode static
+        r config set min-io-threads-avoid-copy-reply 1
+        foreach nbytes {200 1000 4096 70000} {
+            set v [mkbig $nbytes]
+            r set m$nbytes $v
+            set before [roi1_avoided]
+            assert_equal $v [r get m$nbytes]
+            assert_morethan [roi1_avoided] $before
+        }
+        r config set min-io-threads-avoid-copy-reply 7
+        set v [mkbig 200]
+        set before [roi1_avoided]
+        assert_equal $v [r get m200]
+        assert_equal $before [roi1_avoided]
+    }
+
+    test {io-threads 1, adaptive mode: engaged and released floors give the same boundary} {
+        r config set avoid-copy-reply-mode adaptive
+        r debug copy-avoid engage 2048
+        foreach {nbytes moves} {2047 0 2048 1} {
+            set v [mkbig $nbytes]
+            r set a$nbytes $v
+            set before [roi1_avoided]
+            assert_equal $v [r get a$nbytes]
+            if {$moves} {
+                assert_morethan [roi1_avoided] $before
+            } else {
+                assert_equal $before [roi1_avoided]
+            }
+        }
+        r debug copy-avoid release 2147483647
+        set v [mkbig 2048]
+        set before [roi1_avoided]
+        assert_equal $v [r get a2048]
+        assert_equal $before [roi1_avoided]
+        r config set avoid-copy-reply-mode static
+    }
+
+    test {io-threads 1: RESP3 replies stay exact around the threshold} {
+        r hello 3
+        foreach nbytes {16383 16384} {
+            set v [mkbig $nbytes]
+            r set r3$nbytes $v
+            assert_equal $v [r get r3$nbytes]
+        }
+        r hset r3h f [mkbig 16384]
+        assert_equal [mkbig 16384] [r hget r3h f]
+        r hello 2
+    }
+
+    test {io-threads 1: arguments are freed after each command and stored values keep their bytes} {
+        # Values installed from argv outlive the command's argv; rewritten argv (SET EX becomes PXAT on
+        # propagation) and MULTI/EXEC free their own argv arrays.
+        r flushall
+        for {set i 0} {$i < 2000} {incr i} {
+            r set fk$i [mkbig [expr {16 + $i % 200}]] ex 1000
+        }
+        r multi
+        for {set i 0} {$i < 50} {incr i} { r get fk$i }
+        set res [r exec]
+        for {set i 0} {$i < 50} {incr i} { assert_equal [mkbig [expr {16 + $i % 200}]] [lindex $res $i] }
+        for {set i 0} {$i < 2000} {incr i 97} {
+            assert_equal [mkbig [expr {16 + $i % 200}]] [r get fk$i]
+            assert_range [r ttl fk$i] 900 1000
+        }
+        assert_equal 2000 [r dbsize]
+        assert_equal [r eval {return redis.call('get', KEYS[1])} 1 fk7] [mkbig 23]
+    }
+
+    test {io-threads 1 -> 4 -> 1: replies stay exact across the thread-count change} {
+        set v [mkbig 20000]
+        r set flip $v
+        set rd [valkey_deferring_client]
+        foreach n {4 1 4 1} {
+            assert_equal OK [r config set io-threads $n]
+            for {set i 0} {$i < 20} {incr i} { $rd get flip }
+            $rd flush
+            for {set i 0} {$i < 20} {incr i} { assert_equal $v [$rd read] }
+            assert_equal 0 [r sismember nosuch m]
+        }
+        $rd close
+        assert_equal {io-threads 1} [r config get io-threads]
+    }
+}

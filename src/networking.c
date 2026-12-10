@@ -347,6 +347,32 @@ static int isCopyAvoidPreferred(client *c, robj *obj) {
         if (obj->encoding != OBJ_ENCODING_RAW) return 0;
         if (obj->refcount == OBJ_STATIC_REFCOUNT) return 0;
     }
+
+    /* The answer is this mode, thread-count and size test AND the client test below. Both are free of
+     * side effects, so the cheap one runs first: at io-threads 1 most replies (shared ones such as :0 or
+     * +OK, and every string under the size floor) are answered without touching the client. */
+    int preferred;
+    if (server.copy_avoid_mode == COPY_AVOID_MODE_ADAPTIVE) {
+        /* NULL asks whether plain reply buffers may carry references. */
+        if (!obj)
+            preferred = server.copy_avoid_engaged;
+        else
+            preferred = sdslen(objectGetVal(obj)) >= (size_t)server.copy_avoid_current_floor;
+    } else if (server.min_io_threads_copy_avoid && server.io_threads_num >= server.min_io_threads_copy_avoid) {
+        /* Copy avoidance is preferred for any string size starting certain number of I/O threads  */
+        preferred = 1;
+    } else if (!obj) {
+        preferred = 0;
+    } else if (server.io_threads_num == 1) {
+        /* Main thread only. No I/O threads. Copy avoidance is preferred starting certain string size */
+        preferred = server.min_string_size_copy_avoid && sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid;
+    } else {
+        /* Main thread + I/O threads */
+        preferred = server.min_string_size_copy_avoid_threaded &&
+                    sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid_threaded;
+    }
+    if (!preferred) return 0;
+
     if (c->flag.fake || c->flag.executor || isDeferredReplyEnabled(c)) return 0;
     /* Skip copy avoidance when push bytes would be deferred into pending_push_messages. */
     if (shouldDeferPushMessage(c)) return 0;
@@ -354,24 +380,7 @@ static int isCopyAvoidPreferred(client *c, robj *obj) {
     int type = getClientType(c);
     if (type != CLIENT_TYPE_NORMAL && type != CLIENT_TYPE_PUBSUB) return 0;
 
-    if (server.copy_avoid_mode == COPY_AVOID_MODE_ADAPTIVE) {
-        /* NULL asks whether plain reply buffers may carry references. */
-        if (!obj) return server.copy_avoid_engaged;
-        return sdslen(objectGetVal(obj)) >= (size_t)server.copy_avoid_current_floor;
-    }
-
-    /* Copy avoidance is preferred for any string size starting certain number of I/O threads  */
-    if (server.min_io_threads_copy_avoid && server.io_threads_num >= server.min_io_threads_copy_avoid) return 1;
-
-    if (!obj) return 0;
-
-    /* Main thread only. No I/O threads */
-    if (server.io_threads_num == 1) {
-        /* Copy avoidance is preferred starting certain string size */
-        return server.min_string_size_copy_avoid && sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid;
-    }
-    /* Main thread + I/O threads */
-    return server.min_string_size_copy_avoid_threaded && sdslen(objectGetVal(obj)) >= (size_t)server.min_string_size_copy_avoid_threaded;
+    return preferred;
 }
 
 client *createClient(connection *conn) {
@@ -2255,6 +2264,20 @@ void freeClientOriginalArgv(client *c) {
 
 void freeClientArgv(client *c) {
     if ((c->flag.argv_borrowed || c->flag.executor) && !c->original_argv) {
+        goto clear;
+    }
+
+    /* No IO thread to free on: the offload calls below would all decline, and a string argument's
+     * off-main free reaches decrRefCount on every branch, so free as single-threaded code does. */
+    if (server.active_io_threads_num <= 1) {
+        for (int j = 0; j < c->argc; j++) {
+            robj *o = c->argv[j];
+            if (o && o->type == OBJ_STRING)
+                decrRefCount(o);
+            else
+                freeValueNeverOnMain(NULL, o, -1);
+        }
+        zfree(c->argv);
         goto clear;
     }
 

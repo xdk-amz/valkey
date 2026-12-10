@@ -1684,11 +1684,13 @@ static int fpReadmit(client *c) {
  * (MULTI, WATCH, a name, a subscription, ...), keeps the flag and is retried after its next command;
  * only a client that can never join drops it. */
 int fastpathReadmitAuthenticated(client *c) {
+    /* Admission needs staged mode; the flag is kept until it starts. Tested first: at io-threads 1 it is
+     * the answer for every read, and a never-eligible client's flag is cleared on its first call after. */
+    if (!fp_staged_admit) return 0;
     if (c->flag.fastpath || c->flag.executor || fpNeverEligible(c)) {
         c->flag.fp_readmit = 0;
         return 0;
     }
-    if (!fp_staged_admit) return 0; /* admission needs staged mode; the flag is kept until it starts */
     if (!fpQuiescent(c) || (c->flag.partitioned && c->flag.pending_read)) return 0;
     if (!fpSessionEligible(c)) return 0;
     int was_partitioned = c->flag.partitioned;

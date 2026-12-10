@@ -151,3 +151,35 @@ start_server {tags {"fastpath readmit external:skip tls:skip"} overrides {io-thr
         fprm_wait_fastpath_clients 0
     }
 }
+
+# A client that connects while io-threads is 1 is turned away (no staged mode) and keeps its readmit flag;
+# it joins once the thread count rises and a command of its own runs, and leaves again when it falls.
+start_server {tags {"fastpath readmit external:skip tls:skip"} overrides {io-threads 1 io-threads-always-active yes}} {
+    r client setname fprm-control
+    r select 0
+
+    proc fprm_ping_until_fastpath {fd n} {
+        wait_for_condition 100 50 {
+            [fprm_cmd $fd ping] eq {+PONG} && [fprm_fastpath_clients] == $n
+        } else {
+            fail "expected $n fast-path clients: [r info fastpath]"
+        }
+    }
+
+    test {Fast path readmit: a client connected at io-threads 1 joins after io-threads rises, and leaves when it falls} {
+        set a [fprm_socket]
+        for {set i 0} {$i < 20} {incr i} { assert_equal +PONG [fprm_cmd $a ping] }
+        assert_equal 0 [fprm_fastpath_clients]
+        assert_equal +OK [fprm_cmd $a set fprm:iot1 v1]
+        foreach n {4 1 4 1} {
+            assert_equal OK [r config set io-threads $n]
+            fprm_ping_until_fastpath $a [expr {$n > 1 ? 1 : 0}]
+            assert_equal +OK [fprm_cmd $a set fprm:iot1 v$n]
+            assert_equal {$2} [fprm_cmd $a get fprm:iot1]
+            assert_equal v$n [string trim [gets $a]]
+        }
+        close $a
+        fprm_wait_fastpath_clients 0
+        assert_equal {io-threads 1} [r config get io-threads]
+    }
+}
