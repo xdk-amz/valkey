@@ -486,9 +486,12 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
     bgIteration_dbEntryModified(*valref);
     /* A persistent entry has nothing to remove from the expires index. Keep the
      * key lookup for cluster slot bookkeeping and for module notifications,
-     * which can act on the key during insertion. */
+     * which can act on the key during insertion. A miss can also advance a rehash
+     * and change active expiry order. Lanes cannot use the database-wide rehash
+     * count until their per-shard changes have been reconciled. */
     if (!(flags & SETKEY_KEEPTTL) &&
-        (server.cluster_enabled || moduleNotifyKeyspaceSubscribersCnt() || objectGetExpire(*valref) != EXPIRY_NONE))
+        (server.cluster_enabled || exec_lane || repl_apply_in_lane || kvstoreHashtableRehashingCount(db->expires) ||
+         moduleNotifyKeyspaceSubscribersCnt() || objectGetExpire(*valref) != EXPIRY_NONE))
         removeExpire(db, key);
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
 }

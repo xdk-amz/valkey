@@ -286,6 +286,34 @@ start_server {tags {"string"}} {
         r del $other
     }
 
+    test {Failed NX preserves the list and a clearing MSET removes the expires entry} {
+        r flushdb
+        set db [get_field_in_client_info [r client info] db]
+        set deadline [expr {[clock milliseconds] + 3600000}]
+        r set sentinel{t} value pxat $deadline
+
+        foreach key [list "s{t}" "[string repeat long 32]{t}"] {
+            foreach pairs [list [list $key last] [list $key first $key last]] {
+                r lpush $key old
+                r pexpireat $key $deadline
+                assert_equal {} [r set $key skipped nx]
+                assert_equal old [r lrange $key 0 -1]
+                assert_equal $deadline [r pexpiretime $key]
+                assert_equal OK [r set $key new keepttl]
+                assert_equal $deadline [r pexpiretime $key]
+                assert_match "*db$db:keys=2,expires=2,*" [r info keyspace]
+
+                assert_equal OK [r mset {*}$pairs]
+                assert_match "*db$db:keys=2,expires=1,*" [r info keyspace]
+                assert_equal last [r get $key]
+                assert_equal -1 [r pexpiretime $key]
+                assert_equal $deadline [r pexpiretime sentinel{t}]
+                r del $key
+            }
+        }
+        r del sentinel{t}
+    }
+
     test {MSET/MSETNX wrong number of args} {
         assert_error {*wrong number of arguments for 'mset' command} {r mset x{t} 10 y{t} "foo bar" z{t}}
         assert_error {*wrong number of arguments for 'msetnx' command} {r msetnx x{t} 20 y{t} "foo bar" z{t}}
@@ -1381,4 +1409,50 @@ if {[string match {*jemalloc*} [s mem_allocator]]} {
         assert_equal 22222 [r get nk2]
     } {}
 
+}
+
+start_server {tags {"string" "external:skip" "cluster:skip"} overrides {
+    hash-seed expiry-order keyspace-shard-bits 0 activerehashing no notify-keyspace-events Ex
+}} {
+    test {A persistent SET advances expiry rehashing like a PERSIST miss} {
+        r select 0
+        set indexes {}
+        set orders {}
+        foreach command {{persist stable} {set stable value}} {
+            r flushdb
+            r debug set-active-expire 0
+            r set stable value
+            # Stop at the start of a resize, independently of the bucket capacity.
+            for {set i 1} {$i <= 1024} {incr i} {
+                r set v$i value px 1
+                if {$i >= 200 && [string match "*Expires HT*rehashing index: 0\n*" [r debug htstats 0]]} break
+            }
+            assert {$i <= 1024}
+
+            r {*}$command
+            assert {[regexp {Expires HT.*?rehashing index: (-?\d+)} [r debug htstats 0] -> index]}
+            lappend indexes $index
+            # Finish the resize using only misses on this persistent key.
+            for {set j 1} {$j < 256} {incr j} {
+                r {*}$command
+            }
+            set sub [valkey_deferring_client]
+            subscribe $sub __keyevent@0__:expired
+            after 2
+            r debug set-active-expire 1
+            wait_for_condition 100 50 {
+                [r dbsize] == 1
+            } else {
+                fail "Active expiry did not drain the volatile keys"
+            }
+            set events {}
+            for {set j 0} {$j < 16} {incr j} {
+                lappend events [lindex [$sub read] 2]
+            }
+            $sub close
+            lappend orders $events
+        }
+        assert_equal [lindex $orders 0] [lindex $orders 1]
+        assert_equal [lindex $indexes 0] [lindex $indexes 1]
+    } {} {needs:debug}
 }
