@@ -1421,6 +1421,8 @@ start_server {tags {"string" "external:skip" "cluster:skip"} overrides {
         foreach command {{persist stable} {set stable value}} {
             r flushdb
             r debug set-active-expire 0
+            # Keep cron from resizing the tables between client commands.
+            r debug pause-cron 1
             r set stable value
             # Stop at the start of a resize, independently of the bucket capacity.
             for {set i 1} {$i <= 1024} {incr i} {
@@ -1439,6 +1441,7 @@ start_server {tags {"string" "external:skip" "cluster:skip"} overrides {
             set sub [valkey_deferring_client]
             subscribe $sub __keyevent@0__:expired
             after 2
+            r debug pause-cron 0
             r debug set-active-expire 1
             wait_for_condition 100 50 {
                 [r dbsize] == 1
