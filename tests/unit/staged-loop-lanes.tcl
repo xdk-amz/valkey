@@ -1167,3 +1167,118 @@ foreach {lanes aof} {no yes yes yes yes no} {
         }
     }
 }
+
+# rename-command can bind another built-in to a lane command's name. Only the name's own
+# implementation runs on a lane: XACK under the XLEN spelling stays on main, the renamed-away XLEN
+# stays on main, and an ordinary lane command keeps its lane.
+start_server [list tags {"staged-loop external:skip tls:skip"} \
+    overrides {io-threads 5 keyspace-shard-bits 10 io-threads-parallel-writes-min 1} \
+    config_lines [list rename-command "XLEN PWLXLEN" rename-command "XACK XLEN"]] {
+    r client setname pwl-control
+    r select 0
+    r config set notify-keyspace-events ""
+    set host [srv 0 host]
+    set port [srv 0 port]
+
+    test {Write lanes: a built-in renamed onto a lane command's name runs on main} {
+        set n 16
+        for {set k 0} {$k < $n} {incr k} {
+            r xadd pwl:x$k 1-1 f v
+            r xgroup create pwl:x$k g 0
+            r xreadgroup group g c streams pwl:x$k >
+            assert_equal 1 [lindex [r xpending pwl:x$k g] 0]
+        }
+        set fd [pwl_fast_socket r $host $port]
+
+        # XACK under the XLEN name: acknowledged on main.
+        set before [pwl_lane_entries r]
+        set buf ""
+        for {set k 0} {$k < $n} {incr k} { append buf [pwl_resp xlen pwl:x$k g 1-1] }
+        puts -nonewline $fd $buf
+        flush $fd
+        assert_equal [lrepeat $n {:1}] [pwl_read_replies $fd $n]
+        assert_equal 0 [expr {[pwl_lane_entries r] - $before}]
+        for {set k 0} {$k < $n} {incr k} {
+            assert_equal 0 [lindex [r xpending pwl:x$k g] 0]
+        }
+
+        # The real XLEN under its new name: also main.
+        set before [pwl_lane_entries r]
+        set buf ""
+        for {set k 0} {$k < $n} {incr k} { append buf [pwl_resp pwlxlen pwl:x$k] }
+        puts -nonewline $fd $buf
+        flush $fd
+        assert_equal [lrepeat $n {:1}] [pwl_read_replies $fd $n]
+        assert_equal 0 [expr {[pwl_lane_entries r] - $before}]
+
+        # An ordinary lane command on the same server keeps its lane.
+        set before [pwl_lane_entries r]
+        set buf ""
+        for {set k 0} {$k < $n} {incr k} { append buf [pwl_resp xrange pwl:x$k - +] }
+        puts -nonewline $fd $buf
+        flush $fd
+        assert_equal [lrepeat $n {{1-1 {f v}}}] [pwl_read_replies $fd $n]
+        assert_equal $n [expr {[pwl_lane_entries r] - $before}]
+        close $fd
+    }
+}
+
+# Lane stream traffic alone on a freshly reset slot: CLUSTER SLOT-STATS charges that slot and no
+# other, and a disabled interval adds nothing.
+start_cluster 1 1 {tags {"staged-loop cluster external:skip tls:skip"} overrides {io-threads 5 io-threads-parallel-writes-min 1}} {
+    R 0 config set notify-keyspace-events ""
+    R 1 config set notify-keyspace-events ""
+    R 0 client setname pwl-control
+
+    proc pwl_slot_stat {slot field} {
+        set stats [R 0 cluster slot-stats slotsrange $slot $slot]
+        return [dict get [lindex [lindex $stats 0] 1] $field]
+    }
+
+    # n lane XADDs to key on a fast-path socket; returns how many ran on a lane.
+    proc pwl_lane_xadds {key n} {
+        set fd [pwl_fast_socket [srv 0 client] [srv 0 host] [srv 0 port]]
+        set before [pwl_lane_entries [srv 0 client]]
+        set buf ""
+        for {set i 0} {$i < $n} {incr i} { append buf [pwl_resp xadd $key "*" f $i] }
+        puts -nonewline $fd $buf
+        flush $fd
+        set ids [pwl_read_replies $fd $n]
+        close $fd
+        foreach id $ids { assert {[regexp {^[0-9]+-[0-9]+$} $id]} }
+        return [expr {[pwl_lane_entries [srv 0 client]] - $before}]
+    }
+
+    test {Write lanes (cluster): lane XADDs charge CPU to their own freshly reset slot only} {
+        set key "{pwlslot}s"
+        set slot [R 0 cluster keyslot $key]
+        set ctl [R 0 cluster keyslot "{pwlctl}s"]
+        assert {$slot != $ctl}
+        R 0 config resetstat
+        assert_equal 0 [pwl_slot_stat $slot cpu-usec]
+        assert_equal 0 [pwl_slot_stat $ctl cpu-usec]
+
+        assert_equal 64 [pwl_lane_xadds $key 64]
+        # XLEN from this client runs on main and is charged too, so it comes before the reading.
+        assert_equal 64 [R 0 xlen $key]
+        set cpu [pwl_slot_stat $slot cpu-usec]
+        assert {$cpu > 0}
+        assert_equal 0 [pwl_slot_stat $ctl cpu-usec]
+        assert_equal 1 [pwl_slot_stat $slot key-count]
+
+        # Lanes still run while slot stats are off, and charge nothing.
+        R 0 config set cluster-slot-stats-enabled no
+        assert_equal 64 [pwl_lane_xadds $key 64]
+        R 0 config set cluster-slot-stats-enabled yes
+        assert_equal $cpu [pwl_slot_stat $slot cpu-usec]
+        assert_equal 0 [pwl_slot_stat $ctl cpu-usec]
+
+        wait_for_condition 100 50 {
+            [R 0 debug digest] eq [R 1 debug digest]
+        } else {
+            fail "primary and replica differ: [R 0 dbsize] vs [R 1 dbsize]"
+        }
+        R 1 readonly
+        assert_equal 128 [R 1 xlen $key]
+    }
+}
