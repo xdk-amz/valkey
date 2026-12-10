@@ -202,23 +202,36 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
 
     test {io-threads 1, adaptive mode: engaged and released floors give the same boundary} {
         r config set avoid-copy-reply-mode adaptive
+        r set a2047 [mkbig 2047]
+        r set a2048 [mkbig 2048]
+        # The sampler can move the floor between round trips, so each sampled state and its boundary are
+        # read inside one EXEC, which runs before the sampler can run again.
+        r multi
         r debug copy-avoid engage 2048
-        foreach {nbytes moves} {2047 0 2048 1} {
-            set v [mkbig $nbytes]
-            r set a$nbytes $v
-            set before [roi1_avoided]
-            assert_equal $v [r get a$nbytes]
-            if {$moves} {
-                assert_morethan [roi1_avoided] $before
-            } else {
-                assert_equal $before [roi1_avoided]
-            }
-        }
+        r info stats
+        r get a2047
+        r info stats
+        r get a2048
+        r info stats
+        lassign [r exec] ok i0 v2047 i1 v2048 i2
+        assert_equal OK $ok
+        assert_equal [mkbig 2047] $v2047
+        assert_equal [mkbig 2048] $v2048
+        set c0 [getInfoProperty $i0 reply_copy_avoided]
+        set c1 [getInfoProperty $i1 reply_copy_avoided]
+        set c2 [getInfoProperty $i2 reply_copy_avoided]
+        assert_equal $c0 $c1
+        assert_morethan $c2 $c1
+
+        r multi
         r debug copy-avoid release 2147483647
-        set v [mkbig 2048]
-        set before [roi1_avoided]
-        assert_equal $v [r get a2048]
-        assert_equal $before [roi1_avoided]
+        r info stats
+        r get a2048
+        r info stats
+        lassign [r exec] ok i0 v2048 i1
+        assert_equal OK $ok
+        assert_equal [mkbig 2048] $v2048
+        assert_equal [getInfoProperty $i0 reply_copy_avoided] [getInfoProperty $i1 reply_copy_avoided]
         r config set avoid-copy-reply-mode static
     }
 
@@ -266,5 +279,175 @@ start_server {tags {"reply-offload external:skip needs:debug logreqres:skip"} ov
         }
         $rd close
         assert_equal {io-threads 1} [r config get io-threads]
+    }
+}
+
+# Thread-count changes with work outstanding on the server: an output backlog that holds references to a
+# value replaced in the database before the backlog drains, copied replies, and a partly received command.
+# Each change of 1 -> 2 -> 8 -> 32 -> 8 -> 2 -> 1 happens with that work in place, then a mixed pipeline of
+# reads and writes runs and every reply is checked in order. Steps that keep the count (at 1 and at 8) are
+# the controls.
+
+proc roif_resp {args} {
+    set cmd "*[llength $args]\r\n"
+    foreach a $args { append cmd "$[string length $a]\r\n$a\r\n" }
+    return $cmd
+}
+
+# One RESP2 reply: a bulk string, a status/error/integer line, or a nested list.
+proc roif_read {fd} {
+    set line [gets $fd]
+    if {[string index $line end] eq "\r"} { set line [string range $line 0 end-1] }
+    switch -- [string index $line 0] {
+        {$} {
+            set n [string range $line 1 end]
+            if {$n < 0} { return {(nil)} }
+            set v [read $fd [expr {$n + 2}]]
+            return [string range $v 0 end-2]
+        }
+        {*} {
+            set n [string range $line 1 end]
+            if {$n < 0} { return {(nil)} }
+            set out {}
+            for {set i 0} {$i < $n} {incr i} { lappend out [roif_read $fd] }
+            return $out
+        }
+        default { return $line }
+    }
+}
+
+# A field of this client's CLIENT INFO line.
+proc roif_field {c name field} {
+    foreach line [split [$c client list] "\n"] {
+        if {[string match "*name=$name *" $line] && [regexp " $field=(\[0-9\]+)" $line -> v]} { return $v }
+    }
+    return -1
+}
+
+# One step: queue the backlog and the partial command, replace the referenced value, set io-threads to n,
+# then finish the command and run the mixed pipeline. Returns the next counter value.
+proc roif_step {fd n step ctr} {
+    set old [string repeat "o$step" [expr {4 * 1024 * 1024}]]
+    set new [string repeat "n$step" [expr {4 * 1024 * 1024}]]
+    r set roif:big $old
+    set buf ""
+    for {set i 0} {$i < 4} {incr i} { append buf [roif_resp get roif:big] }
+    append buf [roif_resp get roif:small] [roif_resp get roif:raw]
+    # The partial SET: its value is declared as four bytes, the first two ("v<step>") arrive now.
+    append buf "*3\r\n\$3\r\nSET\r\n\$9\r\nroif:part\r\n\$4\r\nv$step"
+    puts -nonewline $fd $buf
+    flush $fd
+    wait_for_condition 200 10 {
+        [roif_field r roif-flipper omem] > 0 && [roif_field r roif-flipper qbuf] > 0
+    } else {
+        fail "no backlog or partial command at step $step: [r client list]"
+    }
+    r set roif:big $new
+    assert_equal OK [r config set io-threads $n]
+
+    set m "m$step"
+    set buf "_$step\r\n"
+    append buf [roif_resp get roif:part]
+    append buf [roif_resp set roif:ex $m ex 1000]
+    append buf [roif_resp incr roif:ctr]
+    append buf [roif_resp mget roif:small roif:part roif:missing]
+    append buf [roif_resp hget roif:h f]
+    append buf [roif_resp sismember roif:s a] [roif_resp sismember roif:s zz]
+    append buf [roif_resp zrange roif:z 0 -1 withscores]
+    append buf [roif_resp lrange roif:l 0 -1]
+    append buf [roif_resp eval {return redis.call('get', KEYS[1])} 1 roif:ex]
+    append buf [roif_resp multi] [roif_resp set roif:m $m] [roif_resp get roif:m] [roif_resp exec]
+    append buf [roif_resp lpush roif:small x]
+    append buf [roif_resp get roif:big]
+    append buf [roif_resp get roif:raw]
+    puts -nonewline $fd $buf
+    flush $fd
+
+    for {set i 0} {$i < 4} {incr i} {
+        set got [roif_read $fd]
+        if {$got ne $old} { fail "step $step: backlog reply $i is not the replaced value ([string length $got] bytes)" }
+    }
+    assert_equal small [roif_read $fd]
+    assert_equal [string repeat r 300] [roif_read $fd]
+    assert_equal +OK [roif_read $fd]
+    assert_equal v${step}_$step [roif_read $fd]
+    assert_equal +OK [roif_read $fd]
+    incr ctr
+    assert_equal :$ctr [roif_read $fd]
+    assert_equal [list small v${step}_$step (nil)] [roif_read $fd]
+    assert_equal hv [roif_read $fd]
+    assert_equal :1 [roif_read $fd]
+    assert_equal :0 [roif_read $fd]
+    assert_equal {z1 1 z2 2} [roif_read $fd]
+    assert_equal {l1 l2 l3} [roif_read $fd]
+    assert_equal $m [roif_read $fd]
+    assert_equal +OK [roif_read $fd]
+    assert_equal +QUEUED [roif_read $fd]
+    assert_equal +QUEUED [roif_read $fd]
+    assert_equal [list +OK $m] [roif_read $fd]
+    assert_match {-WRONGTYPE*} [roif_read $fd]
+    set got [roif_read $fd]
+    if {$got ne $new} { fail "step $step: GET after the backlog is not the new value" }
+    assert_equal [string repeat r 300] [roif_read $fd]
+    return $ctr
+}
+
+foreach always {yes no} {
+    start_server [list tags {"reply-offload external:skip logreqres:skip"} overrides [list io-threads 1 io-threads-always-active $always save ""]] {
+        test "io-threads 1 -> 2 -> 8 -> 32 -> 8 -> 2 -> 1 with replies and a command outstanding (always-active $always)" {
+            r client setname roif-control
+            r set roif:small small
+            r set roif:raw [string repeat r 300]
+            r hset roif:h f hv
+            r sadd roif:s a b
+            r zadd roif:z 1 z1 2 z2
+            r rpush roif:l l1 l2 l3
+            set fd [socket [srv 0 host] [srv 0 port]]
+            fconfigure $fd -translation binary -blocking 1 -buffering full
+            puts -nonewline $fd [roif_resp client setname roif-flipper]
+            flush $fd
+            assert_equal +OK [roif_read $fd]
+            set ctr 0
+            set step 0
+            foreach n {1 2 8 8 32 8 2 1 1} {
+                set ctr [roif_step $fd $n [incr step] $ctr]
+                assert_equal [list io-threads $n] [r config get io-threads]
+            }
+            assert_equal $ctr [r get roif:ctr]
+            close $fd
+            assert_equal PONG [r ping]
+        }
+    }
+}
+
+# argv references at io-threads 1 and above: after a command, the client holds none of its arguments. A
+# value installed from an argument has one reference (the database's) once the command's argv is gone; a
+# reference the client kept would show as a second one.
+start_server {tags {"reply-offload external:skip logreqres:skip"} overrides {io-threads 1 io-threads-always-active yes save ""}} {
+    test {argv references are released after each command at io-threads 1, 8 and back to 1} {
+        r client setname roif-ownership
+        foreach n {1 8 1} {
+            assert_equal OK [r config set io-threads $n]
+            set v [string repeat "a$n" 150]
+            # SET installs its value argument; SET EX is rewritten for propagation (owned rewrite).
+            r set own:plain $v
+            r set own:ex $v ex 1000
+            r multi
+            r set own:multi $v
+            r exec
+            r eval {return redis.call('set', KEYS[1], ARGV[1])} 1 own:script $v
+            r hset own:h f [string repeat "h$n" 150]
+            foreach k {own:plain own:ex own:multi own:script} {
+                wait_for_condition 100 10 {
+                    [r object refcount $k] == 1
+                } else {
+                    fail "$k holds [r object refcount $k] references at io-threads $n"
+                }
+                assert_equal $v [r get $k]
+            }
+            assert_equal raw [r object encoding own:plain]
+            assert_range [r ttl own:ex] 900 1000
+            assert_equal [string repeat "h$n" 150] [r hget own:h f]
+        }
     }
 }
