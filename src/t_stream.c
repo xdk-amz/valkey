@@ -635,24 +635,48 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
      * in reverse order: we can just start from the end of the listpack, read
      * the entry, and jump back N times to seek the "flags" field to read
      * the stream full entry. */
-    lp = lpAppendInteger(lp, flags);
-    lp = lpAppendInteger(lp, id.ms - primary_id.ms);
-    lp = lpAppendInteger(lp, id.seq - primary_id.seq);
-    if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppendInteger(lp, numfields);
-    for (int64_t i = 0; i < numfields; i++) {
-        sds field = objectGetVal(argv[i * 2]), value = objectGetVal(argv[i * 2 + 1]);
-        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppend(lp, (unsigned char *)field, sdslen(field));
-        lp = lpAppend(lp, (unsigned char *)value, sdslen(value));
+    if (numfields == 1 && (flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
+        sds value = objectGetVal(argv[1]);
+        listpackEntry entry[] = {
+            {.lval = flags},
+            {.lval = id.ms - primary_id.ms},
+            {.lval = id.seq - primary_id.seq},
+            {.sval = (unsigned char *)value, .slen = sdslen(value)},
+            {.lval = 4}, /* flags, ms delta, sequence delta and value */
+        };
+        /* This batch is a fixed size, so growing it past what lpBatchAppend can
+         * encode must fail the build instead of its runtime assert. */
+        static_assert(sizeof(entry) / sizeof(entry[0]) <= LP_MAX_BATCH_SIZE, "batch too large for lpBatchAppend");
+        /* lpBatchAppend returns NULL only when the listpack would outgrow its
+         * 32-bit total-bytes header, which cannot happen here: a tail we append
+         * to holds less than node_max_bytes, node_max_bytes is clamped to
+         * STREAM_LISTPACK_MAX_SIZE above, a new node holds only this entry's
+         * fields, and an entry whose elements total more than
+         * STREAM_LISTPACK_MAX_SIZE is already rejected with ERANGE. Raising
+         * that cap fails this check rather than letting NULL reach raxInsert. */
+        static_assert(2ULL * STREAM_LISTPACK_MAX_SIZE + STREAM_LISTPACK_MAX_PRE_ALLOCATE < UINT32_MAX,
+                      "a tail listpack plus one entry must fit the listpack total-bytes header");
+        lp = lpBatchAppend(lp, entry, sizeof(entry) / sizeof(entry[0]));
+    } else {
+        lp = lpAppendInteger(lp, flags);
+        lp = lpAppendInteger(lp, id.ms - primary_id.ms);
+        lp = lpAppendInteger(lp, id.seq - primary_id.seq);
+        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppendInteger(lp, numfields);
+        for (int64_t i = 0; i < numfields; i++) {
+            sds field = objectGetVal(argv[i * 2]), value = objectGetVal(argv[i * 2 + 1]);
+            if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) lp = lpAppend(lp, (unsigned char *)field, sdslen(field));
+            lp = lpAppend(lp, (unsigned char *)value, sdslen(value));
+        }
+        /* Compute and store the lp-count field. */
+        int64_t lp_count = numfields;
+        lp_count += 3; /* Add the 3 fixed fields flags + ms-diff + seq-diff. */
+        if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
+            /* If the item is not compressed, it also has the fields other than
+             * the values, and an additional num-fields field. */
+            lp_count += numfields + 1;
+        }
+        lp = lpAppendInteger(lp, lp_count);
     }
-    /* Compute and store the lp-count field. */
-    int64_t lp_count = numfields;
-    lp_count += 3; /* Add the 3 fixed fields flags + ms-diff + seq-diff. */
-    if (!(flags & STREAM_ITEM_FLAG_SAMEFIELDS)) {
-        /* If the item is not compressed, it also has the fields other than
-         * the values, and an additional num-fields field. */
-        lp_count += numfields + 1;
-    }
-    lp = lpAppendInteger(lp, lp_count);
 
     /* Insert back into the tree in order to update the listpack pointer. */
     if (rax_lp != lp) raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);
@@ -2271,18 +2295,22 @@ void xaddCommand(client *c) {
             addReplyError(c, "Elements are too large to be stored");
         return;
     }
-    sds replyid = createStreamIDString(&id);
+    char replyid[STREAM_ID_STR_LEN];
+    int replyid_len = streamID2string(replyid, &id);
 
     notifyKeyspaceEvent(NOTIFY_STREAM, "xadd", c->argv[1], c->db->id);
     ectx->dirty++;
-    addReplyBulkCBuffer(c, replyid, sdslen(replyid));
+    addReplyBulkCBuffer(c, replyid, replyid_len);
+
+    bool generated_id = !parsed_args.id_given || !parsed_args.seq_given;
+    bool rewrite = (generated_id || parsed_args.approx_trim) && commandNeedsPropagationRewrite(c);
 
     /* Trim if needed. */
     if (parsed_args.trim_strategy != TRIM_STRATEGY_NONE) {
         if (streamTrim(s, &parsed_args)) {
             notifyKeyspaceEvent(NOTIFY_STREAM, "xtrim", c->argv[1], c->db->id);
         }
-        if (parsed_args.approx_trim) {
+        if (rewrite && parsed_args.approx_trim) {
             /* In case our trimming was limited (by LIMIT or by ~) we must
              * re-write the relevant trim argument to make sure there will be
              * no inconsistencies in AOF loading or in the replica.
@@ -2302,12 +2330,10 @@ void xaddCommand(client *c) {
 
     /* Let's rewrite the ID argument with the one actually generated for
      * AOF/replication propagation. */
-    if (!parsed_args.id_given || !parsed_args.seq_given) {
-        robj *idarg = createObject(OBJ_STRING, replyid);
+    if (rewrite && generated_id) {
+        robj *idarg = createStringObject(replyid, replyid_len);
         rewriteClientCommandArgument(c, idpos, idarg);
         decrRefCount(idarg);
-    } else {
-        sdsfree(replyid);
     }
 
     /* We need to signal to blocked clients that there is new data on this

@@ -67,6 +67,27 @@ start_server {
         assert_equal [lindex $items 1 1] {item 2 value b}
     }
 
+    test {XADD preserves single-field entries across tombstones and node rollover} {
+        set original [lindex [r config get stream-node-max-entries] 1]
+        r config set stream-node-max-entries 3
+        try {
+            r XADD rollover 1-9999 f 0
+            r XADD rollover 2-0 f 01
+            r XDEL rollover 1-9999
+            r XADD rollover 3-0 f "a\x00b"
+            r XADD rollover 4-0 f -1
+            assert_equal 2 [dict get [r XINFO STREAM rollover] radix-tree-keys]
+            set expected [list {2-0 {f 01}} [list 3-0 [list f "a\x00b"]] {4-0 {f -1}}]
+            assert_equal $expected [r XRANGE rollover - +]
+            assert_equal [lreverse $expected] [r XREVRANGE rollover + -]
+            assert_equal 2 [r XTRIM rollover MAXLEN ~ 1 LIMIT 2]
+            assert_equal {{4-0 {f -1}}} [r XRANGE rollover - +]
+            r DEL rollover
+        } finally {
+            assert_equal OK [r config set stream-node-max-entries $original]
+        }
+    }
+
     test {XADD IDs are incremental} {
         set id1 [r XADD mystream * item 1 value a]
         set id2 [r XADD mystream * item 2 value b]
@@ -1999,7 +2020,89 @@ start_server {tags {"stream"}} {
     } {ERR *smaller*}
 }
 
+start_server {tags {"stream needs:debug external:skip"} overrides {appendonly yes stream-node-max-entries 1}} {
+    test {XADD preserves generated IDs and approximate trims on AOF reload without replicas} {
+        assert_equal 0 [s connected_slaves]
+        assert_equal 0 [s repl_backlog_active]
+        for {set i 0} {$i < 10} {incr i} {
+            r XADD mylog MAXLEN ~ 5 LIMIT 100 * f $i
+        }
+        set ids [lmap entry [r XRANGE mylog - +] {lindex $entry 0}]
+        set digest [r debug digest]
+        assert_equal 5 [llength $ids]
+
+        # Replaying the approximate trim with larger nodes would retain all ten entries.
+        r config set stream-node-max-entries 100
+        r debug loadaof
+        assert_equal $ids [lmap entry [r XRANGE mylog - +] {lindex $entry 0}]
+        assert_equal $digest [r debug digest]
+    }
+}
+
+start_server {
+    tags {"stream needs:debug needs:repl external:skip"}
+    overrides {appendonly no repl-backlog-ttl 0 stream-node-max-entries 1}
+} {
+    start_server {overrides {stream-node-max-entries 100}} {
+        test {XADD preserves generated IDs and approximate trims on partial resync from the backlog} {
+            set primary [srv -1 client]
+            set replica [srv 0 client]
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+            wait_replica_online $primary
+            set partial_syncs [s -1 sync_partial_ok]
+
+            # Keep the replica from reconnecting until all the writes are in the backlog.
+            pause_process [srv 0 pid]
+            assert_equal 1 [$primary client kill type replica]
+            assert_equal 0 [s -1 connected_slaves]
+            assert_equal 1 [s -1 repl_backlog_active]
+            for {set i 0} {$i < 10} {incr i} {
+                $primary XADD mylog MAXLEN ~ 5 LIMIT 100 * f $i
+            }
+            resume_process [srv 0 pid]
+
+            wait_replica_online $primary
+            assert_equal [expr {$partial_syncs + 1}] [s -1 sync_partial_ok]
+            wait_for_ofs_sync $primary $replica
+            set ids [lmap entry [$primary XRANGE mylog - +] {lindex $entry 0}]
+            assert_equal 5 [llength $ids]
+            assert_equal $ids [lmap entry [$replica XRANGE mylog - +] {lindex $entry 0}]
+            assert_equal [$primary debug digest] [$replica debug digest]
+        }
+    }
+}
+
 start_server {tags {"stream"}} {
+    test {XADD rewrites generated IDs and approximate trims when a replica attaches} {
+        set first [r XADD mylog MAXLEN ~ 100 * f a]
+        set repl [attach_to_replication_stream]
+        set second [r XADD mylog MAXLEN ~ 100 LIMIT 1 * f b]
+        set ms [lindex [split $second -] 0]
+        set third [r XADD mylog MINID ~ 0-0 $ms-* f c]
+
+        assert_equal [list [list $first {f a}] [list $second {f b}] [list $third {f c}]] [r XRANGE mylog - +]
+        assert_replication_stream $repl [list {select *} \
+            [list xadd mylog MAXLEN = 2 $second f b] \
+            [list xadd mylog MINID = $first $third f c]]
+        close_replication_stream $repl
+    } {} {needs:repl}
+
+    test {XADD propagates an explicit ID and an exact trim as the client sent them} {
+        r DEL mylog
+        set repl [attach_to_replication_stream]
+        r XADD mylog MAXLEN 3 5-5 f a
+        r XADD mylog MINID 5-5 6-6 f b
+
+        assert_equal [list [list 5-5 {f a}] [list 6-6 {f b}]] [r XRANGE mylog - +]
+        # Nothing to make deterministic, so neither the ID nor the threshold is
+        # rewritten and the request propagates verbatim.
+        assert_replication_stream $repl [list {select *} \
+            [list xadd mylog MAXLEN 3 5-5 f a] \
+            [list xadd mylog MINID 5-5 6-6 f b]]
+        close_replication_stream $repl
+    } {} {needs:repl}
+
     test {XADD advances the entries-added counter and sets the recorded-first-entry-id} {
         r DEL x
         r XADD x 1-0 data a
@@ -2560,5 +2663,66 @@ start_cluster 1 0 {tags {external:skip cluster stream}} {
             }
         }
         R 0 config set io-threads-fast-path $fastpath
+    }
+}
+
+start_server {
+    tags {stream external:skip}
+    overrides {keyspace-shard-bits 10 staged-main-lane yes io-threads-parallel-writes-min 1}
+} {
+    test {Stream range and length replies match the serial bytes across IO thread changes} {
+        r client setname stream-control
+        r config set notify-keyspace-events ""
+        r xadd entries 1-0 f "a\x00b\r\nc"
+        r xadd entries 1-1 f 42
+        r xadd entries 2-0 g last
+        r xadd empty MAXLEN 0 1-0 f v
+        r set other string
+
+        set commands {
+            {xrange entries - +} {xrevrange entries + -} {xlen entries}
+            {xrange entries (1-0 (2-0 COUNT 1} {xrevrange entries (2-0 (1-0 COUNT 1}
+            {xrange entries 1 1} {xrange entries 2 1} {xrevrange entries + - COUNT 0}
+            {xrange empty - +} {xrevrange empty + -} {xlen empty}
+            {xrange missing - +} {xrevrange missing + -} {xlen missing}
+            {xrange other - +} {xrevrange other + -} {xlen other}
+            {xadd missing NOMKSTREAM * f v} {xadd entries 1-0 f v} {xadd other * f v}
+            {ping}
+        }
+        set pipeline ""
+        foreach cmd $commands {append pipeline [format_command {*}$cmd]}
+        set rd [valkey_client]
+        # The staged event loop uses epoll. Other platforms keep the serial executor.
+        set have_lanes [expr {$::tcl_platform(os) eq "Linux"}]
+        foreach threads {1 2 8 32 2 1} {
+            r config set io-threads $threads
+            foreach resp {2 3} {
+                $rd write [format_command HELLO $resp]
+                $rd flush
+                $rd read
+                foreach lanes {no yes} {
+                    r config set io-threads-parallel-writes $lanes
+                    $rd ping
+                    set before [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+                    $rd write $pipeline
+                    $rd flush
+                    # Keep the RESP framing, including newlines inside bulk strings.
+                    set bytes ""
+                    while {[gets [$rd channel] line] >= 0 && $line ne "+PONG\r"} {
+                        append bytes $line "\n"
+                    }
+                    assert_equal "+PONG\r" $line
+                    set after [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+                    if {$lanes eq "no"} {
+                        set serial $bytes
+                    } else {
+                        assert_equal $serial $bytes
+                    }
+                    set expected [expr {$have_lanes && $threads > 1 && $lanes eq "yes" ? [llength $commands] : 0}]
+                    assert_equal $expected [expr {$after - $before}]
+                }
+            }
+        }
+        $rd close
     }
 }

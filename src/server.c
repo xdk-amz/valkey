@@ -4079,6 +4079,27 @@ static int shouldPropagate(int target) {
     return 0;
 }
 
+/* Does a synchronous command need its deterministic argv for propagation?
+ * Only the executing client's own command proc may use this check to skip a
+ * rewrite: the execution_nesting term below reads "one unit deep" as
+ * "top-level command", which only holds there. Cron (nesting 0) and nested
+ * calls (nesting >= 2) do get the conservative answer (true), but a caller
+ * inside a standalone execution unit opened by enterExecutionUnit() (active
+ * expire, eviction, the db.c expiry wrappers, moduleGILAfterLock()) also sits
+ * at nesting 1 and would get the sink-only answer, so contexts outside a
+ * command proc are not guaranteed the conservative answer and must not use
+ * this check.
+ * Background iterators see writes even without AOF or a replication backlog.
+ * Keep the rewrite for internal and nested calls, and when module callbacks
+ * could enable a target before alsoPropagate() runs.
+ * While lanes run, the sink check must stay equivalent to
+ * fpPropMode() != FP_PROP_NONE. If a lane propagates XADD * without the
+ * rewrite, the backlog or AOF gets the literal * instead of the generated ID. */
+bool commandNeedsPropagationRewrite(client *c) {
+    return shouldPropagate(PROPAGATE_AOF | PROPAGATE_REPL) || bgIteration_iterationActive() || moduleObservesWrites() ||
+           ectx->execution_nesting != 1 || c->flag.fake || mustObeyClient(c);
+}
+
 /* Would an active-expire DEL/UNLINK propagate to AOF, replicas/backlog or an exporting slot? Used by the
  * MAINT expire lanes to decide whether an expired key needs main's replay or can be freed in the lane. */
 int shouldPropagateExpire(void) {
