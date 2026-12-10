@@ -92,3 +92,78 @@ start_server [list tags {"keyspace-shard-bits" "external:skip"} overrides [list 
         assert_equal {8} [effective_shard_bits]
     }
 }
+
+# The key-to-table mapping is observable: it decides which keys share a write lane, and so whether a
+# multi-key write is split and propagated as MULTI/EXEC, and the order active expiry visits keys. These
+# pin both for fixed keys at the default width.
+start_server {tags {"keyspace-shard-bits" "external:skip" "tls:skip" "needs:repl"} overrides {io-threads 2 io-threads-parallel-writes-min 1 repl-ping-replica-period 3600}} {
+    test {two-key MSETs on the write lanes keep their replication framing} {
+        r config set notify-keyspace-events ""
+        set repl [attach_to_replication_stream]
+        set fd [socket [srv 0 host] [srv 0 port]]
+        fconfigure $fd -translation {crlf binary} -blocking 1 -buffering full
+        puts -nonewline $fd "*1\r\n\$4\r\nping\r\n"
+        flush $fd
+        assert_equal {+PONG} [gets $fd]
+        wait_for_condition 200 20 {
+            [getInfoProperty [r info fastpath] fastpath_clients] >= 1
+        } else {
+            fail "socket never joined the fast path: [r info fastpath]"
+        }
+        set before [getInfoProperty [r info fastpath] fastpath_write_lane_entries]
+        # Pairs whose two keys share a lane run whole; the others are split into one part per lane.
+        set whole {6 10 12 16 24 36 38 40 42 44 46 50 56 62}
+        set buf ""
+        set expected {{select *}}
+        set entries 0
+        for {set i 0} {$i < 32} {incr i} {
+            set a [expr {2 * $i}]
+            set b [expr {2 * $i + 1}]
+            append buf [format_command mset key:$a left key:$b right]
+            if {$a in $whole} {
+                lappend expected "mset key:$a left key:$b right"
+                incr entries
+            } else {
+                lappend expected {multi} "mset key:$a left" "mset key:$b right" {exec}
+                incr entries 2
+            }
+        }
+        puts -nonewline $fd $buf
+        flush $fd
+        for {set i 0} {$i < 32} {incr i} { assert_equal {+OK} [gets $fd] }
+        close $fd
+        assert_equal $entries [expr {[getInfoProperty [r info fastpath] fastpath_write_lane_entries] - $before}]
+        assert_replication_stream $repl $expected
+        close_replication_stream $repl
+    }
+}
+
+start_server {tags {"keyspace-shard-bits" "external:skip" "needs:debug" "needs:repl"} overrides {io-threads 1}} {
+    test {active expiry visits keys in table order} {
+        r config set notify-keyspace-events Ex
+        r debug set-active-expire 0
+        set rd [valkey_deferring_client]
+        $rd psubscribe __keyevent@*__:expired
+        $rd read
+        set repl [attach_to_replication_stream]
+        set deadline [expr {[clock milliseconds] + 300}]
+        set patterns {{select *}}
+        for {set i 0} {$i < 8} {incr i} {
+            assert_equal {OK} [r set key:$i v PXAT $deadline]
+            lappend patterns "set key:$i v *"
+        }
+        after [expr {max(0, $deadline - [clock milliseconds]) + 100}]
+        r debug set-active-expire 1
+        set order {key:2 key:6 key:4 key:5 key:0 key:1 key:3 key:7}
+        set got {}
+        foreach k $order {
+            lappend got [lindex [$rd read] 3]
+            lappend patterns "* $k"
+        }
+        assert_equal $order $got
+        assert_equal 0 [r dbsize]
+        assert_replication_stream $repl $patterns
+        close_replication_stream $repl
+        $rd close
+    }
+}

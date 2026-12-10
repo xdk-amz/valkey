@@ -142,3 +142,97 @@ TEST_F(KeyspaceShardTest, CachedSlotOnMainIsTheKeysShard) {
         sdsfree(key);
     }
 }
+
+/* The key-to-table mapping is observable (write lane grouping and so MULTI/EXEC framing of split
+ * writes, active expiry order, multi-key read splits), so it must stay the byte-loop mapping below. */
+static int referenceShard(const unsigned char *s, size_t len, int bits) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ len;
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, s, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdULL;
+        h ^= h >> 32;
+        s += 8;
+        len -= 8;
+    }
+    uint64_t w = 0;
+    for (size_t i = 0; i < len; i++) w |= (uint64_t)s[i] << (8 * i);
+    h ^= w;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return (int)(h & ((1u << bits) - 1));
+}
+
+/* Every key length up to five words, every tail length, every width: the shard is the reference
+ * mapping's, whatever the sds header type. */
+TEST_F(KeyspaceShardTest, ShardMatchesTheReferenceMapping) {
+    srand(777);
+    unsigned char buf[40];
+    for (int bits = 1; bits <= 14; bits++) {
+        server.keyspace_shard_bits = bits;
+        for (size_t len = 0; len <= sizeof(buf); len++) {
+            for (int k = 0; k < 64; k++) {
+                for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)(rand() & 0xff);
+                int want = referenceShard(buf, len, bits);
+                sds tight = sdsnewlen(buf, len);
+                sds roomy = sdsMakeRoomFor(sdsnewlen(buf, len), 300);
+                ASSERT_EQ(want, getKVStoreIndexForKey(tight)) << "width " << bits << ", length " << len;
+                ASSERT_EQ(want, getKVStoreIndexForKey(roomy)) << "width " << bits << ", length " << len;
+                sdsfree(tight);
+                sdsfree(roomy);
+            }
+        }
+    }
+}
+
+/* Fixed tables at the default width, among them the keys of the lane framing and expiry order
+ * regression tests in keyspace-shard-bits.tcl (key:6 and key:7 share a lane at two lanes; key:0..7
+ * expire in table order 2, 6, 4, 5, 0, 1, 3, 7). */
+TEST_F(KeyspaceShardTest, KnownKeysKeepTheirTables) {
+    const struct {
+        const char *key;
+        int table;
+    } known[] = {{"key:0", 74},     {"key:1", 109},    {"key:2", 5},
+                 {"key:3", 136},    {"key:4", 37},     {"key:5", 44},
+                 {"key:6", 6},      {"key:7", 234},    {"key:40", 118},
+                 {"key:41", 72},    {"", 234},         {"a", 154},
+                 {"abcdefgh", 252}, {"abcdefghijk", 123}, {"memtier-12345678", 183}};
+    for (const auto &k : known) {
+        ASSERT_EQ(k.table, shardOf(k.key, strlen(k.key))) << "key '" << k.key << "'";
+    }
+}
+
+/* The cached slot is used only by a write lane executing a command: main with an executing client
+ * carrying another slot computes the key's shard, a lane executing a command takes the client's slot,
+ * and a lane with no executing command computes the shard. */
+TEST_F(KeyspaceShardTest, CachedSlotOnlyOnAnExecutingLane) {
+    sds key = sdsnew("key:6");
+    int own = getKVStoreIndexForKey(key);
+    int other = (own + 1) & 255;
+    client c;
+    memset(&c, 0, sizeof(c));
+    c.slot = other;
+    c.flag.executing_command = 1;
+    client *saved_client = ectx->current_client;
+    int saved_lane = exec_lane;
+    ectx->current_client = &c;
+
+    exec_lane = 0;
+    EXPECT_EQ(own, getKVStoreIndexUsingCachedSlot(key));
+    exec_lane = 1;
+    EXPECT_EQ(other, getKVStoreIndexUsingCachedSlot(key));
+    c.flag.executing_command = 0;
+    EXPECT_EQ(own, getKVStoreIndexUsingCachedSlot(key));
+    c.flag.executing_command = 1;
+    c.slot = -1;
+    EXPECT_EQ(own, getKVStoreIndexUsingCachedSlot(key));
+    ectx->current_client = NULL;
+    EXPECT_EQ(own, getKVStoreIndexUsingCachedSlot(key));
+
+    exec_lane = saved_lane;
+    ectx->current_client = saved_client;
+    sdsfree(key);
+}
