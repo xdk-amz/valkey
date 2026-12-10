@@ -1815,6 +1815,23 @@ start_server {tags {"repl" "external:skip"}} {
         waitForBgsave r
     }
 
+    test "replica do not write the reply to the replication link - SYNC (addReplyBulk)" {
+        set rd [valkey_deferring_client]
+        set lines [count_log_lines 0]
+
+        $rd sync
+        $rd echo hello
+        catch {$rd read} e
+        if {$::verbose} { puts "SYNC addReplyBulk: $e" }
+        assert_equal "PONG" [r ping]
+
+        # Check we got the warning logs about the ECHO command.
+        verify_log_message 0 "*Replica generated a reply to command 'echo', disconnecting it: *" $lines
+
+        $rd close
+        waitForBgsave r
+    }
+
     foreach hide {no yes} {
         test "Error sent to replica is logged with hide-user-data-from-log $hide" {
             r config set hide-user-data-from-log $hide

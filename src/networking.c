@@ -1627,9 +1627,14 @@ static int tryAvoidBulkStrCopyToReply(client *c, robj *obj) {
  * changed nothing, unless all of those appends would land whole in c->buf. The caller has already run
  * prepareClientToWrite(). */
 static int _addReplyBulkToBuffer(client *c, const char *s, size_t len) {
+    /* An earlier write still with an IO thread can complete at any moment, and each of the separate appends
+     * would reconcile it in its own prepareClientToWrite(). */
+    if (c->io_write_state != CLIENT_IDLE) return 0;
     if (c->flag.close_after_reply || c->flag.pushing || c->flag.buf_encoded) return 0;
     if (isDeferredReplyEnabled(c) || server.debug_client_enforce_reply_list || listLength(c->reply)) return 0;
     if (getClientType(c) == CLIENT_TYPE_REPLICA) return 0;
+    /* The header's append would choose the encoding of an empty buffer, and may choose an encoded one. */
+    if (c->bufpos == 0 && isCopyAvoidPreferred(c, NULL)) return 0;
 
     char hdr[LONG_STR_SIZE + 3];
     const char *hdr_src = hdr;
@@ -1675,8 +1680,9 @@ void addReplyBulk(client *c, robj *obj) {
         }
         return;
     }
-    /* One prepareClientToWrite() for the whole reply: it gives the same answer for the header, payload and
-     * CRLF, since appending to the client changes none of its inputs. */
+    /* One prepareClientToWrite() for a reply written in one append. The separate appends prepare again before
+     * the payload and the CRLF, which changes the outcome only when an IO thread's write completes in between
+     * or a reply list block trips the output limit, and _addReplyBulkToBuffer() declines both cases. */
     if (prepareClientToWrite(c) != C_OK) return;
     if (sdsEncodedObject(obj) && _addReplyBulkToBuffer(c, objectGetVal(obj), sdslen(objectGetVal(obj)))) return;
     _addReplyLongLongWithPrefix(c, stringObjectLen(obj), '$');

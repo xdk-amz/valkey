@@ -9,33 +9,83 @@ start_server {tags {"string"}} {
         r get x
     } {}
 
-    foreach resp {2 3} {
-        test "GET replies stay intact across the reply buffer boundary - RESP$resp" {
-            # Lengths around the shared bulk header sizes and the 128-byte value of the read cells, pipelined so
-            # the replies fill the 16 KB reply buffer and spill into the reply list several times.
-            set lens {0 1 9 10 31 32 99 100 127 128 129 1000 5000 16000}
-            foreach len $lens {
-                r set bufkey:$len [string repeat [format %c [expr {97 + $len % 26}]] $len]
+    # Encode a command as a RESP array of bulk strings.
+    proc string_resp_command {args} {
+        set s "*[llength $args]\r\n"
+        foreach a $args {append s "\$[string length $a]\r\n$a\r\n"}
+        return $s
+    }
+
+    foreach short {0 1} {
+        test "GET reply that ends [expr {$short ? {one byte past} : {exactly at}}] the end of the reply buffer" {
+            # Plain reply buffers, so the reply buffer offsets below are byte counts.
+            set saved {}
+            foreach name {min-io-threads-avoid-copy-reply min-string-size-avoid-copy-reply min-string-size-avoid-copy-reply-threaded} {
+                lappend saved $name [lindex [r config get $name] 1]
+                r config set $name 0
             }
+            # A fresh client's reply buffer size.
+            set probe [valkey [srv 0 host] [srv 0 port] 1 $::tls]
+            $probe client info
+            assert {[regexp {rbs=(\d+)} [$probe read] -> rbs]}
+            $probe close
+
+            # Binary target value: NULs and CRLFs inside the payload.
+            set target [string repeat "ab\r\n\x00cd\x01" 16]
+            r set boundary:target $target
+            # Replies in the buffer when the target's reply ends: +OK for SELECT (when not singledb) and MULTI,
+            # +QUEUED for the three queued commands, EXEC's array length, the filler bulk and the target bulk.
+            set before [expr {($::singledb ? 5 : 10) + 3 * 9 + 4}]
+            set target_frame [expr {6 + 128 + 2}]
+            set filler_frame [expr {$rbs + $short - $before - $target_frame}]
+            set flen [expr {$filler_frame - 10}]
+            assert_equal 5 [string length $flen]
+            set filler [string repeat "x" $flen]
+            r set boundary:filler $filler
+
+            # One write from a client that has sent nothing before, so the server queues every reply below
+            # before it writes any of them.
+            set rd [valkey [srv 0 host] [srv 0 port] 1 $::tls]
+            set pipeline ""
+            if {!$::singledb} {append pipeline [string_resp_command select 9]}
+            append pipeline [string_resp_command multi] [string_resp_command get boundary:filler] \
+                [string_resp_command get boundary:target] [string_resp_command client info] [string_resp_command exec]
+            $rd write $pipeline
+            $rd flush
+            if {!$::singledb} {assert_equal OK [$rd read]}
+            assert_equal OK [$rd read]
+            for {set j 0} {$j < 3} {incr j} {assert_equal QUEUED [$rd read]}
+            lassign [$rd read] got_filler got_target info
+            $rd close
+            foreach {name value} $saved {r config set $name $value}
+
+            assert {$got_filler eq $filler}
+            assert {$got_target eq $target}
+            # CLIENT INFO ran right after the target's reply was added.
+            assert {[regexp {rbs=(\d+)} $info -> info_rbs]}
+            assert {[regexp { obl=(\d+)} $info -> obl]}
+            assert {[regexp { oll=(\d+)} $info -> oll]}
+            assert_equal $rbs $info_rbs
+            assert_equal $rbs $obl
+            assert_equal $short $oll
+        }
+    }
+
+    foreach resp {2 3} {
+        test "GET framing of an empty value and a missing key - RESP$resp" {
+            r set framing:empty ""
+            r del framing:missing
             set rd [valkey_deferring_client]
             $rd hello $resp
             $rd read
-            set sent {}
-            for {set j 0} {$j < 300} {incr j} {
-                set len [lindex $lens [expr {$j % [llength $lens]}]]
-                $rd get bufkey:$len
-                lappend sent $len
-            }
-            $rd get bufkey:missing
+            $rd readraw 1
+            $rd get framing:empty
+            $rd get framing:missing
             $rd flush
-            set bad 0
-            foreach len $sent {
-                if {[$rd read] ne [string repeat [format %c [expr {97 + $len % 26}]] $len]} {incr bad}
-            }
-            set missing [$rd read]
+            set lines [list [$rd read] [$rd read] [$rd read]]
             $rd close
-            list $bad $missing
-        } {0 {}}
+            set lines
+        } [list {$0} {} [expr {$resp == 2 ? {$-1} : {_}}]]
     }
 
     test {Very big payload in GET/SET} {

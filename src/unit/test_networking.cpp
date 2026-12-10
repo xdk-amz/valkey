@@ -11,7 +11,6 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
-#include <string>
 
 extern "C" {
 #include "server.h"
@@ -1035,12 +1034,35 @@ TEST_F(NetworkingTest, TestReadDoneKeepsPostponeWhileWritePending) {
 
 /* addReplyBulk() writes a whole bulk reply in one append when it fits the plain static buffer. These tests
  * hold it to the three-step sequence it replaces (addReplyBulkLen, addReply, addReplyProto) on an identical
- * client: same bytes in the same places, same accounting. */
+ * client: same bytes in the same places, same accounting. Each fused case also counts the appends the reply
+ * took, so a test fails if fusion stops, and each routing case fails if its guard is removed. */
 extern "C" void createSharedObjects(void);
+
+/* Every reply append records the reply offset first, so counting reqresSaveClientReplyOffset() calls on one
+ * client counts its appends. When publish_after_bufpos is set, the append that finds the watched client's
+ * buffer grown past it also publishes the completion of an earlier write still with an IO thread: the moment
+ * the header of a reply is already in the buffer, which is when an IO thread may finish. */
+static client *watched_client = NULL;
+static int watched_appends = 0;
+static long publish_after_bufpos = -1;
+
+static void countReplyAppend(client *c) {
+    if (c == watched_client) {
+        watched_appends++;
+        if (publish_after_bufpos >= 0 && (long)c->bufpos > publish_after_bufpos &&
+            c->io_write_state == CLIENT_PENDING_IO) {
+            c->io_write_state = CLIENT_COMPLETED_IO;
+            publish_after_bufpos = -1;
+        }
+    }
+    __real_reqresSaveClientReplyOffset(c);
+}
 
 class AddReplyBulkTest : public NetworkingTest {
   protected:
+    MockValkey mock;
     int saved_copy_avoid_mode, saved_io_threads_num, saved_min_io_threads, saved_min_size, saved_min_size_threaded;
+    int saved_engaged, saved_floor, saved_active_io_threads;
     user *saved_default_user;
     user nopass_user;
 
@@ -1052,12 +1074,20 @@ class AddReplyBulkTest : public NetworkingTest {
         saved_min_io_threads = server.min_io_threads_copy_avoid;
         saved_min_size = server.min_string_size_copy_avoid;
         saved_min_size_threaded = server.min_string_size_copy_avoid_threaded;
+        saved_engaged = server.copy_avoid_engaged;
+        saved_floor = server.copy_avoid_current_floor;
+        saved_active_io_threads = server.active_io_threads_num;
+        server.io_threads_num = 1;
+        server.active_io_threads_num = 1; /* a completed write is not handed to an IO thread again */
         server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
         /* The reply list path checks authRequired(), which reads DefaultUser. */
         saved_default_user = DefaultUser;
         memset(&nopass_user, 0, sizeof(nopass_user));
         nopass_user.flags = USER_FLAG_NOPASS;
         DefaultUser = &nopass_user;
+        watched_client = NULL;
+        publish_after_bufpos = -1;
+        EXPECT_CALL(mock, reqresSaveClientReplyOffset(_)).WillRepeatedly(Invoke(countReplyAppend));
     }
     void TearDown() override {
         server.copy_avoid_mode = saved_copy_avoid_mode;
@@ -1065,8 +1095,13 @@ class AddReplyBulkTest : public NetworkingTest {
         server.min_io_threads_copy_avoid = saved_min_io_threads;
         server.min_string_size_copy_avoid = saved_min_size;
         server.min_string_size_copy_avoid_threaded = saved_min_size_threaded;
+        server.copy_avoid_engaged = saved_engaged;
+        server.copy_avoid_current_floor = saved_floor;
+        server.active_io_threads_num = saved_active_io_threads;
         server.debug_client_enforce_reply_list = 0;
         DefaultUser = saved_default_user;
+        watched_client = NULL;
+        publish_after_bufpos = -1;
     }
 
     static client *newClient(void) {
@@ -1079,62 +1114,97 @@ class AddReplyBulkTest : public NetworkingTest {
         if (c->deferred_reply) listRelease(c->deferred_reply);
         freeReplyOffloadClient(c);
     }
+    /* addReplyBulk() on c, returning the number of reply appends it made. */
+    static int bulk(client *c, robj *obj) {
+        watched_client = c;
+        watched_appends = 0;
+        addReplyBulk(c, obj);
+        watched_client = NULL;
+        return watched_appends;
+    }
     /* The parent's addReplyBulk() for a reply that copy avoidance does not take. */
     static void threeStep(client *c, robj *obj) {
+        watched_client = c;
         addReplyBulkLen(c, obj);
         addReply(c, obj);
         addReplyProto(c, "\r\n", 2);
+        watched_client = NULL;
     }
-    static std::string listBytes(list *l) {
-        std::string s;
+    /* All bytes of the blocks of l, in order; NULL placeholders contribute nothing. */
+    static sds listBytes(list *l) {
+        sds s = sdsempty();
         if (!l) return s;
         listIter li;
         listNode *ln;
         listRewind(l, &li);
         while ((ln = listNext(&li))) {
             clientReplyBlock *b = (clientReplyBlock *)listNodeValue(ln);
-            if (b) s.append(b->buf, b->used);
+            if (b) s = sdscatlen(s, b->buf, b->used);
         }
         return s;
+    }
+    static void expectSameList(list *x, list *y) {
+        sds a = listBytes(x), b = listBytes(y);
+        EXPECT_EQ(sdslen(a), sdslen(b));
+        if (sdslen(a) == sdslen(b)) {
+            EXPECT_EQ(0, memcmp(a, b, sdslen(a)));
+        }
+        sdsfree(a);
+        sdsfree(b);
     }
     static void expectSame(client *a, client *b) {
         ASSERT_EQ(a->bufpos, b->bufpos);
         EXPECT_EQ(0, memcmp(a->buf, b->buf, a->bufpos));
         EXPECT_EQ(a->buf_peak, b->buf_peak);
         EXPECT_EQ(a->net_output_bytes_curr_cmd, b->net_output_bytes_curr_cmd);
+        EXPECT_EQ(a->net_output_bytes, b->net_output_bytes);
         EXPECT_EQ(a->flag.buffered_reply, b->flag.buffered_reply);
         EXPECT_EQ(a->flag.buf_encoded, b->flag.buf_encoded);
+        EXPECT_EQ(a->flag.close_asap, b->flag.close_asap);
+        EXPECT_EQ((int)a->io_write_state, (int)b->io_write_state);
         EXPECT_EQ(listLength(a->reply), listLength(b->reply));
-        EXPECT_EQ(listBytes(a->reply), listBytes(b->reply));
+        expectSameList(a->reply, b->reply);
         EXPECT_EQ(a->reply_bytes, b->reply_bytes);
         EXPECT_EQ(a->deferred_reply_bytes, b->deferred_reply_bytes);
-        EXPECT_EQ(listBytes(a->deferred_reply), listBytes(b->deferred_reply));
+        expectSameList(a->deferred_reply, b->deferred_reply);
     }
+    /* A string of len bytes 'a'..'z' repeating, with a NUL at every 7th byte so comparisons stay binary. */
     static robj *value(size_t len, int raw) {
-        std::string v(len, 'x');
-        for (size_t i = 0; i < len; i++) v[i] = (char)('a' + i % 26);
-        return raw ? createRawStringObject(v.data(), len) : createStringObject(v.data(), len);
+        char *v = (char *)zmalloc(len + 1);
+        for (size_t i = 0; i < len; i++) v[i] = (i % 7 == 6) ? '\0' : (char)('a' + i % 26);
+        robj *o = raw ? createRawStringObject(v, len) : createStringObject(v, len);
+        zfree(v);
+        return o;
+    }
+    /* "$<len>\r\n<value>\r\n" for o. */
+    static sds frame(robj *o) {
+        size_t len = sdslen((sds)objectGetVal(o));
+        sds s = sdscatfmt(sdsempty(), "$%U\r\n", (unsigned long long)len);
+        s = sdscatlen(s, objectGetVal(o), len);
+        return sdscatlen(s, "\r\n", 2);
     }
 };
 
 TEST_F(AddReplyBulkTest, AddReplyBulkMatchesThreeStepPath) {
     const size_t lens[] = {0, 1, 9, 10, 31, 32, 99, 100, 128, 1000};
     for (int raw = 0; raw <= 1; raw++) {
-        for (size_t len : lens) {
+        for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+            size_t len = lens[i];
             client *a = newClient();
             client *b = newClient();
             robj *o = value(len, raw);
-            addReplyBulk(a, o);
+            EXPECT_EQ(bulk(a, o), 1);
             threeStep(b, o);
             expectSame(a, b);
-            std::string expect = "$" + std::to_string(len) + "\r\n" + std::string((char *)objectGetVal(o), len) + "\r\n";
-            ASSERT_EQ((size_t)a->bufpos, expect.size());
-            EXPECT_EQ(0, memcmp(a->buf, expect.data(), expect.size()));
+            sds expect = frame(o);
+            ASSERT_EQ((size_t)a->bufpos, sdslen(expect));
+            EXPECT_EQ(0, memcmp(a->buf, expect, sdslen(expect)));
             EXPECT_EQ(listLength(a->reply), 0u);
             /* A second reply goes after the first. */
-            addReplyBulk(a, o);
+            EXPECT_EQ(bulk(a, o), 1);
             threeStep(b, o);
             expectSame(a, b);
+            sdsfree(expect);
             decrRefCount(o);
             releaseClient(a);
             releaseClient(b);
@@ -1147,20 +1217,25 @@ TEST_F(AddReplyBulkTest, AddReplyBulkAtBufferBoundary) {
     const size_t reply = 4 + 2 + 128 + 2; /* "$128\r\n" + payload + CRLF */
     /* room == reply: one append fills the buffer. Any less room: the three-step split. */
     const size_t shorts[] = {0, 1, 2, 5, 6, 7, reply - 3, reply - 2, reply - 1};
-    for (size_t s : shorts) {
+    for (size_t i = 0; i < sizeof(shorts) / sizeof(shorts[0]); i++) {
+        size_t s = shorts[i];
         client *a = newClient();
         client *b = newClient();
         size_t fill = a->buf_usable_size - (reply - s);
-        std::string pad(fill, '+');
-        _addReplyToBufferOrList(a, pad.data(), fill);
-        _addReplyToBufferOrList(b, pad.data(), fill);
-        addReplyBulk(a, o);
+        char *pad = (char *)zmalloc(fill);
+        memset(pad, '+', fill);
+        _addReplyToBufferOrList(a, pad, fill);
+        _addReplyToBufferOrList(b, pad, fill);
+        zfree(pad);
+        int appends = bulk(a, o);
         threeStep(b, o);
         expectSame(a, b);
         if (s == 0) {
+            EXPECT_EQ(appends, 1);
             EXPECT_EQ((size_t)a->bufpos, a->buf_usable_size);
             EXPECT_EQ(listLength(a->reply), 0u);
         } else {
+            EXPECT_EQ(appends, 3);
             EXPECT_EQ(listLength(a->reply), 1u);
         }
         releaseClient(a);
@@ -1171,17 +1246,45 @@ TEST_F(AddReplyBulkTest, AddReplyBulkAtBufferBoundary) {
 
 TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
     robj *small = value(128, 0);
-    /* Reply list already in use. */
+    sds small_frame = frame(small);
+    /* Reply list already in use, static buffer full. */
     {
         client *a = newClient();
         client *b = newClient();
-        std::string big(a->buf_usable_size + 10, '-');
-        _addReplyToBufferOrList(a, big.data(), big.size());
-        _addReplyToBufferOrList(b, big.data(), big.size());
+        size_t big_len = a->buf_usable_size + 10;
+        char *big = (char *)zmalloc(big_len);
+        memset(big, '-', big_len);
+        _addReplyToBufferOrList(a, big, big_len);
+        _addReplyToBufferOrList(b, big, big_len);
+        zfree(big);
         ASSERT_EQ(listLength(a->reply), 1u);
-        addReplyBulk(a, small);
+        EXPECT_EQ(bulk(a, small), 3);
         threeStep(b, small);
         expectSame(a, b);
+        releaseClient(a);
+        releaseClient(b);
+    }
+    /* Reply list in use with room left in the static buffer: a pending aggregate length is a NULL node at the
+     * list head, and its elements must follow it on the wire, not land in the buffer ahead of it. */
+    {
+        client *a = newClient();
+        client *b = newClient();
+        void *na = addReplyDeferredLen(a);
+        void *nb = addReplyDeferredLen(b);
+        ASSERT_EQ(a->bufpos, 0u);
+        ASSERT_EQ(listLength(a->reply), 1u);
+        EXPECT_EQ(bulk(a, small), 3);
+        threeStep(b, small);
+        setDeferredArrayLen(a, na, 1);
+        setDeferredArrayLen(b, nb, 1);
+        expectSame(a, b);
+        EXPECT_EQ(a->bufpos, 0u);
+        sds wire = listBytes(a->reply);
+        sds expect = sdscatsds(sdsnew("*1\r\n"), small_frame);
+        ASSERT_EQ(sdslen(wire), sdslen(expect));
+        EXPECT_EQ(0, memcmp(wire, expect, sdslen(expect)));
+        sdsfree(wire);
+        sdsfree(expect);
         releaseClient(a);
         releaseClient(b);
     }
@@ -1190,7 +1293,7 @@ TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
         server.debug_client_enforce_reply_list = 1;
         client *a = newClient();
         client *b = newClient();
-        addReplyBulk(a, small);
+        EXPECT_EQ(bulk(a, small), 3);
         threeStep(b, small);
         expectSame(a, b);
         EXPECT_EQ(a->bufpos, 0u);
@@ -1205,10 +1308,11 @@ TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
         ASSERT_EQ((int)n->encoding, OBJ_ENCODING_INT);
         client *a = newClient();
         client *b = newClient();
-        addReplyBulk(a, n);
+        bulk(a, n);
         threeStep(b, n);
         expectSame(a, b);
-        EXPECT_EQ(std::string(a->buf, a->bufpos), "$7\r\n1234567\r\n");
+        ASSERT_EQ(a->bufpos, 13u);
+        EXPECT_EQ(0, memcmp(a->buf, "$7\r\n1234567\r\n", 13));
         decrRefCount(n);
         releaseClient(a);
         releaseClient(b);
@@ -1218,12 +1322,13 @@ TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
         client *a = newClient();
         client *b = newClient();
         client *both[] = {a, b};
-        for (client *c : both) {
+        for (int i = 0; i < 2; i++) {
+            client *c = both[i];
             c->deferred_reply = listCreate();
             listSetFreeMethod(c->deferred_reply, freeClientReplyValue);
             c->deferred_reply_bytes = 0;
         }
-        addReplyBulk(a, small);
+        EXPECT_EQ(bulk(a, small), 3);
         threeStep(b, small);
         expectSame(a, b);
         EXPECT_EQ(a->bufpos, 0u);
@@ -1237,10 +1342,71 @@ TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
         client *b = newClient();
         a->flag.reply_off = 1;
         b->flag.reply_off = 1;
-        addReplyBulk(a, small);
+        bulk(a, small);
         threeStep(b, small);
         expectSame(a, b);
         EXPECT_EQ(a->bufpos, 0u);
+        releaseClient(a);
+        releaseClient(b);
+    }
+    /* close_after_reply: the client may still be prepared, but nothing more is written. */
+    {
+        client *a = newClient();
+        client *b = newClient();
+        a->flag.close_after_reply = 1;
+        b->flag.close_after_reply = 1;
+        bulk(a, small);
+        threeStep(b, small);
+        expectSame(a, b);
+        EXPECT_EQ(a->bufpos, 0u);
+        EXPECT_EQ(listLength(a->reply), 0u);
+        releaseClient(a);
+        releaseClient(b);
+    }
+    /* A push to the client running the command (publish to self) waits in the pending push list until after
+     * the command's reply. */
+    {
+        list *saved_pending = server.pending_push_messages;
+        client *saved_current = ectx->current_client, *saved_executing = ectx->executing_client;
+        server.pending_push_messages = listCreate();
+        listSetFreeMethod(server.pending_push_messages, freeClientReplyValue);
+        client *a = newClient();
+        client *b = newClient();
+        a->flag.pushing = 1;
+        b->flag.pushing = 1;
+        ectx->current_client = ectx->executing_client = a;
+        EXPECT_EQ(bulk(a, small), 3);
+        sds pushed_a = listBytes(server.pending_push_messages);
+        listEmpty(server.pending_push_messages);
+        ectx->current_client = ectx->executing_client = b;
+        threeStep(b, small);
+        sds pushed_b = listBytes(server.pending_push_messages);
+        listEmpty(server.pending_push_messages);
+        ectx->current_client = saved_current;
+        ectx->executing_client = saved_executing;
+        expectSame(a, b);
+        EXPECT_EQ(a->bufpos, 0u);
+        ASSERT_EQ(sdslen(pushed_a), sdslen(small_frame));
+        EXPECT_EQ(0, memcmp(pushed_a, small_frame, sdslen(small_frame)));
+        ASSERT_EQ(sdslen(pushed_b), sdslen(pushed_a));
+        EXPECT_EQ(0, memcmp(pushed_a, pushed_b, sdslen(pushed_a)));
+        sdsfree(pushed_a);
+        sdsfree(pushed_b);
+        listRelease(server.pending_push_messages);
+        server.pending_push_messages = saved_pending;
+        /* Control: a push to another client is written to its buffer at once. */
+        a->flag.pushing = 0;
+        b->flag.pushing = 0;
+        releaseClient(a);
+        releaseClient(b);
+        a = newClient();
+        b = newClient();
+        a->flag.pushing = 1;
+        b->flag.pushing = 1;
+        bulk(a, small);
+        threeStep(b, small);
+        expectSame(a, b);
+        EXPECT_EQ((size_t)a->bufpos, sdslen(small_frame));
         releaseClient(a);
         releaseClient(b);
     }
@@ -1253,11 +1419,11 @@ TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
         robj *large = value(2000, 1);
         client *a = newClient();
         client *b = newClient();
-        addReplyBulk(a, large); /* copy avoidance takes it: a string reference */
-        addReplyBulk(b, large);
+        bulk(a, large); /* copy avoidance takes it: a string reference */
+        bulk(b, large);
         ASSERT_TRUE(a->flag.buf_encoded);
         EXPECT_EQ(large->refcount, 3u);
-        addReplyBulk(a, small);
+        EXPECT_EQ(bulk(a, small), 3);
         threeStep(b, small);
         expectSame(a, b);
         releaseClient(a);
@@ -1265,5 +1431,121 @@ TEST_F(AddReplyBulkTest, AddReplyBulkFallbacks) {
         EXPECT_EQ(large->refcount, 1u);
         decrRefCount(large);
     }
+    sdsfree(small_frame);
     decrRefCount(small);
+}
+
+/* An empty buffer takes its encoding from the header's append, which asks whether plain buffers may carry
+ * references (isCopyAvoidPreferred(c, NULL)), a separate question from whether this value goes by reference.
+ * The node must choose as the parent does, so that a later value sent by reference lands in the same buffer. */
+TEST_F(AddReplyBulkTest, AddReplyBulkEmptyBufferEncoding) {
+    robj *later = value(128, 1); /* RAW: goes by reference once copy avoidance applies to it */
+    /* Static policy from a thread count: a small EMBSTR value is not sent by reference, but the buffer is
+     * encoded. */
+    {
+        server.copy_avoid_mode = COPY_AVOID_MODE_STATIC;
+        server.io_threads_num = 1;
+        server.min_io_threads_copy_avoid = 1;
+        robj *small = value(1, 0);
+        client *a = newClient();
+        client *b = newClient();
+        EXPECT_EQ(bulk(a, small), 3);
+        threeStep(b, small);
+        expectSame(a, b);
+        EXPECT_TRUE(a->flag.buf_encoded);
+        bulk(a, later);
+        bulk(b, later);
+        expectSame(a, b);
+        EXPECT_EQ(listLength(a->reply), 0u);
+        releaseClient(a);
+        releaseClient(b);
+        decrRefCount(small);
+    }
+    /* Adaptive policy engaged: a RAW value below the floor is copied, but the buffer is encoded. */
+    {
+        server.copy_avoid_mode = COPY_AVOID_MODE_ADAPTIVE;
+        server.copy_avoid_engaged = 1;
+        server.copy_avoid_current_floor = 100;
+        robj *below = value(50, 1);
+        client *a = newClient();
+        client *b = newClient();
+        EXPECT_EQ(bulk(a, below), 3);
+        threeStep(b, below);
+        expectSame(a, b);
+        EXPECT_TRUE(a->flag.buf_encoded);
+        bulk(a, later);
+        bulk(b, later);
+        expectSame(a, b);
+        EXPECT_EQ(listLength(a->reply), 0u);
+        releaseClient(a);
+        releaseClient(b);
+        decrRefCount(below);
+    }
+    /* A buffer already holding plain bytes stays plain when the policy changes: still one append. */
+    {
+        server.copy_avoid_mode = COPY_AVOID_MODE_OFF;
+        robj *small = value(1, 0);
+        client *a = newClient();
+        client *b = newClient();
+        _addReplyToBufferOrList(a, "+OK\r\n", 5);
+        _addReplyToBufferOrList(b, "+OK\r\n", 5);
+        server.copy_avoid_mode = COPY_AVOID_MODE_STATIC;
+        server.io_threads_num = 1;
+        server.min_io_threads_copy_avoid = 1;
+        EXPECT_EQ(bulk(a, small), 1);
+        threeStep(b, small);
+        expectSame(a, b);
+        EXPECT_FALSE(a->flag.buf_encoded);
+        releaseClient(a);
+        releaseClient(b);
+        decrRefCount(small);
+    }
+    decrRefCount(later);
+}
+
+/* An earlier write of the client's plain buffer is still with an IO thread (a lazy write) when the reply is
+ * added. The parent reconciles its completion in whichever of its three preparations first sees it. */
+TEST_F(AddReplyBulkTest, AddReplyBulkLazyWriteCompletion) {
+    robj *o = value(1, 0);
+    /* 0: completed before the call, 1: completes once the header is in the buffer, 2: still pending at return */
+    for (int when = 0; when <= 2; when++) {
+        client *a = newClient();
+        client *b = newClient();
+        fakeConnection *fa = connCreateFake();
+        fakeConnection *fb = connCreateFake();
+        fa->conn.state = CONN_STATE_CONNECTED;
+        fb->conn.state = CONN_STATE_CONNECTED;
+        a->conn = &fa->conn;
+        b->conn = &fb->conn;
+        client *both[] = {a, b};
+        for (int i = 0; i < 2; i++) {
+            client *c = both[i];
+            _addReplyToBufferOrList(c, "+OK\r\n", 5);
+            c->io_last_bufpos = 5;
+            c->write_flags = WRITE_FLAGS_LAZY;
+            c->nwritten = 5;
+            c->io_last_written.buf = c->buf;
+            c->io_last_written.bufpos = 5;
+            c->io_last_written.data_len = 5;
+            c->io_write_state = when == 0 ? CLIENT_COMPLETED_IO : CLIENT_PENDING_IO;
+        }
+        publish_after_bufpos = when == 1 ? 5 : -1;
+        int appends = bulk(a, o);
+        publish_after_bufpos = when == 1 ? 5 : -1;
+        threeStep(b, o);
+        publish_after_bufpos = -1;
+        expectSame(a, b);
+        EXPECT_EQ(appends, when == 0 ? 1 : 3);
+        EXPECT_EQ(a->net_output_bytes, when == 2 ? 0u : 5u);
+        EXPECT_EQ((int)a->io_write_state, when == 2 ? (int)CLIENT_PENDING_IO : (int)CLIENT_IDLE);
+        for (int i = 0; i < 2; i++) {
+            both[i]->io_write_state = CLIENT_IDLE;
+            both[i]->conn = (connection *)both[i];
+        }
+        releaseClient(a);
+        releaseClient(b);
+        connFreeFake(fa);
+        connFreeFake(fb);
+    }
+    decrRefCount(o);
 }
