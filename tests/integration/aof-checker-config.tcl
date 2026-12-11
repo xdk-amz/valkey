@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 tags {aof external:skip} {
-    set dir [file normalize [tmpdir aof-checker]]
+    set dir [file normalize [tmpdir server.aof-checker]]
     set before "[formatCommand SELECT 0][formatCommand SET before yes]"
     set inside "[formatCommand SET inside-1 yes][formatCommand SET inside-2 yes]"
     set after "[formatCommand EXEC][formatCommand SET after yes]"
@@ -50,6 +50,43 @@ tags {aof external:skip} {
         assert_error {*size=147, ok_up_to=57,*} {exec $::VALKEY_CHECK_AOF_BIN $dir/renamed-cut.aof $dir/names.conf}
         assert_error {*canonical MULTI/EXEC*omit server.conf*renamed or private*server.conf*} {
             exec $::VALKEY_CHECK_AOF_BIN
+        }
+    }
+
+    foreach {case pattern} {denied conf.d/*.conf partial *.d/*.conf literal-tail *.d/names.conf} {
+        test "AOF checker rejects an unreadable wildcard include before check or repair ($case)" {
+            if {[exec id -u] == 0} {skip "root bypasses directory permissions"}
+            set denied $dir/$case/conf.d
+            file mkdir $denied
+            set config $dir/$case/server.conf
+            write_file $config "include \"$dir/$case/$pattern\"\n"
+            assert_match {*ok_up_to=191,*is valid*} [exec $::VALKEY_CHECK_AOF_BIN $dir/canonical.aof $config]
+
+            if {$case ne "denied"} {
+                file mkdir $dir/$case/another.d
+                write_file $dir/$case/another.d/names.conf "# readable match\n"
+            }
+            write_file $denied/names.conf "rename-command MULTI start-tx\n"
+            assert_match {*ok_up_to=194,*is valid*} [exec $::VALKEY_CHECK_AOF_BIN $dir/renamed.aof $config]
+            assert_error {*size=147, ok_up_to=57,*} {exec $::VALKEY_CHECK_AOF_BIN $dir/renamed-cut.aof $config}
+
+            test_defer [list file attributes $denied -permissions [file attributes $denied -permissions]]
+            file attributes $denied -permissions 0000
+            foreach file {renamed.aof renamed-cut.aof} {
+                set bytes [read_binary_file $dir/$file]
+                set path $dir/$case/$file
+                foreach options {{} --fix} {
+                    write_binary_file $path $bytes
+                    set rc [catch {exec $::VALKEY_CHECK_AOF_BIN {*}$options $path $config << "y\n" 2>@1} result info]
+                    assert_equal 1 $rc $result
+                    assert_match {CHILDSTATUS * 1} [dict get $info -errorcode]
+                    assert_match {*config file*} $result
+                    assert_no_match {*AOF analyzed*} $result
+                    assert_no_match {*ok_up_to=*} $result
+                    assert_no_match {*Continue?*} $result
+                    assert_equal $bytes [read_binary_file $path]
+                }
+            }
         }
     }
 }

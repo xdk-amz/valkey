@@ -763,21 +763,54 @@ static sds appendConfigFile(sds config, const char *filename) {
     return config;
 }
 
-static sds readConfigFiles(const char *filename, bool require_match) {
-    sds config = sdsempty();
-    if (!strpbrk(filename, "*?[")) return appendConfigFile(config, filename);
+/* A missing path component cannot contain a match. Any other lookup failure
+ * leaves the checker without the producer's complete configuration. */
+static int checkConfigGlobError(const char *path, int err) {
+    if (err == ENOENT || err == ENOTDIR) return 0;
+    serverLog(LL_WARNING, "Fatal error, can't expand config file pattern at '%s': %s", path, strerror(err));
+    exit(1);
+}
 
-    /* Optional include patterns allow empty conf.d directories. The offline
-     * checker requires its top-level pattern to select a configuration. */
-    glob_t matches;
-    int err = glob(filename, require_match ? GLOB_ERR : 0, NULL, &matches);
-    if (err == 0) {
-        for (size_t i = 0; i < matches.gl_pathc; i++)
-            config = appendConfigFile(config, matches.gl_pathv[i]);
-    } else if (require_match || err != GLOB_NOMATCH) {
-        serverLog(LL_WARNING, "Fatal error, can't expand config file pattern '%s'%s", filename,
+static bool expandConfigPattern(const char *pattern, bool require_match, glob_t *matches) {
+    int err = glob(pattern, require_match ? GLOB_ERR : 0, reading_command_names_only ? checkConfigGlobError : NULL, matches);
+    if (err && (require_match || err != GLOB_NOMATCH)) {
+        serverLog(LL_WARNING, "Fatal error, can't expand config file pattern '%s'%s", pattern,
                   err == GLOB_NOMATCH ? ": no matching files" : "");
         exit(1);
+    }
+    return err == 0;
+}
+
+/* glob can silently drop a literal suffix if its stat fails, even with
+ * GLOB_ERR. Check search access at each wildcard-expanded directory prefix.
+ * Looking up "." also works in a searchable but unlistable directory. */
+static void checkConfigGlobDirectories(const char *filename, const char *wildcard) {
+    for (const char *slash = strchr(wildcard, '/'); slash; slash = strchr(slash + 1, '/')) {
+        sds prefix = sdsnewlen(filename, slash - filename);
+        glob_t dirs;
+        if (expandConfigPattern(prefix, false, &dirs)) {
+            for (size_t i = 0; i < dirs.gl_pathc; i++) {
+                sds path = sdscat(sdsnew(dirs.gl_pathv[i]), "/.");
+                struct valkey_stat sb;
+                if (valkey_stat(path, &sb) == -1) checkConfigGlobError(path, errno);
+                sdsfree(path);
+            }
+        }
+        globfree(&dirs);
+        sdsfree(prefix);
+    }
+}
+
+static sds readConfigFiles(const char *filename, bool require_match) {
+    sds config = sdsempty();
+    const char *wildcard = strpbrk(filename, "*?[");
+    if (!wildcard) return appendConfigFile(config, filename);
+
+    if (reading_command_names_only) checkConfigGlobDirectories(filename, wildcard);
+    glob_t matches;
+    if (expandConfigPattern(filename, require_match, &matches)) {
+        for (size_t i = 0; i < matches.gl_pathc; i++)
+            config = appendConfigFile(config, matches.gl_pathv[i]);
     }
     globfree(&matches);
     return config;
