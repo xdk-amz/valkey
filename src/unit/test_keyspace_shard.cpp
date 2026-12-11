@@ -91,8 +91,9 @@ TEST_F(KeyspaceShardTest, ShardDependsOnlyOnKeyBytes) {
     }
 }
 
-/* Every shard width the config allows gives an index inside the kvstore's tables, and the last table is
- * reachable. */
+/* Every shard width the config allows (1..14) gives an index inside the kvstore's tables. For widths up
+ * to 10 these 20000 keys also reach the last table; wider widths have more tables than the sample
+ * covers reliably, so only the range is checked there. */
 TEST_F(KeyspaceShardTest, ShardIsInRangeForEveryWidth) {
     char buf[32];
     const int max_bits = 14; /* keyspace-shard-bits' upper bound, CLUSTER_SLOT_MASK_BITS in cluster.h */
@@ -190,18 +191,25 @@ TEST_F(KeyspaceShardTest, ShardMatchesTheReferenceMapping) {
 
 /* Fixed tables at the default width, among them the keys of the lane framing and expiry order
  * regression tests in keyspace-shard-bits.tcl (key:6 and key:7 share a lane at two lanes; key:0..7
- * expire in table order 2, 6, 4, 5, 0, 1, 3, 7). */
+ * expire in table order 2, 6, 4, 5, 0, 1, 3, 7). Keys shorter than a word map the same on every host.
+ * A full word is loaded in host byte order, so a key with one (a word, a word and a tail, two words)
+ * has a table per byte order. */
 TEST_F(KeyspaceShardTest, KnownKeysKeepTheirTables) {
+#if (BYTE_ORDER == BIG_ENDIAN)
+    const int word = 162, word_tail = 228, two_words = 234;
+#else
+    const int word = 252, word_tail = 123, two_words = 183;
+#endif
     const struct {
         const char *key;
         int table;
-    } known[] = {{"key:0", 74},     {"key:1", 109},    {"key:2", 5},
-                 {"key:3", 136},    {"key:4", 37},     {"key:5", 44},
-                 {"key:6", 6},      {"key:7", 234},    {"key:40", 118},
-                 {"key:41", 72},    {"", 234},         {"a", 154},
-                 {"abcdefgh", 252}, {"abcdefghijk", 123}, {"memtier-12345678", 183}};
-    for (const auto &k : known) {
-        ASSERT_EQ(k.table, shardOf(k.key, strlen(k.key))) << "key '" << k.key << "'";
+    } known[] = {{"key:0", 74},       {"key:1", 109},          {"key:2", 5},
+                 {"key:3", 136},      {"key:4", 37},           {"key:5", 44},
+                 {"key:6", 6},        {"key:7", 234},          {"key:40", 118},
+                 {"key:41", 72},      {"", 234},               {"a", 154},
+                 {"abcdefgh", word},  {"abcdefghijk", word_tail}, {"memtier-12345678", two_words}};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        ASSERT_EQ(known[i].table, shardOf(known[i].key, strlen(known[i].key))) << "key '" << known[i].key << "'";
     }
 }
 
