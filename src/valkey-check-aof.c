@@ -325,6 +325,7 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
             char buf[2];
             printf("This will shrink the AOF %s from %lld bytes, with %lld bytes, to %lld bytes\n", aof_filename,
                    (long long)size, (long long)diff, (long long)pos);
+            printf("Confirm that the selected transaction names match the producer's on-disk format.\n");
             printf("Continue? [y/N]: ");
             if (fgets(buf, sizeof(buf), stdin) == NULL || strncasecmp(buf, "y", 1) != 0) {
                 printf("Aborting...\n");
@@ -338,7 +339,8 @@ int checkSingleAof(char *aof_filename, char *aof_filepath, int last_file, int fi
                 return AOF_CHECK_TRUNCATED;
             }
         } else {
-            printf("AOF %s is not valid. Use the --fix option to try fixing it.\n", aof_filename);
+            printf("AOF %s is not valid. Confirm the producer's on-disk transaction format before using --fix.\n",
+                   aof_filename);
             exit(1);
         }
     }
@@ -568,12 +570,16 @@ int redis_check_aof_main(int argc, char **argv) {
 
     if (arg < argc) {
         loadAofCheckConfig(argv[arg]);
-        sds multi = lookupCommandByCStringLogic(server.orig_commands, "multi")->current_name;
-        sds exec = lookupCommandByCStringLogic(server.orig_commands, "exec")->current_name;
-        multi_name = multi;
-        multi_len = sdslen(multi);
-        exec_name = exec;
-        exec_len = sdslen(exec);
+        struct serverCommand *multi = lookupCommandByCStringLogic(server.orig_commands, "multi");
+        struct serverCommand *exec = lookupCommandByCStringLogic(server.orig_commands, "exec");
+        if (!multi || !exec) {
+            fprintf(stderr, "Cannot check AOF without the MULTI and EXEC command registrations.\n");
+            exit(1);
+        }
+        multi_name = multi->current_name;
+        multi_len = sdslen(multi->current_name);
+        exec_name = exec->current_name;
+        exec_len = sdslen(exec->current_name);
     }
 
     /* Select the corresponding verification method according to the input file type. */
@@ -588,5 +594,8 @@ int redis_check_aof_main(int argc, char **argv) {
 
 invalid_args:
     printf("Usage: %s [--fix|--truncate-to-timestamp $timestamp] <file.manifest|file.aof> [server.conf]\n", argv[0]);
+    printf("Establish which transaction wrappers the producer wrote before using a truncation boundary.\n"
+           "For canonical MULTI/EXEC, omit server.conf. Older servers could write these even with MULTI renamed.\n"
+           "For renamed or private wrappers on disk, supply the producer's matching server.conf.\n");
     exit(1);
 }

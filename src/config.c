@@ -735,6 +735,54 @@ loaderr:
     exit(1);
 }
 
+#define CONFIG_READ_LEN 1024
+
+static sds appendConfigFile(sds config, const char *filename) {
+    FILE *fp = fopen(filename, "r");
+    if (!fp) {
+        serverLog(LL_WARNING, "Fatal error, can't open config file '%s': %s", filename, strerror(errno));
+        exit(1);
+    }
+
+    struct valkey_stat sb;
+    if (valkey_fstat(fileno(fp), &sb) == -1) {
+        serverLog(LL_WARNING, "Fatal error, can't stat config file '%s': %s", filename, strerror(errno));
+        exit(1);
+    }
+    if (S_ISDIR(sb.st_mode)) {
+        serverLog(LL_WARNING, "Fatal error, can't read config file '%s': %s", filename, strerror(EISDIR));
+        exit(1);
+    }
+    char buf[CONFIG_READ_LEN + 1];
+    while (fgets(buf, sizeof(buf), fp) != NULL) config = sdscat(config, buf);
+    if (ferror(fp)) {
+        serverLog(LL_WARNING, "Fatal error, can't read config file '%s': %s", filename, strerror(errno));
+        exit(1);
+    }
+    fclose(fp);
+    return config;
+}
+
+static sds readConfigFiles(const char *filename, bool require_match) {
+    sds config = sdsempty();
+    if (!strpbrk(filename, "*?[")) return appendConfigFile(config, filename);
+
+    /* Optional include patterns allow empty conf.d directories. The offline
+     * checker requires its top-level pattern to select a configuration. */
+    glob_t matches;
+    int err = glob(filename, require_match ? GLOB_ERR : 0, NULL, &matches);
+    if (err == 0) {
+        for (size_t i = 0; i < matches.gl_pathc; i++)
+            config = appendConfigFile(config, matches.gl_pathv[i]);
+    } else if (require_match || err != GLOB_NOMATCH) {
+        serverLog(LL_WARNING, "Fatal error, can't expand config file pattern '%s'%s", filename,
+                  err == GLOB_NOMATCH ? ": no matching files" : "");
+        exit(1);
+    }
+    globfree(&matches);
+    return config;
+}
+
 /* Load the server configuration from the specified filename.
  * The function appends the additional configuration directives stored
  * in the 'options' string to the config file before loading.
@@ -742,61 +790,14 @@ loaderr:
  * Both filename and options can be NULL, in such a case are considered
  * empty. This way loadServerConfig can be used to just load a file or
  * just load a string. */
-#define CONFIG_READ_LEN 1024
 void loadServerConfig(char *filename, char config_from_stdin, char *options) {
-    sds config = sdsempty();
+    sds config = filename ? readConfigFiles(filename, false) : sdsempty();
     char buf[CONFIG_READ_LEN + 1];
-    FILE *fp;
-    glob_t globbuf;
-
-    /* Load the file content */
-    if (filename) {
-        /* The logic for handling wildcards has slightly different behavior in cases where
-         * there is a failure to locate the included file.
-         * Whether or not a wildcard is specified, we should ALWAYS log errors when attempting
-         * to open included config files.
-         *
-         * However, we desire a behavioral difference between instances where a wildcard was
-         * specified and those where it hasn't:
-         *      no wildcards   : attempt to open the specified file and fail with a logged error
-         *                       if the file cannot be found and opened.
-         *      with wildcards : attempt to glob the specified pattern; if no files match the
-         *                       pattern, then gracefully continue on to the next entry in the
-         *                       config file, as if the current entry was never encountered.
-         *                       This will allow for empty conf.d directories to be included. */
-
-        if (strchr(filename, '*') || strchr(filename, '?') || strchr(filename, '[')) {
-            /* A wildcard character detected in filename, so let us use glob */
-            if (glob(filename, 0, NULL, &globbuf) == 0) {
-                for (size_t i = 0; i < globbuf.gl_pathc; i++) {
-                    if ((fp = fopen(globbuf.gl_pathv[i], "r")) == NULL) {
-                        serverLog(LL_WARNING, "Fatal error, can't open config file '%s': %s", globbuf.gl_pathv[i],
-                                  strerror(errno));
-                        exit(1);
-                    }
-                    while (fgets(buf, CONFIG_READ_LEN + 1, fp) != NULL) config = sdscat(config, buf);
-                    fclose(fp);
-                }
-
-                globfree(&globbuf);
-            }
-        } else {
-            /* No wildcard in filename means we can use the original logic to read and
-             * potentially fail traditionally */
-            if ((fp = fopen(filename, "r")) == NULL) {
-                serverLog(LL_WARNING, "Fatal error, can't open config file '%s': %s", filename, strerror(errno));
-                exit(1);
-            }
-            while (fgets(buf, CONFIG_READ_LEN + 1, fp) != NULL) config = sdscat(config, buf);
-            fclose(fp);
-        }
-    }
 
     /* Append content from stdin */
     if (config_from_stdin) {
         serverLog(LL_NOTICE, "Reading config from stdin");
-        fp = stdin;
-        while (fgets(buf, CONFIG_READ_LEN + 1, fp) != NULL) config = sdscat(config, buf);
+        while (fgets(buf, sizeof(buf), stdin) != NULL) config = sdscat(config, buf);
     }
 
     /* Append the additional options */
@@ -815,7 +816,9 @@ void loadAofCheckConfig(char *filename) {
         exit(1);
     }
     reading_command_names_only = 1;
-    loadServerConfig(filename, 0, NULL);
+    sds config = readConfigFiles(filename, true);
+    loadServerConfigFromString(config);
+    sdsfree(config);
     reading_command_names_only = 0;
     if (chdir(cwd) == -1) {
         perror("chdir");
