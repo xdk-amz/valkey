@@ -13,6 +13,7 @@
 
 extern "C" {
 #include "server.h"
+#include "io_threads.h"
 }
 
 /* Metadata test helpers */
@@ -498,19 +499,97 @@ TEST_F(ObjectTest, alloc_size_unembedded_keeps_embedded_allocation) {
     sdsfree(key);
 }
 
-/* The same retained allocation after the unembedded string is re-encoded as an integer in place. */
+/* The same retained allocation after the unembedded string is shortened and re-encoded as an integer
+ * in place. A 100-byte EMBSTR retains far more than any INT header requests, and 123456 fits a 32-bit
+ * long, so the conversion happens on every build. The check is equality with the allocator whatever
+ * size class a fresh INT header lands in. */
 TEST_F(ObjectTest, alloc_size_unembedded_then_int_keeps_embedded_allocation) {
-    robj *o = createStringObject("123456789012", 12);
+    robj *o = createStringObject(NULL, 100);
     ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_EMBSTR);
     size_t embedded = zmalloc_size(o);
     objectUnembedVal(o);
+    ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_RAW);
+    objectSetVal(o, sdscpylen((sds)objectGetVal(o), "123456", 6));
     o = tryObjectEncoding(o);
     ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_INT);
+    ASSERT_EQ((long)o->val_ptr, 123456L);
     ASSERT_EQ(zmalloc_size(o), embedded);
-    robj *other = createStringObjectFromLongLongForValue(123456789012LL);
-    ASSERT_EQ(other->encoding, (unsigned)OBJ_ENCODING_INT);
-    ASSERT_LT(zmalloc_size(other), embedded);
-    decrRefCount(other);
-    EXPECT_EQ(objectAllocSize(o), zmalloc_size(o));
+
+    robj *fresh = createStringObjectFromLongLongForValue(123456);
+    ASSERT_EQ(fresh->encoding, (unsigned)OBJ_ENCODING_INT);
+    size_t fresh_size = zmalloc_size(fresh);
+    decrRefCount(fresh);
+
+    EXPECT_EQ(objectAllocSize(o), embedded) << "fresh INT header " << fresh_size << ", retained " << embedded;
     decrRefCount(o);
+}
+
+/* An offloaded free stays credited to maxmemory as pending until its slab is freed. A former EMBSTR
+ * credits its whole retained header plus its external SDS, the SDS once; a still-embedded string
+ * credits its one allocation. Draining the slab returns the credit to where it started. */
+TEST_F(ObjectTest, offloaded_free_credits_retained_header_and_raw_sds) {
+    ASSERT_EQ(pendingMainFreesLen(), 0u) << "another test left offloaded frees queued";
+    size_t base = offloadPendingFreeBytes();
+    unsigned long long saved_maxmemory = server.maxmemory;
+    int saved_threads = server.active_io_threads_num;
+    int saved_on_bio = server.io_threads_free_on_bio;
+    mstime_t saved_mstime = server.mstime;
+    server.maxmemory = 1ULL << 30; /* main sizes offloaded frees only when maxmemory is set */
+    server.active_io_threads_num = 2;
+    server.io_threads_free_on_bio = 0;
+
+    sds key = sdsnew("embedded key");
+    robj *held[4];
+    size_t credited = 0;
+    int n = 0;
+    for (int keyed = 0; keyed < 2; keyed++) {
+        int len = keyed ? findMaxEmbeddableValueLen(key, 155) : findMaxEmbeddableValueLen(NULL, -1);
+        for (int unembed = 0; unembed < 2; unembed++) {
+            SCOPED_TRACE(testing::Message() << "keyed " << keyed << " unembedded " << unembed << " len " << len);
+            robj *o = createStringObject(NULL, len);
+            if (keyed) o = objectSetKeyAndExpire(o, key, 155);
+            ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_EMBSTR);
+            size_t header = zmalloc_size(o);
+            size_t expected = header;
+            if (unembed) {
+                objectUnembedVal(o);
+                ASSERT_EQ(o->encoding, (unsigned)OBJ_ENCODING_RAW);
+                ASSERT_EQ(zmalloc_size(o), header);
+                /* The retained header is far larger than a new one with the same fields. */
+                robj *fresh = createRawStringObject("x", 1);
+                if (keyed) fresh = objectSetKeyAndExpire(fresh, key, 155);
+                ASSERT_EQ(fresh->encoding, (unsigned)OBJ_ENCODING_RAW);
+                ASSERT_LT(zmalloc_size(fresh), header);
+                decrRefCount(fresh);
+                expected += zmalloc_size(sdsAllocPtr((sds)objectGetVal(o)));
+            }
+
+            size_t before = offloadPendingFreeBytes();
+            ASSERT_EQ(tryOffloadFreeObjToIOThreads(o), C_OK);
+            /* Keep it alive past the drain so the drain releases a reference instead of handing it to bio. */
+            incrRefCount(o);
+            held[n++] = o;
+            EXPECT_EQ(offloadPendingFreeBytes() - before, expected);
+            credited += expected;
+        }
+    }
+    sdsfree(key);
+    EXPECT_EQ(pendingMainFreesLen(), 4u);
+    EXPECT_EQ(offloadPendingFreeBytes() - base, credited);
+
+    /* With no IO thread to take it, the slab drains on main and its credit is subtracted. */
+    server.active_io_threads_num = 1;
+    server.mstime++;
+    drainPendingMainFrees();
+    EXPECT_EQ(pendingMainFreesLen(), 0u);
+    EXPECT_EQ(offloadPendingFreeBytes(), base);
+    for (int i = 0; i < n; i++) {
+        EXPECT_EQ(objectGetRefcount(held[i]), 1);
+        decrRefCount(held[i]);
+    }
+
+    server.maxmemory = saved_maxmemory;
+    server.active_io_threads_num = saved_threads;
+    server.io_threads_free_on_bio = saved_on_bio;
+    server.mstime = saved_mstime;
 }
