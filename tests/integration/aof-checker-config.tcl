@@ -2,6 +2,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 tags {aof external:skip} {
+    # A hard stop can leave conf.d at 0000 before test_defer restores it.
+    # Restore owner access so the harness can remove the old fixture on exit.
+    foreach stale [glob -nocomplain -directory $::tmproot -types d server.aof-checker.*.*/*/conf.d] {
+        if {([file attributes $stale -permissions] & 0777) == 0} {
+            file attributes $stale -permissions 0700
+        }
+    }
     set dir [file normalize [tmpdir server.aof-checker]]
     set before "[formatCommand SELECT 0][formatCommand SET before yes]"
     set inside "[formatCommand SET inside-1 yes][formatCommand SET inside-2 yes]"
